@@ -495,10 +495,22 @@ mod tests {
     fn settle(m: &mut MapTiles, cam: &Camera, style: &Style, now: Instant) -> Shown {
         let t0 = Instant::now();
         loop {
+            // Every answer is in before the next view: one that comes between the two would
+            // have its tile asked for again, which is harmless but counts as a read here.
+            while m.pending() != (0, 0) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "never settles");
+                std::thread::yield_now();
+            }
             m.take(now, |_| {});
             let shown = m.view(cam, style, now);
             if shown.waiting == 0 && m.pending() == (0, 0) {
-                return shown;
+                // A tile asked for in this view may have been answered by now: only with
+                // nothing more to take is the view the last.
+                let mut more = false;
+                m.take(now, |_| more = true);
+                if !more {
+                    return shown;
+                }
             }
             assert!(t0.elapsed() < Duration::from_secs(10), "never settles");
             std::thread::yield_now();
