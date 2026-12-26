@@ -27,7 +27,7 @@ const FLAP_M: f64 = 100.0;
 const SIDE_M: f64 = 3.0;
 /// A piece this short at either end of a leg is a stop at a node: it gets no step.
 const END_M: f64 = 2.0;
-/// How far ahead a route number's direction ("I-71 North") is judged.
+/// How far ahead an Interstate's direction ("I-71 North") is judged, with no sign for it.
 const HEADING_M: f64 = 30_000.0;
 /// Route numbers shown with a road; the rest are left out.
 const SHOWN_REFS: usize = 2;
@@ -134,8 +134,8 @@ pub type StepsAndRoads = (Vec<Step>, Vec<Vec<Road>>);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Road {
     pub name: String,
-    /// Most important first (Interstate, US, then the rest), with a US route's signed
-    /// direction where the route judges it ("I-71 North").
+    /// Most important first (Interstate, US, then the rest), in a
+    /// [`Step`] with the direction where it is known ("I-71 North").
     pub refs: Vec<String>,
 }
 
@@ -404,29 +404,81 @@ fn ref_text(r: &str) -> String {
     }
 }
 
-/// The signed direction of a US route number going from `a` to `b`: odd numbers run
-/// north and south, even ones east and west. Only Interstate and US routes follow the rule.
-fn route_heading(r: &str, a: P, b: P) -> Option<&'static str> {
-    if ref_rank(r) > 1 {
+/// A sign's direction word: its compass point (0 north, 1 south, 2 east, 3 west) and how it
+/// is shown. "N", "north" and "Northbound" are "North"; the French words stay as signed.
+fn sign_direction(word: &str) -> Option<(usize, &'static str)> {
+    const ENGLISH: [[&str; 3]; 4] = [
+        ["North", "N", "Northbound"],
+        ["South", "S", "Southbound"],
+        ["East", "E", "Eastbound"],
+        ["West", "W", "Westbound"],
+    ];
+    const FRENCH: [&str; 4] = ["Nord", "Sud", "Est", "Ouest"];
+    let is = |w: &str| w.eq_ignore_ascii_case(word);
+    (0..4).find_map(|i| match () {
+        _ if ENGLISH[i].iter().any(|w| is(w)) => Some((i, ENGLISH[i][0])),
+        _ if is(FRENCH[i]) => Some((i, FRENCH[i])),
+        _ => None,
+    })
+}
+
+/// The directions a step's signs ("I-270 North, Wheeling") give the route number `r`, each
+/// once ("407 ETR West, 407 ETR Ouest" is one). "US 33 Business West" is another route
+/// than US 33.
+fn signed_directions(r: &str, toward: &str) -> Vec<&'static str> {
+    // "I 71" and "I-71" are one number.
+    let plain = |s: &str| s.replace([' ', '-'], "").to_ascii_uppercase();
+    let r = plain(r);
+    let mut out: Vec<(usize, &'static str)> = Vec::new();
+    for sign in toward.split(", ") {
+        if let Some((route, word)) = sign.rsplit_once(' ')
+            && plain(route) == r
+            && let Some(d) = sign_direction(word)
+            && out.iter().all(|o| o.0 != d.0)
+        {
+            out.push(d);
+        }
+    }
+    out.into_iter().map(|d| d.1).collect()
+}
+
+/// The direction of a one- or two-digit Interstate going from `a` to `b`: odd numbers run
+/// north and south, even ones east and west. US and state routes and three-digit
+/// Interstates are often signed otherwise (US 33 is an east-west route in Ohio), so they
+/// have none.
+fn interstate_direction(r: &str, a: P, b: P) -> Option<&'static str> {
+    let number = r.strip_prefix("I ").or_else(|| r.strip_prefix("I-"))?;
+    // "35W" is a number with a letter; "70 Business" is another route.
+    let digits = number
+        .strip_suffix(|c: char| c.is_ascii_uppercase())
+        .unwrap_or(number);
+    if digits.len() > 2 || !digits.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let digits: String = r
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(char::is_ascii_digit)
-        .collect();
     let n: u32 = digits.parse().ok()?;
-    let dx = f64::from(b[0]) - f64::from(a[0]);
-    let dy = f64::from(b[1]) - f64::from(a[1]);
     if geo::dist_m(a, b) < 500.0 {
         return None;
     }
-    Some(match (n % 2 == 1, dy < 0.0, dx > 0.0) {
+    // y runs south.
+    Some(match (n % 2 == 1, b[1] < a[1], b[0] > a[0]) {
         (true, true, _) => "North",
         (true, false, _) => "South",
         (false, _, true) => "East",
         (false, _, false) => "West",
     })
+}
+
+/// The direction shown with the route number `r` on a step with the signs `toward`, which
+/// follows the route from `a` to `b`: the signs', else a one- or two-digit Interstate's by
+/// its number, else none. Signs that give it several directions (before a split) say
+/// nothing, but rule out any other.
+fn route_direction(r: &str, toward: &str, a: P, b: P) -> Option<&'static str> {
+    let signed = signed_directions(r, toward);
+    match signed[..] {
+        [d] => Some(d),
+        [] => interstate_direction(r, a, b),
+        _ => interstate_direction(r, a, b).filter(|d| signed.contains(d)),
+    }
 }
 
 /// The seconds OSRM's turn function gives a turn of `angle` degrees (positive to the
@@ -1075,7 +1127,7 @@ impl Routing {
                     }
                     _ => info[s.road_at.min(info.len() - 1)].road.clone(),
                 };
-                // Route numbers' directions, from where the route follows the road.
+                // Route numbers' directions, from the signs or where the route follows the road.
                 if !road.refs.is_empty() && !matches!(s.kind, Kind::Stop | Kind::Arrive) {
                     let from = s.road_at.min(info.len() - 1);
                     let mut to = from;
@@ -1091,7 +1143,7 @@ impl Routing {
                     road.refs = road
                         .refs
                         .iter()
-                        .map(|r| match route_heading(r, a, b) {
+                        .map(|r| match route_direction(r, &s.toward, a, b) {
                             Some(h) => format!("{} {h}", ref_text(r)),
                             None => ref_text(r),
                         })
@@ -1265,11 +1317,34 @@ mod tests {
         let a = geo::project(40.0, -83.0);
         let north = geo::project(40.1, -83.0);
         let west = geo::project(40.0, -83.2);
-        assert_eq!(route_heading("I 71", a, north), Some("North"));
-        assert_eq!(route_heading("I 71", north, a), Some("South"));
-        assert_eq!(route_heading("US 40", a, west), Some("West"));
-        assert_eq!(route_heading("SR 315", a, north), None);
-        assert_eq!(route_heading("I 70", a, a), None);
+        let d = |r, toward| route_direction(r, toward, a, north);
+        // One- and two-digit Interstates by their number.
+        assert_eq!(d("I 71", ""), Some("North"));
+        assert_eq!(route_direction("I 71", "", north, a), Some("South"));
+        assert_eq!(route_direction("I 70", "", a, west), Some("West"));
+        assert_eq!(d("I 35W", ""), Some("North"));
+        assert_eq!(route_direction("I 71", "", a, a), None);
+        // The rest have none without a sign.
+        for r in ["US 33", "I 270", "I 71 Business", "SR 315", "401", "I H-1"] {
+            assert_eq!(d(r, ""), None, "{r}");
+        }
+        // A sign that names the route wins.
+        assert_eq!(
+            d("US 33", "I-270 North, US 33 West, Marysville"),
+            Some("West")
+        );
+        assert_eq!(d("I 77", "I-77 East"), Some("East"));
+        assert_eq!(d("I 270", "I-270 N"), Some("North"));
+        assert_eq!(d("SR 315", "SR 315 southbound"), Some("South"));
+        assert_eq!(d("A-20", "A-20 Ouest"), Some("Ouest"));
+        assert_eq!(d("407 ETR", "407 ETR West, 407 ETR Ouest"), Some("West"));
+        // One that names another route, or the route without a direction, does not.
+        assert_eq!(d("US 33", "US 33 Business West, US 3 East, North"), None);
+        assert_eq!(d("I 71", "I-71, I-270 East"), Some("North"));
+        // Both ways on one sign: only what the signs allow.
+        assert_eq!(d("I 270", "I-270 North, I-270 South"), None);
+        assert_eq!(d("I 71", "I-71 North, I-71 South"), Some("North"));
+        assert_eq!(d("I 71", "I-71 East, I-71 West"), None);
         assert_eq!(ref_text("I 71"), "I-71");
         let mut refs = vec!["SR 16".to_owned(), "US 40".into(), "I 70".into()];
         refs.sort_by_key(|r| ref_rank(r));
