@@ -104,6 +104,12 @@ fn columns<const N: usize>(
     Ok(out)
 }
 
+/// Field `i` of a row; empty if the row is cut short, since [`csv_reader`] lets rows of any
+/// length through.
+fn field(rec: &csv::StringRecord, i: usize) -> &str {
+    rec.get(i).unwrap_or_default()
+}
+
 fn csv_reader<R: Read>(r: R) -> csv::Reader<R> {
     csv::ReaderBuilder::new().flexible(true).from_reader(r)
 }
@@ -223,12 +229,14 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
                 let mut out = Vec::new();
                 for rec in rdr.records() {
                     let Ok(rec) = rec else { continue };
-                    let Some(id) = parse_guid(&rec[guid]) else {
+                    let Some(id) = parse_guid(field(&rec, guid)) else {
                         continue;
                     };
-                    let loc = lat_lon(&rec[bg_lat], &rec[bg_lon])
+                    let loc = lat_lon(field(&rec, bg_lat), field(&rec, bg_lon))
                         .map(|p| (p, true))
-                        .or_else(|| lat_lon(&rec[bf_lat], &rec[bf_lon]).map(|p| (p, false)));
+                        .or_else(|| {
+                            lat_lon(field(&rec, bf_lat), field(&rec, bf_lon)).map(|p| (p, false))
+                        });
                     out.push((id, loc));
                 }
                 Ok(out)
@@ -266,8 +274,8 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
                     let Ok(rec) = rec else {
                         continue;
                     };
-                    let loc =
-                        parse_guid(&rec[guid]).and_then(|id| locs.get(&id).copied().flatten());
+                    let loc = parse_guid(field(&rec, guid))
+                        .and_then(|id| locs.get(&id).copied().flatten());
                     let Some((p, building)) = loc else {
                         continue;
                     };
@@ -277,11 +285,16 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
                         } else {
                             Src::NarBlockface
                         },
-                        number: civic(&rec[no], &rec[suffix]),
-                        street: compose_street(&rec[street], &rec[ty], &rec[dir], quebec),
-                        unit: rec[apt].trim().to_owned(),
-                        city: rec[mun].trim().to_owned(),
-                        postcode: rec[postal].trim().to_owned(),
+                        number: civic(field(&rec, no), field(&rec, suffix)),
+                        street: compose_street(
+                            field(&rec, street),
+                            field(&rec, ty),
+                            field(&rec, dir),
+                            quebec,
+                        ),
+                        unit: field(&rec, apt).trim().to_owned(),
+                        city: field(&rec, mun).trim().to_owned(),
+                        postcode: field(&rec, postal).trim().to_owned(),
                         p,
                     });
                 }
@@ -331,24 +344,29 @@ pub fn oda(zip: &Path, abbr: &str, code: &str) -> Result<Vec<Raw>> {
             let Ok(rec) = rec else {
                 continue;
             };
-            if rec[pruid].trim() != code {
+            if field(&rec, pruid).trim() != code {
                 continue;
             }
-            let Some(p) = lat_lon(&rec[lat], &rec[lon]) else {
+            let Some(p) = lat_lon(field(&rec, lat), field(&rec, lon)) else {
                 continue;
             };
-            let full = rec[street].trim();
+            let full = field(&rec, street).trim();
             raws.push(Raw {
                 src: Src::Oda,
-                number: rec[no].trim().to_owned(),
+                number: field(&rec, no).trim().to_owned(),
                 street: if full.is_empty() {
-                    compose_street(&rec[str_name], &rec[str_type], &rec[str_dir], code == "24")
+                    compose_street(
+                        field(&rec, str_name),
+                        field(&rec, str_type),
+                        field(&rec, str_dir),
+                        code == "24",
+                    )
                 } else {
                     full.to_owned()
                 },
-                unit: rec[unit].trim().to_owned(),
-                city: rec[city].trim().to_owned(),
-                postcode: rec[postal].trim().to_owned(),
+                unit: field(&rec, unit).trim().to_owned(),
+                city: field(&rec, city).trim().to_owned(),
+                postcode: field(&rec, postal).trim().to_owned(),
                 p,
             });
         }
@@ -375,5 +393,23 @@ mod tests {
             parse_guid("b25d5524-b1ea-4cdf-8122-45db85333cc4"),
             Some(0xb25d5524_b1ea_4cdf_8122_45db85333cc4)
         );
+    }
+
+    #[test]
+    fn a_short_row_is_skipped_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ODA_ON_v1.zip");
+        let mut w = zip::ZipWriter::new(File::create(&path).unwrap());
+        w.start_file("ODA_ON_v1.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        let csv = "latitude,longitude,street_no,street,str_name,str_type,str_dir,unit,city,\
+                   postal_code,pruid\n\
+                   45.0,-75.0,12,Main St,,,,,Ottawa,K1A 0A1,35\n\
+                   45.0,-75.0,14\n";
+        std::io::Write::write_all(&mut w, csv.as_bytes()).unwrap();
+        w.finish().unwrap();
+        let raws = oda(&path, "ON", "35").unwrap();
+        assert_eq!(raws.len(), 1);
+        assert_eq!((&*raws[0].number, &*raws[0].city), ("12", "Ottawa"));
     }
 }

@@ -80,6 +80,8 @@ for p in "${packs[@]}"; do
         cp "$f" "$dest/"
     done
     sync
+    # Drop the copy from the system's file cache, or the check would read memory, not the stick.
+    for f in "$dest"/*; do dd if="$f" iflag=nocache count=0 status=none || true; done
     echo "Checking the copy of $name ..."
     (cd "$dest" && sha256sum -c --quiet "$sums/$name") || die "the copy of $name differs from its source"
     cp "$sums/$name" "$dest/SHA256SUMS"
@@ -96,5 +98,6 @@ if [ $verify = 1 ]; then
     done
 fi
 
+sync
 echo "Done: $out (version $version)"
 du -sh "$out" | cut -f1

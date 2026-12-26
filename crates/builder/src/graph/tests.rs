@@ -566,6 +566,37 @@ fn uturn_penalty_matches_a_search_over_paths() {
     assert!(base.copy_of.is_empty());
 }
 
+/// A junction all of whose approaches have a restriction is reached only at its copies; it
+/// and the segments its copies leave by are still in the large network.
+#[test]
+fn a_junction_with_only_restricted_approaches_is_not_small() {
+    let oneway = &[("highway", "residential"), ("oneway", "yes")];
+    let mut i = In::default();
+    // A street of more than SMALL_COMPONENT nodes, back and forth, whose east end 21 leads by
+    // the one-way 21 -> 31 -> 41 -> 21 round a loop; at 31 there is a side street to 32.
+    let long: Vec<i64> = (0..=i64::from(SMALL_COMPONENT)).map(|k| 1000 + k).collect();
+    for (k, w) in long.windows(2).enumerate() {
+        i.way(1000 + k as i64, STREET, w);
+    }
+    i.way(1, STREET, &[1000, 21])
+        .way(2, oneway, &[21, 31])
+        .way(3, oneway, &[31, 41])
+        .way(4, oneway, &[41, 21])
+        .way(5, oneway, &[31, 32])
+        .way(6, oneway, &[32, 41])
+        // The only way into 31 may not go on to 32.
+        .restriction(Restriction::No, 2, Via::Node(31), 5);
+    let g = i.build();
+    let v = id(&g, 31);
+    assert!(g.csr.edges.iter().all(|e| e.to != v), "31 is reached plain");
+    assert!(!g.small[v as usize]);
+    let small = |a, b| g.small_segments[(edge(&g, a, b).seg >> 1) as usize];
+    assert!(!small(31, 41));
+    // 32 is behind the banned turn: nothing gets to it, nor onto the street to it.
+    assert!(g.small[id(&g, 32) as usize]);
+    assert!(small(31, 32));
+}
+
 #[test]
 fn small_components() {
     let e = |to| Edge {

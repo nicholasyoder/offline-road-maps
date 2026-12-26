@@ -15,7 +15,15 @@ use super::{Job, LicenseSpec, Source};
 pub fn osm(agent: &Agent, region: &Region, snapshot: &str) -> Result<Vec<Job>> {
     let url = region.pbf_url(snapshot)?;
     // The .md5 file is "<hex>  <filename>".
-    let md5 = get_string(agent, &format!("{url}.md5"))?
+    let md5 = get_string(agent, &format!("{url}.md5"))
+        .with_context(|| {
+            format!(
+                "the {} extract of {snapshot} (on a 404: Geofabrik deletes dated extracts after \
+                 about three months; name a newer one with --osm-snapshot YYMMDD, a recent first \
+                 of the month)",
+                region.id
+            )
+        })?
         .split_whitespace()
         .next()
         .context("empty .md5 file")?

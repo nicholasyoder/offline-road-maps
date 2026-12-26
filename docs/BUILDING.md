@@ -26,7 +26,7 @@ Measured on the project's development machine (16 cores, 62 GB of RAM, a fast SS
 | Delaware | 22 MB | 12 s | 2.2 GiB | 9 MiB | 15 MiB |
 | Ohio | 325 MB | 1 min | 5.0 GiB | 124 MiB | 193 MiB |
 | Quebec (with `--bands 3`) | 1.2 GB | 2 min | 5.8 GiB | | 597 MiB |
-| North America (`--bands 3`, all addresses) | 19.5 GB | 45 min | 43.5 GiB | 7.6 GiB | 9.4 GiB |
+| North America (`--bands 3`, all addresses) | 19.5 GB | 45 min | 43.5 GiB | 7.6 GiB | 9.2 GiB |
 
 The downloaded inputs are bigger than the OpenStreetMap extract alone, because addresses come from other sources. For all of North America they come to about **35 GB**: 19 GB OpenStreetMap, 10 GB OpenAddresses, 3.5 GB TIGER (US street address ranges), 2 GB Statistics Canada, 1 GB ocean polygons. Count on 50 GB of free disk for inputs, temporary files and the result.
 
@@ -121,8 +121,11 @@ omp-builder build $OMP_WORK/inputs/osm/quebec-261001.osm.pbf --out $OMP_WORK/pac
 ```sh
 omp-builder fetch --region north-america --sources osm,water,poly,openaddresses,tiger,nar,tz
 omp-builder build $OMP_WORK/inputs/osm/north-america-261001.osm.pbf \
-    --out $OMP_WORK/packs/north-america --addresses all --bands 3 --deterministic
+    --out $OMP_WORK/packs/north-america --addresses all --bands 3 --deterministic \
+    --clip-poly $OMP_WORK/inputs/poly/north-america.poly
 ```
+
+Do not leave out `--clip-poly`: the extract's bounding box spans the whole world (the Aleutians cross 180°), so without it the pack also carries ocean and time zones from everywhere else, about 87 MiB.
 
 Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about 45 minutes and **44 GiB of RAM at its peak**: close other programs, and if the machine has less than 48 GB of RAM it will not finish (use a smaller region). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
 

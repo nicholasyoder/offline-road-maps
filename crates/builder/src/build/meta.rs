@@ -135,7 +135,7 @@ impl Provenance {
                 }
                 if !hex::encode(h.finalize()).eq_ignore_ascii_case(&i.sha256) {
                     bail!(
-                        "{} does not match the manifest's SHA-256: run `fetch` again",
+                        "{} does not match the manifest's SHA-256: delete it and run `fetch` again",
                         i.path.display()
                     );
                 }

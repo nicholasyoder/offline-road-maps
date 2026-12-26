@@ -473,7 +473,7 @@ pub fn sections(
             prev_a = a;
             let bits = u64::from(info.class) << 3
                 | u64::from(info.roundabout) << 2
-                | u64::from(g.small[from as usize]) << 1
+                | u64::from(g.small_segments[old]) << 1
                 | u64::from(bwd == u32::MAX);
             put(out, bits);
             put(out, street.map_or(0, |s| u64::from(s) + 1));

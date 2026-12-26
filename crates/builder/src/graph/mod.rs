@@ -278,8 +278,12 @@ pub struct Graph {
     pub csr: Csr,
     /// Per node.
     pub coords: Vec<P>,
-    /// In a strongly connected component of fewer than [`SMALL_COMPONENT`] nodes.
+    /// In a strongly connected component of fewer than [`SMALL_COMPONENT`] nodes, and so are
+    /// all its copies.
     pub small: Vec<bool>,
+    /// Per segment: no node or copy outside the small components leaves by it, so a route
+    /// from the large network cannot reach it.
+    pub small_segments: Vec<bool>,
     /// Nodes `0..base_nodes` are intersections, way ends and barrier ends; the rest are
     /// copies made by turn restrictions, of the nodes in `copy_of`.
     pub base_nodes: u32,
@@ -725,7 +729,22 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
     stats.restrict_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    let (small, components) = scc::mark_small(&csr, SMALL_COMPONENT);
+    let (mut small, components) = scc::mark_small(&csr, SMALL_COMPONENT);
+    // A segment is in the large network when a state there leaves by it.
+    let mut small_segments = vec![true; segments.len()];
+    for v in (0..csr.nodes() as u32).filter(|&v| !small[v as usize]) {
+        for e in csr.out(v) {
+            small_segments[(e.seg >> 1) as usize] = false;
+        }
+    }
+    // Where every approach to a junction has a restriction, all of them arrive at copies and
+    // nothing at the plain node, which is then a component of its own: it counts as large
+    // when one of its copies is.
+    for (i, &p) in copy_of.iter().enumerate() {
+        if !small[n + i] {
+            small[p as usize] = false;
+        }
+    }
     stats.components = components;
     stats.components_s = t.elapsed().as_secs_f64();
 
@@ -741,6 +760,7 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
         csr,
         coords,
         small,
+        small_segments,
         base_nodes: n as u32,
         copy_of,
         ways: way_ids,
