@@ -1,0 +1,7 @@
+# The same bytes on every system: tests and `include_str!` read these files.
+* text=auto eol=lf
+*.ico binary
+*.png binary
+*.ttf binary
+# Logs as the machine wrote them.
+docs/dev/baselines/** -text

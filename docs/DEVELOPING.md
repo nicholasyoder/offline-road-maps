@@ -46,10 +46,9 @@ CI runs:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace        # on Linux and on Windows
 ```
 
-and two more checks (also runnable by hand): `python3 tools/licenses.py <out.txt>` (every library has a licence we can ship and its notice is found) and, on pushes, the no-network-crates check for the app. `python3 tools/check-links.py` lists Markdown links whose target file is missing.
-
+with `--locked`, so a `Cargo.lock` that does not match fails, and three more checks: `python3 tools/licenses.py <out.txt>` (every library has a licence we can ship and its notice is found), `python3 tools/check-links.py` (no Markdown link points to a missing file) and that the app depends on no network crates. It also builds both programs for Linux and Windows.
 
 Every environment variable the code reads is listed in the [appendix of BUILDING.md](BUILDING.md#appendix-environment-variables).
