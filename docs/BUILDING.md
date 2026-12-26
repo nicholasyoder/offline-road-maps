@@ -81,12 +81,14 @@ Download the data (about 1 GB, mostly the world's ocean polygons, which every re
 omp-builder fetch --region us/delaware
 ```
 
-This puts into `$OMP_WORK/inputs/`: the OpenStreetMap extract from [Geofabrik](https://download.geofabrik.de/) (`osm/delaware-261001.osm.pbf`; the number is the extract's date, 2026-10-01), the ocean polygons from osmdata.openstreetmap.de (if that host does not answer, `fetch` tries its unofficial North America mirror, osmdata.org), the state's boundary, its OpenAddresses files, the US Census TIGER address ranges, and the time zone polygons. It records every file in `inputs/manifest.toml` and will not download a file twice. `--dry-run` lists what it would fetch.
+This puts into `$OMP_WORK/inputs/`: the OpenStreetMap extract from [Geofabrik](https://download.geofabrik.de/) (`osm/delaware-YYMMDD.osm.pbf`, where `YYMMDD` is the extract's date), the ocean polygons from osmdata.openstreetmap.de (if that host does not answer, `fetch` tries its unofficial North America mirror, osmdata.org), the state's boundary, its OpenAddresses files, the US Census TIGER address ranges, and the time zone polygons. It records every file in `inputs/manifest.toml` and will not download a file twice. `--dry-run` lists what it would fetch.
+
+`fetch` takes the newest extract Geofabrik has and ends by printing its path: use that in place of the file names with `YYMMDD` in this guide. Run again, it keeps what is already there; `--refresh` downloads everything anew, with the newest extract. `--osm-snapshot YYMMDD` picks a date (Geofabrik keeps daily extracts for about a week and those of the first of a month for about three).
 
 Build the map:
 
 ```sh
-omp-builder build $OMP_WORK/inputs/osm/delaware-261001.osm.pbf \
+omp-builder build $OMP_WORK/inputs/osm/delaware-YYMMDD.osm.pbf \
     --out $OMP_WORK/packs/delaware --addresses US-DE
 ```
 
@@ -107,11 +109,11 @@ The same two commands with another region. Region names are [Geofabrik's](https:
 
 ```sh
 omp-builder fetch --region us/ohio
-omp-builder build $OMP_WORK/inputs/osm/ohio-261001.osm.pbf --out $OMP_WORK/packs/ohio --addresses US-OH
+omp-builder build $OMP_WORK/inputs/osm/ohio-YYMMDD.osm.pbf --out $OMP_WORK/packs/ohio --addresses US-OH
 
 # A Canadian province: addresses come from Statistics Canada's National Address Register
 omp-builder fetch --region quebec
-omp-builder build $OMP_WORK/inputs/osm/quebec-261001.osm.pbf --out $OMP_WORK/packs/quebec --addresses CA-QC --bands 3
+omp-builder build $OMP_WORK/inputs/osm/quebec-YYMMDD.osm.pbf --out $OMP_WORK/packs/quebec --addresses CA-QC --bands 3
 ```
 
 `--addresses` can be given more than once (`--addresses US-OH --addresses US-IN`) for an extract that covers several states; fetch each state's data first with its own `fetch --region`. A province's addresses come from the National Address Register and OpenAddresses, which `fetch` gets by default; the default also fetches the 2021 Open Database of Addresses, which `build` does not use unless asked.
@@ -120,7 +122,7 @@ omp-builder build $OMP_WORK/inputs/osm/quebec-261001.osm.pbf --out $OMP_WORK/pac
 
 ```sh
 omp-builder fetch --region north-america --sources osm,water,poly,openaddresses,tiger,nar,tz
-omp-builder build $OMP_WORK/inputs/osm/north-america-261001.osm.pbf \
+omp-builder build $OMP_WORK/inputs/osm/north-america-YYMMDD.osm.pbf \
     --out $OMP_WORK/packs/north-america --addresses all --bands 3 --deterministic \
     --clip-poly $OMP_WORK/inputs/poly/north-america.poly
 ```
@@ -141,7 +143,7 @@ A region does not have to follow a state's border. You give the builder a polygo
 
    ```sh
    osmium extract --polygon docs/examples/dover.poly --set-bounds \
-       $OMP_WORK/inputs/osm/delaware-261001.osm.pbf -o $OMP_WORK/inputs/osm/dover.osm.pbf
+       $OMP_WORK/inputs/osm/delaware-YYMMDD.osm.pbf -o $OMP_WORK/inputs/osm/dover.osm.pbf
    ```
 
    (A custom extract from [BBBike](https://extract.bbbike.org/) or any other service works too, as long as the file has its bounding box in the header, which the builder checks.)

@@ -2,15 +2,36 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use ureq::Agent;
 
-use super::http::{get_json, get_string};
+use super::http::{get_json, get_string, is_not_found};
 use super::manifest::License;
 use super::regions::{self, Region, Subdivision};
 use super::{Job, LicenseSpec, Source};
+
+/// The date, `YYMMDD`, of the region's newest dated extract. Geofabrik makes one a day; its
+/// `-latest` file does not say which it is, so the last days' are asked for in turn.
+pub fn newest_osm(agent: &Agent, region: &Region) -> Result<String> {
+    const DAYS: usize = 14;
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+    let mut day = today.date();
+    for _ in 0..DAYS {
+        let date = day.strftime("%y%m%d").to_string();
+        match get_string(agent, &format!("{}.md5", region.pbf_url(&date)?)) {
+            Ok(_) => return Ok(date),
+            Err(e) if is_not_found(&e) => day = day.yesterday()?,
+            Err(e) => return Err(e),
+        }
+    }
+    bail!(
+        "Geofabrik has no extract of {} from the last {DAYS} days; see its page and name one \
+         with --osm-snapshot YYMMDD",
+        region.id
+    )
+}
 
 pub fn osm(agent: &Agent, region: &Region, snapshot: &str) -> Result<Vec<Job>> {
     let url = region.pbf_url(snapshot)?;
@@ -19,8 +40,8 @@ pub fn osm(agent: &Agent, region: &Region, snapshot: &str) -> Result<Vec<Job>> {
         .with_context(|| {
             format!(
                 "the {} extract of {snapshot} (on a 404: Geofabrik deletes dated extracts after \
-                 about three months; name a newer one with --osm-snapshot YYMMDD, a recent first \
-                 of the month)",
+                 about three months, and daily ones after a week; name another with \
+                 --osm-snapshot YYMMDD, or fetch the newest with --refresh)",
                 region.id
             )
         })?
@@ -28,9 +49,8 @@ pub fn osm(agent: &Agent, region: &Region, snapshot: &str) -> Result<Vec<Job>> {
         .next()
         .context("empty .md5 file")?
         .to_owned();
-    let name = url.rsplit('/').next().unwrap_or_default();
     Ok(vec![Job {
-        path: format!("osm/{name}"),
+        path: region.pbf_path(snapshot)?,
         source: Source::Osm,
         source_id: Some(region.id.clone()),
         url,

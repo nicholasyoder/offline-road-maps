@@ -42,6 +42,14 @@ pub fn get_string(agent: &Agent, url: &str) -> Result<String> {
         .with_context(|| format!("GET {url}"))
 }
 
+/// Whether the server said there is no such file (404).
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<ureq::Error>(),
+        Some(ureq::Error::StatusCode(404))
+    )
+}
+
 pub fn get_json<T: DeserializeOwned>(agent: &Agent, url: &str) -> Result<T> {
     agent
         .get(url)

@@ -15,9 +15,8 @@ use clap::{Args, ValueEnum};
 use ureq::Agent;
 
 use manifest::{FileEntry, License, Manifest};
+use regions::Region;
 
-/// Geofabrik snapshot pinned for all Phase 0 measurements (a first-of-month extract).
-const OSM_SNAPSHOT: &str = "261001";
 const TIGER_YEAR: u16 = 2026;
 /// NAR release, `YYYYMM`.
 const NAR_RELEASE: &str = "202606";
@@ -49,9 +48,10 @@ pub struct FetchArgs {
     #[arg(long)]
     out: Option<PathBuf>,
 
-    /// Geofabrik extract date, YYMMDD.
-    #[arg(long, default_value = OSM_SNAPSHOT)]
-    osm_snapshot: String,
+    /// Geofabrik extract date, YYMMDD [default: the extract already fetched for the region,
+    /// or with none (or `--refresh`) the newest there is]
+    #[arg(long)]
+    osm_snapshot: Option<String>,
 
     #[arg(long, default_value_t = TIGER_YEAR)]
     tiger_year: u16,
@@ -134,7 +134,7 @@ enum LicenseSpec {
 
 pub fn run(args: FetchArgs, work_dir: &Path) -> Result<()> {
     ensure!(
-        args.osm_snapshot.len() == 6 && args.osm_snapshot.bytes().all(|b| b.is_ascii_digit()),
+        args.osm_snapshot.as_deref().is_none_or(is_date),
         "--osm-snapshot must be YYMMDD"
     );
     let out = args.out.clone().unwrap_or_else(|| work_dir.join("inputs"));
@@ -150,10 +150,22 @@ pub fn run(args: FetchArgs, work_dir: &Path) -> Result<()> {
         subs.join(" ")
     );
 
+    let manifest_path = out.join("manifest.toml");
+    let manifest = Manifest::load_or_default(&manifest_path)?;
+    let mut extract = None;
     let mut jobs = Vec::new();
     for &source in &args.sources {
         let planned = match source {
-            Source::Osm => sources::osm(&agent, &region, &args.osm_snapshot)?,
+            Source::Osm => {
+                let (date, planned) = plan_osm(&agent, &region, &manifest, &out, &args)?;
+                let have = match planned.is_empty() {
+                    true => ", already here (--refresh gets the newest)",
+                    false => "",
+                };
+                println!("osm: the extract of {date}{have}");
+                extract = Some(out.join(region.pbf_path(&date)?));
+                planned
+            }
             Source::Water => sources::water(),
             Source::Poly => sources::polys(&index, &region)?,
             Source::OpenAddresses => sources::openaddresses(&agent, &region)?,
@@ -166,8 +178,6 @@ pub fn run(args: FetchArgs, work_dir: &Path) -> Result<()> {
         jobs.extend(planned);
     }
 
-    let manifest_path = out.join("manifest.toml");
-    let manifest = Manifest::load_or_default(&manifest_path)?;
     let (done, todo): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
         .partition(|j| !args.refresh && is_present(&manifest, &out, j));
@@ -202,7 +212,86 @@ pub fn run(args: FetchArgs, work_dir: &Path) -> Result<()> {
         }
         bail!("{} downloads failed; rerun to retry them", failures.len());
     }
+    if let Some(p) = extract {
+        println!("the extract to build from: {}", p.display());
+    }
     Ok(())
+}
+
+/// The date of the extract to fetch, and the job unless it is there already.
+fn plan_osm(
+    agent: &Agent,
+    region: &Region,
+    manifest: &Manifest,
+    out: &Path,
+    args: &FetchArgs,
+) -> Result<(String, Vec<Job>)> {
+    let given = args.osm_snapshot.clone();
+    let named = given.is_some();
+    if let Some(date) = given.or_else(|| kept_snapshot(manifest, out, region, args.refresh)) {
+        // Not asked for again: Geofabrik may have deleted it since.
+        if !args.refresh && has_extract(manifest, out, region, &date) {
+            return Ok((date, Vec::new()));
+        }
+        match sources::osm(agent, region, &date) {
+            Ok(jobs) => return Ok((date, jobs)),
+            // One cut short too long ago to go on with.
+            Err(e) if !named && http::is_not_found(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let date = sources::newest_osm(agent, region)?;
+    let jobs = sources::osm(agent, region, &date)?;
+    Ok((date, jobs))
+}
+
+fn is_date(s: &str) -> bool {
+    s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether the region's extract of `date` is there, as the manifest records it.
+fn has_extract(manifest: &Manifest, out: &Path, region: &Region, date: &str) -> bool {
+    region.pbf_path(date).is_ok_and(|p| {
+        manifest
+            .get(&p)
+            .is_some_and(|e| std::fs::metadata(out.join(&p)).is_ok_and(|m| m.len() == e.size))
+    })
+}
+
+/// The date of the region's extract to go on with, rather than start on a newer one: the
+/// newest fetched whole, else one whose download was cut short. With `refresh`, only the
+/// latter, so that an interrupted refresh goes on too.
+fn kept_snapshot(
+    manifest: &Manifest,
+    out: &Path,
+    region: &Region,
+    refresh: bool,
+) -> Option<String> {
+    let (dir, stem) = (out.join("osm"), region.file_stem()?);
+    let mut whole: Vec<String> = Vec::new();
+    let mut partial: Vec<String> = Vec::new();
+    for f in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some((date, end)) = name
+            .strip_prefix(stem)
+            .and_then(|r| r.strip_prefix('-'))
+            .and_then(|r| r.split_once('.'))
+            .filter(|(d, _)| is_date(d))
+        else {
+            continue;
+        };
+        match end {
+            "osm.pbf" if !refresh && has_extract(manifest, out, region, date) => {
+                whole.push(date.to_owned());
+            }
+            "osm.pbf.part" => partial.push(date.to_owned()),
+            _ => {}
+        }
+    }
+    whole
+        .into_iter()
+        .max()
+        .or_else(|| partial.into_iter().max())
 }
 
 fn is_present(manifest: &Manifest, out: &Path, job: &Job) -> bool {
@@ -376,7 +465,53 @@ fn fetch_one(agent: &Agent, out: &Path, job: &Job) -> Result<FileEntry> {
 
 #[cfg(test)]
 mod tests {
-    use super::mirror;
+    use super::*;
+
+    #[test]
+    fn goes_on_with_the_extract_there_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        std::fs::create_dir(out.join("osm")).unwrap();
+        let region = Region {
+            id: "us/ohio".into(),
+            latest_pbf: "https://d/north-america/us/ohio-latest.osm.pbf".into(),
+            subdivisions: Vec::new(),
+        };
+        let mut manifest = Manifest::load_or_default(&out.join("manifest.toml")).unwrap();
+        let file = |name: &str| std::fs::write(out.join("osm").join(name), b"pbf").unwrap();
+        let kept = |m: &Manifest, refresh| kept_snapshot(m, out, &region, refresh);
+        assert_eq!(kept(&manifest, false), None);
+        // Another region's, and one the manifest does not know, are not it.
+        file("us-ohio-261201.osm.pbf");
+        file("ohio-261201.osm.pbf");
+        assert_eq!(kept(&manifest, false), None);
+        // A download cut short is gone on with, a refresh's too.
+        file("ohio-261224.osm.pbf.part");
+        file("ohio-261224.osm.pbf.part.meta");
+        assert_eq!(kept(&manifest, false).as_deref(), Some("261224"));
+        assert_eq!(kept(&manifest, true).as_deref(), Some("261224"));
+        // A whole one is kept, until a refresh.
+        manifest.upsert([FileEntry {
+            path: "osm/ohio-261201.osm.pbf".into(),
+            source: "osm".into(),
+            source_id: Some("us/ohio".into()),
+            url: String::new(),
+            metadata_url: None,
+            downloaded: String::new(),
+            size: 3,
+            sha256: String::new(),
+            md5: None,
+            license: License {
+                name: "ODbL-1.0".into(),
+                url: None,
+                attribution_required: None,
+                attribution: None,
+                share_alike: None,
+            },
+        }]);
+        assert_eq!(kept(&manifest, false).as_deref(), Some("261201"));
+        assert_eq!(kept(&manifest, true).as_deref(), Some("261224"));
+    }
 
     #[test]
     fn only_osmdata_has_a_mirror() {

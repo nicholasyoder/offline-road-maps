@@ -92,12 +92,26 @@ impl Subdivision {
 
 impl Region {
     /// Geofabrik keeps dated extracts (`ohio-261001.osm.pbf`): daily ones for about a week,
-    /// first-of-month ones for several months.
+    /// first-of-month ones for about three months.
     pub fn pbf_url(&self, snapshot: &str) -> Result<String> {
         match self.latest_pbf.strip_suffix("-latest.osm.pbf") {
             Some(base) => Ok(format!("{base}-{snapshot}.osm.pbf")),
             None => bail!("unexpected Geofabrik URL {}", self.latest_pbf),
         }
+    }
+
+    /// The extracts' file name before the date: `ohio`.
+    pub fn file_stem(&self) -> Option<&str> {
+        let name = self.latest_pbf.rsplit('/').next()?;
+        name.strip_suffix("-latest.osm.pbf")
+    }
+
+    /// Where `fetch` puts the extract of `snapshot`, under the inputs directory.
+    pub fn pbf_path(&self, snapshot: &str) -> Result<String> {
+        let stem = self
+            .file_stem()
+            .with_context(|| format!("unexpected Geofabrik URL {}", self.latest_pbf))?;
+        Ok(format!("osm/{stem}-{snapshot}.osm.pbf"))
     }
 }
 
