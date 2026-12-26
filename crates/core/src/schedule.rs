@@ -6,8 +6,10 @@
 //!
 //! Driving times are the profile's (phase 3 decision 9): no traffic or time of day. The
 //! day's window is read in the zone where the driver is: its end in the zone of the point
-//! where the day would end. Arrive-by is found by bisection on the departure, since the
-//! arrival never comes earlier for a later departure.
+//! where the day would end, on the date the day's driving began. Arrive-by is found by
+//! bisection on the departure: a later departure seldom arrives earlier (by up to an hour or
+//! two, when a night falls on the other side of a zone border), so the one found is in time
+//! but may not be quite the latest.
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned, civil};
@@ -161,46 +163,29 @@ fn instant(date: civil::Date, time: civil::Time, tz: &TimeZone) -> f64 {
 }
 
 impl Day {
-    /// The window holding `t` (Unix seconds) in `tz`, as `(start, end)`; with no end, the
-    /// day from `t` on.
-    fn window(&self, t: f64, tz: &TimeZone) -> Option<(f64, f64)> {
-        let Some(end) = self.end.filter(|&e| e != self.start) else {
-            return Some((t, f64::MAX));
-        };
+    /// The day (the date it starts on) whose window in `tz` holds `t` (Unix seconds); with
+    /// no end, the date at `t`.
+    fn holding(&self, t: f64, tz: &TimeZone) -> Option<civil::Date> {
         let today = tz.to_datetime(ts(t)).date();
-        let spill = end <= self.start;
+        if self.end.is_none_or(|e| e == self.start) {
+            return Some(today);
+        }
         [today.yesterday().ok(), Some(today)]
             .into_iter()
             .flatten()
-            .map(|d| {
-                let e = match spill {
-                    true => d.tomorrow().unwrap_or(d),
-                    false => d,
-                };
-                (instant(d, self.start, tz), instant(e, end, tz))
-            })
-            .find(|&(s, e)| s <= t + EPS && t + EPS < e)
+            .find(|&d| instant(d, self.start, tz) <= t + EPS && t + EPS < self.end_on(d, tz))
     }
 
-    /// The first end of a window after `t` in `tz`; none with no end.
-    fn next_end(&self, t: f64, tz: &TimeZone) -> f64 {
+    /// When the window of the day that starts on `d` ends in `tz`; never with no end.
+    fn end_on(&self, d: civil::Date, tz: &TimeZone) -> f64 {
         let Some(end) = self.end.filter(|&e| e != self.start) else {
             return f64::MAX;
         };
-        let today = tz.to_datetime(ts(t)).date();
-        let mut d = today.yesterday().unwrap_or(today);
-        for _ in 0..4 {
-            let e = match end <= self.start {
-                true => d.tomorrow().unwrap_or(d),
-                false => d,
-            };
-            let at = instant(e, end, tz);
-            if at > t + EPS {
-                return at;
-            }
-            d = d.tomorrow().unwrap_or(d);
-        }
-        f64::MAX
+        let e = match end <= self.start {
+            true => d.tomorrow().unwrap_or(d),
+            false => d,
+        };
+        instant(e, end, tz)
     }
 
     /// The first start after `t` (or at it, if `at` is true).
@@ -288,7 +273,9 @@ pub fn schedule(trip: &Trip, stops: &[P], settings: &Settings, local: &Local) ->
             };
             let drive: f64 = legs.iter().map(|l| l.time_s).sum::<f64>()
                 + settings.stays.iter().map(|s| s.s).sum::<f64>();
-            let mut hi = target - drive;
+            // On the minute throughout, so the departure given is one that was tried.
+            let minute = |s: f64| (s / 60.0).floor() * 60.0;
+            let mut hi = minute(target - drive);
             if arrival(hi)? > target {
                 // Back a day at a time until one arrives in time, then bisect.
                 let mut lo = hi - 86_400.0;
@@ -298,8 +285,8 @@ pub fn schedule(trip: &Trip, stops: &[P], settings: &Settings, local: &Local) ->
                         return None;
                     }
                 }
-                while hi - lo > 30.0 {
-                    let mid = (lo + hi) / 2.0;
+                while hi - lo > 60.0 {
+                    let mid = minute((lo + hi) / 2.0);
                     match arrival(mid)? <= target {
                         true => lo = mid,
                         false => hi = mid,
@@ -307,8 +294,7 @@ pub fn schedule(trip: &Trip, stops: &[P], settings: &Settings, local: &Local) ->
                 }
                 hi = lo;
             }
-            // On the minute, which still arrives in time.
-            forward(&legs, stops, settings, local, (hi / 60.0).floor() * 60.0)
+            forward(&legs, stops, settings, local, hi)
         }
     }
 }
@@ -331,13 +317,19 @@ fn forward(
     };
     let breaks = st.breaks.filter(|b| b.every_s >= MIN_BREAK_EVERY_S);
     let mut t = depart;
-    if let Some(day) = &st.day {
-        let tz = local.tz(stops[0]);
-        if day.window(t, &tz).is_none() {
-            t = day.next_start(t, &tz, true);
+    // The date of the driving day, whose window ends at its own time in each zone. A border
+    // crossed early in the day can put the clock before the window's start, or late in it
+    // past its end; the date tells the one from the other.
+    let first = local.tz(stops[0]);
+    let mut date = match st.day.map(|day| day.holding(t, &first)) {
+        Some(Some(d)) => d,
+        Some(None) => {
+            t = st.day.unwrap_or_default().next_start(t, &first, true);
             out.waited = true;
+            first.to_datetime(ts(t)).date()
         }
-    }
+        None => first.to_datetime(ts(t)).date(),
+    };
     let (mut day_n, mut nights) = (1u32, 0u32);
     let (mut day_drive, mut since_break) = (0.0f64, 0.0f64);
     let mut base = 0.0;
@@ -360,18 +352,19 @@ fn forward(
                         (chunk, kind) = (to, Some(Kind::Night));
                     }
                 }
-                // The window's end where the driver is; if that end is in another zone,
-                // the next end there instead, until the zone the day would end in is the
-                // one its end came from. Zones that never agree: the earliest end.
-                let here = local.tz(point_at(leg, done));
-                let mut tz = here.clone();
+                // The window's end where the driver is; if that end is in another zone, the
+                // end there instead, until the zone the day would end in is the one its end
+                // came from. Zones that never agree: the earliest end.
+                let mut tz = local.tz(point_at(leg, done));
+                // A long break can run into the next window.
+                if t + EPS >= day.end_on(date, &tz)
+                    && let Some(d) = day.holding(t, &tz)
+                {
+                    date = d;
+                }
                 let (mut earliest, mut settled) = (f64::MAX, None);
                 for _ in 0..3 {
-                    let to = match tz == here {
-                        true => day.window(t, &tz).map_or(0.0, |(_, e)| e - t),
-                        false => day.next_end(t, &tz) - t,
-                    }
-                    .max(0.0);
+                    let to = (day.end_on(date, &tz) - t).max(0.0);
                     earliest = earliest.min(to);
                     let there = local.tz(point_at(leg, done + to.min(chunk)));
                     if there == tz {
@@ -409,7 +402,9 @@ fn forward(
                     }
                     day_n += 1;
                     day_drive = 0.0;
-                    day.next_start(t, &tz, false)
+                    let start = day.next_start(t, &tz, false);
+                    date = tz.to_datetime(ts(start)).date();
+                    start
                 }
             };
             since_break = 0.0;
@@ -441,7 +436,14 @@ fn forward(
         let day = st.day.unwrap_or_default();
         let wait = match (&st.day, stay.overnight) {
             (_, true) => Some(day.next_start(t, &tz, false)),
-            (Some(d), false) if d.window(t, &tz).is_none() => Some(d.next_start(t, &tz, true)),
+            // The day is over here: the stay may have lasted into the next window.
+            (Some(d), false) if t + EPS >= d.end_on(date, &tz) => match d.holding(t, &tz) {
+                Some(next) => {
+                    (date, day_drive) = (next, 0.0);
+                    None
+                }
+                None => Some(d.next_start(t, &tz, true)),
+            },
             _ => None,
         };
         if let Some(until) = wait {
@@ -459,6 +461,7 @@ fn forward(
                 day: day_n,
             });
             t = until;
+            date = tz.to_datetime(ts(t)).date();
         }
     }
     Some(out)

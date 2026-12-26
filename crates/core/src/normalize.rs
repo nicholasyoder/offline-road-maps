@@ -272,6 +272,18 @@ pub fn street_key(name: &str) -> String {
 /// word, as in French elision ("l'Église" gives "l", "eglise"); any other joins it, so
 /// "Tim's" gives "tims" rather than "tim" and "s".
 pub fn search_tokens(name: &str) -> Vec<String> {
+    let text = without_apostrophes(name);
+    let mut out: Vec<String> = Vec::new();
+    for w in street_key(&text).split(' ').filter(|w| !w.is_empty()) {
+        if !out.iter().any(|o| o == w) {
+            out.push(w.to_owned());
+        }
+    }
+    out
+}
+
+/// `name` with its apostrophes joining or splitting words, as [`search_tokens`] says.
+fn without_apostrophes(name: &str) -> String {
     let mut text = String::with_capacity(name.len());
     let mut run = String::new();
     for c in name.chars() {
@@ -290,19 +302,29 @@ pub fn search_tokens(name: &str) -> Vec<String> {
         }
         text.push(c);
     }
-    let mut out: Vec<String> = Vec::new();
-    for w in street_key(&text).split(' ').filter(|w| !w.is_empty()) {
-        if !out.iter().any(|o| o == w) {
-            out.push(w.to_owned());
-        }
-    }
-    out
+    text
+}
+
+/// The last word of `text` as typed so far, folded and not expanded ("McDonald's" gives
+/// "mcdonalds", "St" "st"): what the search token it may become begins with.
+pub fn typed_token(text: &str) -> Option<String> {
+    tokens(&without_apostrophes(text)).pop()
 }
 
 /// Whether a search token names a kind of street, a direction or an article rather than
 /// saying which one: such tokens may be left out of postings when they are very common.
 pub fn is_generic(token: &str) -> bool {
     TYPES.contains(&token) || is_direction(token) || ARTICLES.contains(&token)
+}
+
+/// The words [`is_generic`] is true for.
+pub fn generic_words() -> impl Iterator<Item = &'static str> {
+    let directions = DIRECTIONS.iter().filter(|(k, v)| k == v).map(|(k, _)| *k);
+    TYPES
+        .iter()
+        .copied()
+        .chain(directions)
+        .chain(ARTICLES.iter().copied())
 }
 
 /// A postal code in its display form: a US (or Mexican) five-digit code, from ZIP+4 too
@@ -543,6 +565,9 @@ mod tests {
             ["rue", "de", "l", "eglise"]
         );
         assert_eq!(search_tokens("Jackie’s Bend"), ["jackies", "bend"]);
+        assert_eq!(typed_token("McDonald's").as_deref(), Some("mcdonalds"));
+        assert_eq!(typed_token("Rue de l'Ég").as_deref(), Some("eg"));
+        assert_eq!(typed_token("'"), None);
         assert!(is_generic("street") && is_generic("north") && is_generic("de"));
         assert!(!is_generic("main"));
     }

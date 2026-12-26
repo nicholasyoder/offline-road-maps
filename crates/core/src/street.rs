@@ -351,8 +351,9 @@ impl Streets {
 
     /// Calls `f` for every street in order, reading each block once without caching it.
     pub fn for_each(&self, mut f: impl FnMut(u32, Street, &Geometry)) -> io::Result<()> {
-        if self.sstr.blocks() != self.sgeo.blocks() {
-            // Both are cut at the same streets by the builder; fall back to lookups if not.
+        let n = self.sstr.blocks();
+        if n != self.sgeo.blocks() || (0..n).any(|b| self.sstr.first(b) != self.sgeo.first(b)) {
+            // Each section is cut by its own size, so the blocks need not match.
             for id in 0..self.count() {
                 f(id, self.street(id)?, &*self.geometry(id)?);
             }

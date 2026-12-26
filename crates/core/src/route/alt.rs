@@ -138,6 +138,22 @@ impl Packed {
     }
 }
 
+/// The avoid flags `leg` drives on between the segments its stops are on. A stop on a toll
+/// road is reached along it whatever is avoided ([`Leg::broken`] says so), but that alone
+/// does not open the other toll roads to the alternatives.
+fn had_to_use(leg: &Leg, from: &Snap, to: &Snap) -> u8 {
+    let n = leg.pieces.len();
+    leg.pieces
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| {
+            let own =
+                (i == 0 && p.dir >> 1 == from.segment) || (i + 1 == n && p.dir >> 1 == to.segment);
+            !own
+        })
+        .fold(0, |f, (_, p)| f | p.flags & AVOID)
+}
+
 impl Routing {
     /// The alternatives to `quickest`, the leg [`Self::leg_avoiding`] routes from `from` to
     /// `to`, on the edges it was routed on. `None` once `stop` returns true; it is asked
@@ -183,7 +199,7 @@ impl Routing {
             return Ok(out);
         }
         // The flags the quickest leg had to use are allowed, as they were for it.
-        let avoid = avoid & AVOID & !quickest.broken;
+        let avoid = avoid & AVOID & !had_to_use(quickest, from, to);
         let opt = quickest.weight;
         let bound = (f64::from(opt) * (1.0 + params.stretch)).floor() as u32;
         let (a, b) = (self.segment(from.segment)?, self.segment(to.segment)?);
@@ -379,4 +395,50 @@ pub fn via_road_of(route: &Leg, roads: &[Road], others: &[&Leg]) -> Option<Road>
         .into_values()
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, i)| roads[i].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FERRY, Piece, TOLL};
+    use super::*;
+
+    #[test]
+    fn a_stop_on_a_toll_road_does_not_open_the_others() {
+        let snap = |segment| Snap {
+            segment,
+            along: 0.5,
+            point: [0, 0],
+            dist_m: 0.0,
+            on_street: false,
+            small: false,
+        };
+        let leg = |pieces: &[(u32, u8)]| Leg {
+            weight: 0,
+            time_s: 0.0,
+            metres: 0.0,
+            pieces: pieces
+                .iter()
+                .map(|&(segment, flags)| Piece {
+                    dir: segment << 1,
+                    start: 0.0,
+                    end: 1.0,
+                    metres: 1.0,
+                    time_s: 1.0,
+                    points: 0..2,
+                    flags,
+                })
+                .collect(),
+            points: Vec::new(),
+            uses: 0,
+            broken: 0,
+            settled: 0,
+        };
+        let (a, b) = (snap(1), snap(9));
+        let had = |pieces: &[(u32, u8)]| had_to_use(&leg(pieces), &a, &b);
+        assert_eq!(had(&[(1, TOLL), (2, 0), (9, TOLL)]), 0);
+        assert_eq!(had(&[(1, TOLL), (2, FERRY), (9, 0)]), FERRY);
+        // A stop at its segment's end: the leg's first piece is a segment of the graph.
+        assert_eq!(had(&[(2, TOLL), (9, 0)]), TOLL);
+        assert_eq!(had(&[]), 0);
+    }
 }

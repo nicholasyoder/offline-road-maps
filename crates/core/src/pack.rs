@@ -82,12 +82,13 @@ pub fn chunk_path(dir: &Path, name: &str, index: u32) -> PathBuf {
     dir.join(format!("{name}.omp.{index:03}"))
 }
 
-/// Whether `p` is a pack's first chunk: a file named `<name>.omp.000`.
+/// Whether `p` is a pack's first chunk: a file named `<name>.omp.000`, but not the
+/// `._<name>.omp.000` that macOS writes beside it on a FAT or exFAT stick.
 pub fn is_first_chunk(p: &Path) -> bool {
     p.is_file()
         && p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".omp.000"))
+            .is_some_and(|n| n.ends_with(".omp.000") && !n.starts_with("._"))
 }
 
 /// The first chunks in `dir` (not in its subfolders), sorted; none if it can't be read.
@@ -653,6 +654,16 @@ mod tests {
         assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(calls, 1);
         assert!(p.read_section(&tdat).is_err());
+    }
+
+    #[test]
+    fn finds_first_chunks_but_not_macos_companions() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["._a.omp.000", "a.omp.000", "a.omp.001", "b.omp.000"] {
+            std::fs::write(dir.path().join(f), b"").unwrap();
+        }
+        let want = ["a.omp.000", "b.omp.000"].map(|f| dir.path().join(f));
+        assert_eq!(first_chunks(dir.path()), want);
     }
 
     #[test]

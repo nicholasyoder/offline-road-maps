@@ -463,3 +463,148 @@ fn a_day_that_starts_in_one_zone_ends_by_the_next() {
     let s = schedule(&trip, &stops, &st, &local).unwrap();
     assert_eq!(show(&s.events[0].from), "2026-07-13 18:00 MDT");
 }
+
+#[test]
+fn a_stop_just_over_a_border_is_not_a_night() {
+    // Leaving at 8:00 CDT, half an hour from Mountain Time: at the stop there it is 7:45, but
+    // the day has begun, so no night, and it still ends at 18:00 MDT.
+    let z = zones(&[
+        ("America/Chicago", vec![boxed(30.0, -101.0, 45.0, -95.0)]),
+        ("America/Denver", vec![boxed(30.0, -110.0, 45.0, -101.0)]),
+    ]);
+    let local = Local {
+        zones: Some(&z),
+        fallback: TimeZone::UTC,
+    };
+    let (trip, stops) = trip(
+        &[(40.0, -100.9), (40.0, -101.3), (40.0, -109.0)],
+        &[0.75, 11.0],
+    );
+    let mut st = settings(When::Depart(at("America/Chicago", 2026, 7, 13, 8, 0)), 3);
+    st.day = Some(Day::default());
+    let s = schedule(&trip, &stops, &st, &local).unwrap();
+    assert_eq!(show(s.depart[1].as_ref().unwrap()), "2026-07-13 07:45 MDT");
+    assert_eq!(s.events.len(), 1, "{:?}", s.events);
+    assert_eq!(show(&s.events[0].from), "2026-07-13 18:00 MDT");
+    assert_eq!(show(s.arrival().unwrap()), "2026-07-14 08:45 MDT");
+
+    // The same with a break there, along a leg.
+    let (trip, stops) = self::trip(&[(40.0, -100.9), (40.0, -101.3)], &[2.0]);
+    st.breaks = Some(Breaks {
+        every_s: 2400.0,
+        for_s: 300.0,
+    });
+    let s = schedule(&trip, &stops, &st, &local).unwrap();
+    assert!(
+        s.events.iter().all(|e| e.kind == Kind::Break),
+        "{:?}",
+        s.events
+    );
+}
+
+#[test]
+fn a_break_in_the_last_hour_before_a_border_does_not_skip_the_night() {
+    // A stop at 17:15 CDT, a quarter of an hour from Eastern Time, where 18:00 is past.
+    let z = zones(&[
+        ("America/Chicago", vec![boxed(30.0, -90.0, 45.0, -87.0)]),
+        ("America/New_York", vec![boxed(30.0, -87.0, 45.0, -80.0)]),
+    ]);
+    let local = Local {
+        zones: Some(&z),
+        fallback: TimeZone::UTC,
+    };
+    let (trip, stops) = trip(&[(40.0, -89.5), (40.0, -87.2), (40.0, -81.0)], &[2.25, 7.0]);
+    let mut st = settings(When::Depart(at("America/Chicago", 2026, 9, 1, 15, 0)), 3);
+    st.day = Some(Day::default());
+    let s = schedule(&trip, &stops, &st, &local).unwrap();
+    let nights: Vec<&Event> = s.events.iter().filter(|e| e.kind == Kind::Night).collect();
+    assert_eq!(nights.len(), 1);
+    assert!(
+        s.arrival().unwrap().date() == date(2026, 9, 2),
+        "{:?}",
+        s.arrival()
+    );
+}
+
+#[test]
+fn a_long_stay_goes_on_in_the_next_days_window() {
+    let local = Local {
+        zones: None,
+        fallback: TimeZone::UTC,
+    };
+    let (trip, stops) = trip(&[(41.0, -87.0), (40.0, -90.0), (39.0, -93.0)], &[5.0, 6.0]);
+    let mut st = settings(When::Depart(at("UTC", 2026, 9, 1, 8, 0)), 3);
+    st.day = Some(Day {
+        max_drive_s: Some(8.0 * 3600.0),
+        ..Day::default()
+    });
+    st.stays[1].s = 20.0 * 3600.0;
+    let s = schedule(&trip, &stops, &st, &local).unwrap();
+    // 13:00 and 20 hours: 9:00 the next day, with a full day's driving left.
+    assert_eq!(show(s.depart[1].as_ref().unwrap()), "2026-09-02 09:00 UTC");
+    assert_eq!(show(s.arrival().unwrap()), "2026-09-02 15:00 UTC");
+}
+
+/// Driving stops for the night by the window's end, wherever the borders, stops and breaks
+/// fall, and arrive-by finds a departure that is in time.
+#[test]
+fn no_day_runs_past_its_window() {
+    let z = zones(&[
+        ("America/Denver", vec![boxed(30.0, -110.0, 45.0, -101.0)]),
+        ("America/Chicago", vec![boxed(30.0, -101.0, 45.0, -87.0)]),
+        ("America/New_York", vec![boxed(30.0, -87.0, 45.0, -70.0)]),
+    ]);
+    let local = Local {
+        zones: Some(&z),
+        fallback: TimeZone::UTC,
+    };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rand = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as f64
+    };
+    for case in 0..60 {
+        let pts: Vec<(f64, f64)> = (0..4).map(|_| (40.0, -109.0 + rand(380) / 10.0)).collect();
+        let hours: Vec<f64> = pts
+            .windows(2)
+            .map(|w| 0.1 + (w[1].1 - w[0].1).abs() / 1.2)
+            .collect();
+        let (trip, stops) = trip(&pts, &hours);
+        let t0 = at("America/Chicago", 2026, 9, 1, 0, 0);
+        let mut st = settings(When::Depart(t0), 4);
+        st.day = Some(Day::default());
+        st.stays[1].s = rand(4) * 1800.0;
+        if case % 2 == 0 {
+            st.breaks = Some(Breaks {
+                every_s: 7200.0,
+                for_s: 900.0,
+            });
+        }
+        for k in (0..48).step_by(3) {
+            st.when = When::Depart(ts(secs(t0) + f64::from(k) * 1800.0));
+            let s = schedule(&trip, &stops, &st, &local).unwrap();
+            let mut from = secs(s.departure().unwrap().timestamp());
+            for e in s.events.iter().filter(|e| e.kind == Kind::Night) {
+                assert!(
+                    secs(e.from.timestamp()) - from <= 12.0 * 3600.0,
+                    "{case} {k}: {:?}",
+                    s.events
+                );
+                // A break that starts by 18:00 is taken before the night.
+                assert!(
+                    e.from.time() <= civil::time(18, 15, 1, 0) || e.stop.is_some(),
+                    "{case} {k} {e:?}"
+                );
+                from = secs(e.until.timestamp());
+            }
+            let a = secs(s.arrival().unwrap().timestamp());
+            assert!(a - from <= 12.0 * 3600.0, "{case} {k}: {:?}", s.events);
+        }
+        let target = secs(t0) + 10.0 * 86_400.0 + rand(1440) * 60.0;
+        st.when = When::ArriveBy(ts(target));
+        let s = schedule(&trip, &stops, &st, &local).unwrap();
+        assert!(secs(s.arrival().unwrap().timestamp()) <= target, "{case}");
+    }
+}

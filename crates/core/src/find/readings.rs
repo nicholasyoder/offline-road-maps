@@ -4,7 +4,7 @@ use std::io;
 
 use super::candidates::MAX_LOCALITIES;
 use super::{Hit, HitKind, QTok, Reading, Run, Scored};
-use crate::normalize::{is_generic, search_tokens, tokens};
+use crate::normalize::{is_generic, search_tokens, tokens, typed_token};
 use crate::query::{Number, Parsed, Word};
 use crate::search::Search;
 
@@ -338,13 +338,43 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
         })
         .collect();
     if prefix
-        && let Some(raw) = words.last().and_then(|w| tokens(&w.text).pop())
-        && let Some(last) = out.last_mut()
+        && let Some(raw) = words.last().and_then(|w| typed_token(&w.text))
+        && let Some(i) = {
+            // The directions go last ("N Hig" gives "hig", "north"), so look for the word's
+            // own token; the last if it became part of another ("Twenty-Fir").
+            let own = words.last().and_then(|w| search_tokens(&w.text).pop());
+            out.iter()
+                .rposition(|q| Some(&q.text) == own.as_ref())
+                .or(out.len().checked_sub(1))
+        }
     {
+        let last = &mut out[i];
         last.prefix = Some(raw);
         // Being typed, it may become anything: a type word is not yet known to be one.
         last.generic = false;
         last.weight = 1.0;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_word_being_typed_is_the_prefix() {
+        let prefix = |q: &str| -> Vec<(String, String)> {
+            qtoks(&crate::query::words(q), true)
+                .into_iter()
+                .filter_map(|q| Some((q.text, q.prefix?)))
+                .collect()
+        };
+        let one = |t: &str, p: &str| vec![(t.to_owned(), p.to_owned())];
+        assert_eq!(prefix("N Hig"), one("hig", "hig"));
+        assert_eq!(prefix("N High St"), one("street", "st"));
+        assert_eq!(prefix("High S"), one("south", "s"));
+        assert_eq!(prefix("McDonald's"), one("mcdonalds", "mcdonalds"));
+        assert_eq!(prefix("Twenty First"), one("21", "first"));
+        assert!(prefix("'").is_empty());
+    }
 }

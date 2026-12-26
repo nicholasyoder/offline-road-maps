@@ -336,7 +336,12 @@ impl Index {
                         out.push((eid, e.clone()));
                     }
                 }
-                id = first.saturating_add(entries.len().max(1) as u32);
+                let next = first.saturating_add(entries.len() as u32);
+                if next <= id {
+                    // A damaged index: going on would read this block again for good.
+                    return Err(invalid("SENT block holds fewer entries"));
+                }
+                id = next;
             }
         }
         Ok(out)

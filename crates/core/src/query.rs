@@ -37,8 +37,7 @@ pub struct Parsed {
     pub prefix: bool,
 }
 
-/// Words that introduce a unit; "ste" (Suite) only before a number, since it is also
-/// Sainte.
+/// Words that introduce a unit; those in [`NUMBER_ONLY`] only before a number.
 const UNIT_MARKERS: &[&str] = &[
     "apt",
     "apartment",
@@ -54,7 +53,13 @@ const UNIT_MARKERS: &[&str] = &[
     "room",
     "rm",
     "lot",
+    "floor",
+    "bldg",
+    "building",
 ];
+
+/// Unit markers that are also something else: Sainte, Bureau (Illinois), a local road.
+const NUMBER_ONLY: &[&str] = &["ste", "bureau", "local", "lot", "floor"];
 
 /// Splits on spaces and commas; a comma is kept as a mark on the word before it.
 pub fn words(text: &str) -> Vec<Word> {
@@ -97,6 +102,68 @@ fn ordinal_street(first: &str, next: &str) -> bool {
     ordinal && typ
 }
 
+/// Route designators often written against their number.
+const ROUTES: &[&str] = &[
+    "i", "us", "sr", "sh", "oh", "cr", "tr", "fm", "hwy", "rt", "rte",
+];
+
+/// The query with a space between a route's designator and its number ("I75", "US23"), the
+/// other way to read it; `None` if it has none.
+pub fn split_routes(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut split = false;
+    for piece in text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';')) {
+        let word = piece.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
+        let letters = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let (name, number) = word.split_at(letters);
+        if (1..=4).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && ROUTES.iter().any(|r| r.eq_ignore_ascii_case(name))
+        {
+            split = true;
+            out.push_str(name);
+            out.push(' ');
+            out.push_str(&piece[letters..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    split.then_some(out)
+}
+
+/// How many of the last words name a country ("USA", "United States").
+fn country_words(w: &[Word]) -> usize {
+    let last = |k: usize| -> String {
+        w[w.len() - k..]
+            .iter()
+            .map(|w| w.text.replace('.', "").to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match w.len() {
+        2.. if matches!(
+            last(1).as_str(),
+            "usa" | "us" | "canada" | "mexico" | "méxico"
+        ) =>
+        {
+            1
+        }
+        3.. if last(2) == "united states" => 2,
+        _ => 0,
+    }
+}
+
+/// Whether the last word is a five-digit code (with +4 or not), or the last one or two are
+/// a Canadian code.
+fn ends_in_postcode(w: &[Word]) -> bool {
+    let canadian = |t: &str| normalize::postcode(t).is_some_and(|c| c.contains(' '));
+    match w {
+        [.., b] if b.text.len() >= 5 && normalize::postcode(&b.text).is_some() => true,
+        [.., a, b] => a.text.len() == 3 && canadian(&format!("{}{}", a.text, b.text)),
+        _ => false,
+    }
+}
+
 /// Parses a query. `prefix` says the last word may be incomplete (typing); a trailing space
 /// ends it.
 pub fn parse(text: &str, prefix: bool) -> Parsed {
@@ -125,7 +192,8 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
         let unit_marker = t == "#"
             || UNIT_MARKERS.contains(&marker.as_str())
                 && value_next
-                && (marker != "ste" || next.is_some_and(|n| is_number_like(&n.text)));
+                && (!NUMBER_ONLY.contains(&marker.as_str())
+                    || next.is_some_and(|n| is_number_like(&n.text)));
         if unit_marker && let Some(v) = next {
             let value = v
                 .text
@@ -141,6 +209,12 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
             continue;
         }
         i += 1;
+    }
+
+    // A country after the postal code, as map sites write addresses, says nothing more.
+    let k = country_words(&w);
+    if k > 0 && ends_in_postcode(&w[..w.len() - k]) {
+        w.truncate(w.len() - k);
     }
 
     // A postal code after the first word: "45201", "45201-1234", "K7L 3N6", "K7L3N6".
@@ -172,6 +246,13 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
     } else if w.len() == 1 && normalize::postcode(&w[0].text).is_some_and(|c| c.contains(' ')) {
         // A Canadian code typed as one word stays a word, in token form.
         w[0].text = normalize::postcode_token(&normalize::postcode(&w[0].text).unwrap());
+    } else if w.len() == 1
+        && w[0].text.len() == 10
+        && w[0].text.as_bytes()[5] == b'-'
+        && let Some(code) = normalize::postcode(&w[0].text)
+    {
+        // ZIP+4 alone: the ZIP.
+        w[0].text = code;
     }
     // A Canadian code typed as two words, alone: one word.
     if w.len() == 2
@@ -307,6 +388,47 @@ mod tests {
         assert!(p.numbers.is_empty(), "an ordinal street");
         assert_eq!(texts(&p), ["4e", "Rue", "Québec"]);
         assert_eq!(number(&parse("4E Main St", false)), Some((4, "E", None)));
+    }
+
+    #[test]
+    fn leaves_out_the_country_after_a_postal_code() {
+        for q in [
+            "123 Main St, Columbus, OH 43215, USA",
+            "123 Main St Columbus OH 43215-1234 United States",
+        ] {
+            let p = parse(q, true);
+            assert_eq!(p.postcode.as_deref(), Some("43215"), "{q}");
+            assert_eq!(texts(&p), ["Main", "St", "Columbus", "OH"], "{q}");
+        }
+        let p = parse("4 Main St, Kingston, ON K7L 3N6, Canada", true);
+        assert_eq!(p.postcode.as_deref(), Some("K7L 3N6"));
+        assert_eq!(texts(&p), ["Main", "St", "Kingston", "ON"]);
+        // With no code, it may say which Paris.
+        assert_eq!(texts(&parse("Paris, Canada", true)), ["Paris", "Canada"]);
+        assert_eq!(texts(&parse("USA", true)), ["USA"]);
+        assert_eq!(texts(&parse("43215-1234", true)), ["43215"]);
+    }
+
+    #[test]
+    fn a_town_is_not_a_unit() {
+        let p = parse("5 Main St, Bureau, IL", false);
+        assert_eq!(p.unit, None);
+        assert_eq!(texts(&p), ["Main", "St", "Bureau", "IL"]);
+        let p = parse("5 Main St Floor 3, Columbus", false);
+        assert_eq!(p.unit.as_deref(), Some("3"));
+        assert_eq!(texts(&p), ["Main", "St", "Columbus"]);
+    }
+
+    #[test]
+    fn splits_a_route_from_its_number() {
+        assert_eq!(
+            split_routes("US23, Columbus").as_deref(),
+            Some("US 23, Columbus")
+        );
+        assert_eq!(split_routes("5 cr12 ").as_deref(), Some("5 cr 12 "));
+        for q in ["I-75", "US 23", "K7L3N6", "N5678 Rd", "i", "Å23", ""] {
+            assert_eq!(split_routes(q), None, "{q}");
+        }
     }
 
     #[test]

@@ -423,7 +423,9 @@ impl Routing {
             broken: 0,
             settled: 0,
         };
-        let only = pieces.len() == 1;
+        // Between two stops at one node nothing is driven, but the leg still has a line and
+        // an arrival.
+        let only = pieces.iter().all(|&(_, start, end)| end <= start);
         for (i, &(dir, start, end)) in pieces.iter().enumerate() {
             if i % STOP_EVERY == STOP_EVERY - 1 && stop() {
                 return Err(stopped());

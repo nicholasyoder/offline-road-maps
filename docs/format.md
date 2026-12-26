@@ -23,7 +23,7 @@ Status of each part:
 ## Conventions
 
 - All integers are **little-endian**. `u8`…`u64` and `i32` are fixed width.
-- `varint` is unsigned LEB128 (7 bits per byte, low bits first). `zvarint` is a varint of the zigzag value (`(v << 1) ^ (v >> 63)`).
+- `varint` is unsigned LEB128 (7 bits per byte, low bits first). `zvarint` is a varint of the zigzag value (`(v << 1) ^ (v >> 31)` of an `i32`).
 - `str` is a `varint` byte length followed by UTF-8 bytes, without a terminator.
 - **World coordinates** are Web Mercator on a `u32` grid: x and y both run 0 to 2³² − 1 across the world, with y pointing south. A tile `(z, x, y)` covers 2^(32−z) world units on each side.
 - **Degrees** in the header are `i32` in units of 10⁻⁷ degrees (about 1 cm).
@@ -34,7 +34,7 @@ Status of each part:
 
 A pack is a directory containing **chunk files** named `<name>.omp.000`, `<name>.omp.001`, …, three decimal digits, in order. `<name>` is free (e.g. `north-america-2026-10`). A pack that fits in one chunk still uses the `.000` suffix.
 
-Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack measured in phase 0 is about 11.6 GiB, so it needs three chunks.
+Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack is about 9.2 GiB (2026-11), so it needs three chunks.
 
 **Layout of each chunk file:**
 - Bytes `0..4096`: the **chunk page**. In chunk 0 it holds the pack header; in every other chunk, a chunk header. Both are described below.
@@ -43,12 +43,12 @@ Chunks exist because FAT32, the default format of most USB drives, caps a file a
 **Virtual address space.** The reader presents the chunks as one address space of `chunk_count × chunk_capacity` bytes. Virtual offset `v` lives in chunk `v / chunk_capacity`, at file offset `4096 + v % chunk_capacity`. Every chunk except the last is exactly `4096 + chunk_capacity` bytes long. The default `chunk_capacity` is 2³² − 2²⁰ (4 GiB − 1 MiB), which keeps each file under the FAT32 limit; any multiple of 4096 that does that is valid, and tests use small values.
 
 **Sections and chunk boundaries.** Each section has a flag that says which rule it follows:
-- **Contiguous** (flag bit 0 clear): the section lies inside one chunk, so the reader can hand out one `&[u8]` (one `mmap`) for it. If it would cross a boundary, the writer starts it at the next chunk instead. A contiguous section can be at most `chunk_capacity` long.
+- **Contiguous** (flag bit 0 clear): the section lies inside one chunk, so one positioned read gets it, or any part of it. If it would cross a boundary, the writer starts it at the next chunk instead. A contiguous section can be at most `chunk_capacity` long.
 - **Spanning** (flag bit 0 set): the section may cross chunk boundaries, but none of its **records** does. The section defines what a record is (one tile for `TDAT`, one zstd block for `ASTR`). The writer pads with zero bytes before a record that would cross a boundary, and the section's own index points past the padding. The reader reads one record at a time and never sees a boundary.
 
 The tile data of a continent is several GiB, so it must be spanning. So are the larger routing sections (`RCHE` and `RGEO` are over 1 GiB each for North America), whose records are their blocks, so that none of them pads to the next chunk. The other sections are under 1 GiB for North America and are contiguous.
 
-**Alignment.** Every section starts at a virtual offset that is a multiple of 4096, so it can be memory-mapped. The gap before it is zero-filled.
+**Alignment.** Every section starts at a virtual offset that is a multiple of 4096. The reader uses positioned reads, never `mmap` (a stick pulled out is then a read error, not a crash). The gap before it is zero-filled.
 
 ## Pack header (chunk 0, bytes 0..4096)
 
@@ -56,7 +56,7 @@ The tile data of a continent is several GiB, so it must be spanning. So are the 
 |---:|---|---|
 | 0 | `[u8; 8]` | Magic `89 4F 4D 50 0D 0A 1A 0A` (`\x89OMP\r\n\x1a\n`). Like PNG's, it catches text-mode and 7-bit transfers. |
 | 8 | `u16` | Major version (currently 0) |
-| 10 | `u16` | Minor version (currently 6) |
+| 10 | `u16` | Minor version (currently 7) |
 | 12 | `u32` | Header length used, in bytes (fields plus strings; the rest of the page is zero) |
 | 16 | `[u8; 16]` | Pack ID: random, chosen at build time. Each chunk header repeats it. |
 | 32 | `u64` | Chunk capacity |
@@ -107,7 +107,7 @@ Each section ID appears at most once. Sections do not overlap. The table itself 
 
 ## Checksums
 
-Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 11 GiB from a USB 2 drive would take minutes. Instead:
+Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 9 GiB from a USB 2 drive would take minutes. Instead:
 - The header, the chunk headers and the section table are checked on every open. They are small.
 - A **"Verify pack"** command hashes every section and reports any that fail. The app suggests running it after copying a pack, and when a decode fails.
 - The JSON sections' zstd frames also carry zstd's own content checksum. **Tile frames do not** (0.3): at 8 bytes a frame with the magic number, they cost 253 MiB on North America. A damaged tile usually fails in zstd or in the payload decoder, which return an error and never panic (a fuzz test in `omp-core::tile` checks this); when it decodes anyway, it draws wrong until "Verify pack" finds it.
@@ -339,7 +339,7 @@ edge  = target:zvarint  (weight << 3 | flags):varint  mid:zvarint
 - `target` is a delta from the previous edge's target in the same list, the first from *v*.
 - `weight`: tenths of a second, the restricted-road and U-turn penalties included. `flags`: bit 0 **toll**, bit 1 **ferry**, bit 2 **shortcut**. A shortcut's toll and ferry bits are the union of its halves'.
 - `mid`: for a shortcut, its **middle node**, as a delta from *v*; for a base edge, its **segment direction** (`segment << 1 | reversed`, see `RGEO`), as a delta from the previous base edge's in the block (from 0 at the start of each block). Keeping them in the record means unpacking reads only the middle nodes' blocks (step 3.3 measured 12 pages outside the top per long Ohio route this way, against 99 with them in an array of their own; North America 732 against 1,331).
-- `small`: the node is in a strongly connected component of fewer than 1,000 nodes, so snapping avoids it.
+- `small`: the node, and every copy turn restrictions made of it, is in a strongly connected component of fewer than 1,000 nodes, so snapping avoids it.
 - **Queries:** search forward from the start on up edges and backward from the end on down edges, skipping edges whose flags are avoided; the best meeting node gives the route. Toll and ferry edges stay in the hierarchy, and a shortcut was only left out where a witness path with no flag it lacked existed, so one hierarchy answers each combination of avoided flags exactly (phase 3 decision 3).
 - **Unpacking** a shortcut from *a* to *b* through *m*: among *m*'s down edges, one from *a*, and among its up edges, one to *b*, whose weights add up to the shortcut's and whose flags together equal its toll and ferry bits; then each half in turn, down to base edges.
 
@@ -355,7 +355,7 @@ direction = time:varint  flags:varint  head:varint
 ```
 
 - `a` and `b` are its plain end nodes: `a` as a delta from the previous segment's `a` in the block (from 0), `b` as a delta from `a`.
-- `bits`: `class << 3 | roundabout << 2 | small << 1 | oneway`. `class` is the road class as in `SSTR` (0–18), or 19 for a ferry. `roundabout` from `junction=roundabout|circular`. `small`: `a` is in a small component. `oneway`: there is no `backward`.
+- `bits`: `class << 3 | roundabout << 2 | small << 1 | oneway`. `class` is the road class as in `SSTR` (0–18), or 19 for a ferry. `roundabout` from `junction=roundabout|circular`. `small`: no node or copy in the large network leaves by the segment, so snapping avoids it. `oneway`: there is no `backward`.
 - `street`: the street ID + 1 of the way's piece in `SSTR`, for its name and refs; 0 if it has none (an unnamed road, a ferry).
 - `label`: an index into `RNAM`; 0, the empty label, for none.
 - `decimetres`: the way's length between the two nodes, before simplification.

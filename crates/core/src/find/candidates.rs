@@ -11,7 +11,7 @@ use super::score::{match_name, place_radius_m};
 use super::{Locality, QTok, Reading, Run};
 use crate::fuzzy;
 use crate::geo;
-use crate::normalize::search_tokens;
+use crate::normalize::{generic_words, is_generic, search_tokens};
 use crate::query::Parsed;
 use crate::search::{Entry, Kind};
 
@@ -110,6 +110,16 @@ pub(super) struct Read {
     whole: bool,
 }
 
+/// The entries a name's tokens give.
+#[derive(Default)]
+pub(super) struct NameIds {
+    /// Those holding every telling token, as far as the lists read say.
+    pub(super) ids: Vec<u32>,
+    /// When the word being typed may be one whose list was not read whole: those holding
+    /// the other tokens. They may match too.
+    pub(super) loose: Vec<u32>,
+}
+
 /// Localities as found: the entries read and the localities kept.
 pub(super) struct Towns {
     ids: usize,
@@ -200,16 +210,19 @@ impl Run<'_> {
     }
 
     /// The entries that may match token `q`: its postings, its completions if it is being
-    /// typed, and the tokens near it when fuzzy. `None` if it should not narrow the
-    /// candidates: a generic token left out of postings.
-    fn token_ids(&mut self, q: &QTok) -> io::Result<Option<Vec<u32>>> {
+    /// typed, and the tokens near it when fuzzy. And whether that is all of them: not for a
+    /// generic token left out of postings, nor for a word being typed that may become one
+    /// ("Wilshire Bl"), whose list may leave out any candidate.
+    fn token_ids(&mut self, q: &QTok) -> io::Result<(Vec<u32>, bool)> {
         let mut lists = Vec::new();
+        let mut whole = true;
         let exact = self.postings(&q.text, MAX_POSTINGS)?;
         if let Some((ids, stopped)) = exact {
-            if stopped && q.generic {
-                return Ok(None);
-            }
+            whole = !(stopped && is_generic(&q.text));
             lists.push(ids);
+            if !whole && q.generic {
+                return Ok((union(lists), false));
+            }
         }
         if let Some(p) = &q.prefix {
             let map = self.s.index.tokens();
@@ -219,6 +232,14 @@ impl Run<'_> {
                 found.push(String::from_utf8_lossy(k).into_owned());
                 if found.len() >= self.b.expansions {
                     break;
+                }
+            }
+            // Street types and directions are the likeliest completions, and their lists
+            // are long: one left out, or longer than is read here, may hold any candidate.
+            for g in generic_words().filter(|g| g.starts_with(p.as_str())) {
+                if let Some((ids, stopped)) = self.postings(g, self.b.expansion_ids)? {
+                    whole &= !stopped && ids.len() < self.b.expansion_ids;
+                    lists.push(ids);
                 }
             }
             for t in found {
@@ -234,11 +255,11 @@ impl Run<'_> {
                 }
             }
         }
-        Ok(Some(union(lists)))
+        Ok((union(lists), whole))
     }
 
     /// The entries holding every telling token of `qs` (all of them if none is telling).
-    pub(super) fn name_ids(&mut self, qs: &[QTok]) -> io::Result<Rc<Vec<u32>>> {
+    pub(super) fn name_ids(&mut self, qs: &[QTok]) -> io::Result<Rc<NameIds>> {
         let key: String = qs
             .iter()
             .map(|q| {
@@ -256,36 +277,37 @@ impl Run<'_> {
         Ok(v)
     }
 
-    fn intersect_tokens(&mut self, qs: &[QTok]) -> io::Result<Vec<u32>> {
-        let mut lists: Vec<Vec<u32>> = Vec::new();
+    fn intersect_tokens(&mut self, qs: &[QTok]) -> io::Result<NameIds> {
+        // Per token, its entries and whether that is all of them.
+        let mut lists: Vec<(Vec<u32>, bool)> = Vec::new();
         let telling = qs.iter().any(|q| !q.generic);
         for q in qs {
             if telling && q.generic {
                 continue;
             }
-            match self.token_ids(q)? {
-                Some(ids) => lists.push(ids),
-                None if !telling => {
-                    // Every token is generic and left out of postings except where it is
-                    // all a name has ("Avenue Road"): those entries are posted.
-                    let ids = self.postings(&q.text, MAX_POSTINGS)?;
-                    lists.push(ids.map(|(v, _)| (*v).clone()).unwrap_or_default());
-                }
-                None => {}
-            }
+            let (ids, whole) = self.token_ids(q)?;
+            // Every token generic and left out of postings except where it is all a name
+            // has ("Avenue Road"): those entries are posted.
+            lists.push((ids, whole || !telling));
         }
-        lists.sort_by_key(Vec::len);
-        let mut it = lists.into_iter();
-        let Some(mut acc) = it.next() else {
-            return Ok(Vec::new());
+        lists.sort_by_key(|(ids, whole)| (!whole, ids.len()));
+        let n_whole = lists.iter().filter(|l| l.1).count();
+        let mut out = NameIds::default();
+        let mut it = lists.into_iter().map(|l| l.0).enumerate();
+        let Some((_, mut acc)) = it.next() else {
+            return Ok(out);
         };
-        for l in it {
+        for (i, l) in it {
+            if i == n_whole {
+                out.loose = acc.clone();
+            }
             acc = intersect(&acc, &l);
-            if acc.is_empty() {
+            if acc.is_empty() && i >= n_whole {
                 break;
             }
         }
-        Ok(acc)
+        out.ids = acc;
+        Ok(out)
     }
 
     /// Whether any word of the query is a rare token.
@@ -352,7 +374,12 @@ impl Run<'_> {
                 Rc::new(f.list[..keep].to_vec())
             });
         }
-        let ids = self.name_ids(&r.loc)?;
+        let found = self.name_ids(&r.loc)?;
+        let ids = if found.ids.is_empty() {
+            &found.loose
+        } else {
+            &found.ids
+        };
         let mut out: Vec<Locality> = Vec::new();
         for (i, &id) in ids.iter().take(max_ids).enumerate() {
             if i % 256 == 255 {

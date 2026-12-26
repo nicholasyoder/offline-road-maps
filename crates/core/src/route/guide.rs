@@ -619,12 +619,28 @@ impl Guide<'_> {
     }
 
     fn infos(&mut self, leg: &Leg) -> io::Result<Vec<Info>> {
+        // The segment's fields without a copy of its points.
+        struct Ends {
+            a: u32,
+            b: u32,
+            class: u8,
+            roundabout: bool,
+            street: Option<u32>,
+            label: Option<u32>,
+        }
         let mut out = Vec::with_capacity(leg.pieces.len());
         for (i, p) in leg.pieces.iter().enumerate() {
             if i % STOP_EVERY == STOP_EVERY - 1 && (self.stop)() {
                 return Err(stopped());
             }
-            let seg = self.r.segment(p.dir >> 1)?;
+            let seg = self.r.with_segment(p.dir >> 1, |s| Ends {
+                a: s.a,
+                b: s.b,
+                class: s.class,
+                roundabout: s.roundabout,
+                street: s.street,
+                label: s.label,
+            })?;
             let label = match seg.label {
                 Some(l) => self.r.label(l)?,
                 None => super::Label::default(),
@@ -699,11 +715,14 @@ impl Guide<'_> {
             let (prev, cur) = (&info[k - 1], &info[k]);
             let (v, p, in_b, out_b) = joint(k);
             let angle = turn_angle(in_b, out_b);
-            // The end of a ramp onto the road its step named.
+            // The end of a ramp onto the road its step named, or the way off a roundabout,
+            // however sharp: its step said which exit to take.
             let announced = steps.last().is_some_and(|s| {
-                s.road_at == k && s.road_at > s.piece && info[k].road.same(&info[s.road_at].road)
+                s.road_at == k
+                    && s.road_at > s.piece
+                    && (s.kind == Kind::Roundabout || angle.abs() <= 45.0)
             });
-            if announced && angle.abs() <= 45.0 && !cur.roundabout && !cur.ferry() {
+            if announced && !cur.roundabout && !cur.ferry() {
                 k += 1;
                 continue;
             }

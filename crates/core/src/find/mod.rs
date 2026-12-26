@@ -33,7 +33,7 @@ use crate::normalize::search_tokens;
 use crate::query::{self, Number, Parsed, Word};
 use crate::search::{Entry, Kind, Search};
 
-use candidates::{Bounds, LEVELS, LocalityKey, Read, Towns};
+use candidates::{Bounds, LEVELS, LocalityKey, NameIds, Read, Towns};
 use hits::same;
 pub use numbers::number_text;
 
@@ -175,7 +175,7 @@ struct Run<'a> {
     /// Per entry, its names' tokens.
     names: HashMap<u32, Rc<Vec<Vec<String>>>>,
     /// Candidate IDs per list of query tokens.
-    name_ids: HashMap<String, Rc<Vec<u32>>>,
+    name_ids: HashMap<String, Rc<NameIds>>,
     /// Context tokens per town and deepest area.
     contexts: HashMap<(Option<u32>, Option<u32>), Rc<Tokens>>,
     towns: HashMap<u32, Rc<Vec<String>>>,
@@ -233,6 +233,7 @@ impl Search {
     pub fn start(&self, req: &Request) -> Session<'_> {
         Session {
             parsed: query::parse(req.text, req.prefix),
+            split: query::split_routes(req.text).map(|t| query::parse(&t, req.prefix)),
             prefix: req.prefix,
             run: Run {
                 s: self,
@@ -267,6 +268,8 @@ impl Search {
 /// read. A session holds `Rc`s, so it stays on the thread that started it.
 pub struct Session<'a> {
     parsed: Parsed,
+    /// The query with "US23" read as "US 23", searched beside it.
+    split: Option<Parsed>,
     prefix: bool,
     run: Run<'a>,
     /// Every hit found so far, before duplicates are removed.
@@ -321,12 +324,19 @@ impl Session<'_> {
     /// The hits of one level: the exact pass, then within edits and without the words
     /// being typed when it calls for them.
     fn passes(&mut self) -> io::Result<Vec<Hit>> {
-        let (run, parsed) = (&mut self.run, &self.parsed);
+        let (run, parsed, split) = (&mut self.run, &self.parsed, &self.split);
+        let all = |run: &mut Run| -> io::Result<Vec<Hit>> {
+            let mut hits = run.all(parsed)?;
+            if let Some(p) = split {
+                hits.extend(run.all(p)?);
+            }
+            Ok(hits)
+        };
         let always = run.b.always;
         run.fuzzy = false;
         run.rare = false;
         run.unfinished = false;
-        let mut hits = run.all(parsed)?;
+        let mut hits = all(run)?;
         // A second pass within edits: of every token if nothing matched exactly, else of
         // the rare ones ("Clevland" is a street, but more likely Cleveland), unless an
         // address was found. The deeper levels run it within edits of every token.
@@ -335,7 +345,7 @@ impl Session<'_> {
         if always || !exact || !address && run.any_rare(parsed)? {
             run.fuzzy = always || !exact;
             run.rare = true;
-            for mut h in run.all(parsed)? {
+            for mut h in all(run)? {
                 h.exact = false;
                 hits.push(h);
             }
@@ -347,7 +357,7 @@ impl Session<'_> {
         // levels try it whatever was found, below what uses those words.
         if (always || hits.is_empty()) && self.prefix {
             run.unfinished = true;
-            let found = run.all(parsed);
+            let found = all(run);
             run.unfinished = false;
             for mut h in found? {
                 h.exact = false;
@@ -418,7 +428,7 @@ impl Session<'_> {
                 .sum::<usize>()
             + r.name_ids
                 .iter()
-                .map(|(k, v)| 48 + k.len() + 4 * v.len())
+                .map(|(k, v)| 48 + k.len() + 4 * (v.ids.len() + v.loose.len()))
                 .sum::<usize>()
             + r.localities
                 .values()

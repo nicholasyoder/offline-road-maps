@@ -18,6 +18,10 @@ pub const RESTRICTED_PENALTY_S: u32 = 3600;
 /// the limit (OSRM's `speed_reduction`).
 pub const MAXSPEED_FACTOR: f64 = 0.8;
 
+/// `maxspeed` values outside this, km/h, are typos (audit R9) and ignored: `4000` on a
+/// residential street makes it nearly free, and draws every route near it onto it.
+const MAXSPEED_KMH: std::ops::RangeInclusive<f64> = 5.0..=160.0;
+
 /// Ferries without a `duration`, km/h.
 pub const FERRY_KMH: f64 = 20.0;
 /// Added to every ferry crossing for waiting and boarding, seconds.
@@ -258,7 +262,10 @@ pub fn way(tags: &[(&str, &str)]) -> Result<Way, Dropped> {
             "maxspeed:type",
         ],
     )
-    .map(|v| v.and_then(parse_maxspeed).filter(|&s| s > 0.0));
+    .map(|v| {
+        v.and_then(parse_maxspeed)
+            .filter(|s| MAXSPEED_KMH.contains(s))
+    });
     let mut cap = f64::INFINITY;
     for (table, key) in [
         (SURFACE_KMH, "surface"),
@@ -515,7 +522,6 @@ pub fn node(tags: &[(&str, &str)]) -> Option<Node> {
                 match PASSABLE_BARRIERS.iter().find(|(k, _)| *k == b) {
                     Some(&(_, delay)) => {
                         n.delay_s = delay;
-                        n.toll = b == "toll_booth";
                         n.block = b == "height_restrictor"
                             && get(tags, "maxheight")
                                 .and_then(parse_metres)
@@ -532,6 +538,8 @@ pub fn node(tags: &[(&str, &str)]) -> Option<Node> {
             }
         }
     }
+    // Whatever its access tag: `motor_vehicle=yes` on a booth does not make it free.
+    n.toll = !n.block && get(tags, "barrier") == Some("toll_booth");
     if get(tags, "highway") == Some("traffic_signals") {
         n.signal = true;
         n.delay_s += SIGNAL_S;
@@ -778,6 +786,10 @@ mod tests {
             ]),
             40.0
         );
+        // Typos give the class's speed.
+        for v in ["4000", "1000 mph", "1", "0.01"] {
+            assert_eq!(s(&[("highway", "residential"), ("maxspeed", v)]), 25.0);
+        }
         // Surfaces cap the speed.
         assert_eq!(
             s(&[
@@ -860,6 +872,8 @@ mod tests {
         let gate = node(&[("barrier", "gate")]).unwrap();
         assert!(!gate.block && gate.delay_s == 10);
         let booth = node(&[("barrier", "toll_booth")]).unwrap();
+        assert!(booth.toll && !booth.block);
+        let booth = node(&[("barrier", "toll_booth"), ("motor_vehicle", "yes")]).unwrap();
         assert!(booth.toll && !booth.block);
         assert!(node(&[("barrier", "bollard")]).unwrap().block);
         assert!(node(&[("barrier", "jersey_barrier")]).unwrap().block);

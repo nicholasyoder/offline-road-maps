@@ -3,8 +3,8 @@
 //!
 //! Two kinds of damage: bytes flipped where the section lies in the file, as a bad stick
 //! does; and bytes flipped inside a decompressed block that is compressed again and put
-//! back, which zstd's checksum would otherwise stop before any decoder saw it (a builder
-//! bug, or damage the checksum misses). Unoptimized, so a sum that overflows panics here,
+//! back, so the decoders see damage that zstd itself might have stopped (a builder bug, or
+//! damage that still decompresses: the blocks' frames have no checksum since format 0.7). Unoptimized, so a sum that overflows panics here,
 //! where release builds would wrap.
 //!
 //! `OMP_TEST_PACK=<first chunk> cargo test -p omp-core -- --ignored --nocapture damaged`,
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::xxh3_64;
-use zstd::zstd_safe::DCtx;
+use zstd::zstd_safe::{DCtx, DDict};
 
 use crate::geo::P;
 use crate::pack::{self, PAGE, Pack};
@@ -402,21 +402,60 @@ impl Subject {
 }
 
 /// How a section's bytes can be decompressed, to damage what the decoders see.
+#[derive(Clone)]
 enum Sealed {
     /// One zstd frame (`META`, `RHDR`, `SADM`, …).
     Frame(Vec<u8>),
     /// The blocked layout: `count`, and each block's `first` and decompressed bytes.
     Blocks(u32, Vec<(u32, Vec<u8>)>),
+    /// `RCHE`, whose index holds only offsets: `nodes`, and each block's decompressed bytes.
+    Nodes(u32, Vec<Vec<u8>>),
 }
 
-fn unseal(b: &[u8]) -> Option<Sealed> {
+impl Sealed {
+    /// The bytes of one frame, picked by `rng`, and what to call it.
+    fn pick(&mut self, rng: &mut Rng) -> (&mut Vec<u8>, String) {
+        match self {
+            Sealed::Frame(raw) => (raw, "the frame".into()),
+            Sealed::Blocks(_, blocks) => {
+                let i = rng.below(blocks.len());
+                (&mut blocks[i].1, format!("block {i}"))
+            }
+            Sealed::Nodes(_, blocks) => {
+                let i = rng.below(blocks.len());
+                (&mut blocks[i], format!("block {i}"))
+            }
+        }
+    }
+}
+
+/// `None` for a section that is not compressed (`TIDX`, `SFST`, …).
+fn unseal(id: [u8; 4], b: &[u8]) -> Option<Sealed> {
     let u32_at = |i: usize| -> Option<u32> {
         Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().unwrap()))
     };
     if let Ok(raw) = zframe::decompress(&mut DCtx::create(), b, None) {
         return Some(Sealed::Frame(raw));
     }
+    if matches!(&id, b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST") {
+        return None;
+    }
+    // The header of format 0.7: `count nblocks dict_offset dict_length`.
     let (count, n) = (u32_at(0)?, u32_at(4)? as usize);
+    let (d, dlen) = (u32_at(8)? as usize, u32_at(12)? as usize);
+    let dict = match dlen {
+        0 => None,
+        _ => Some(DDict::try_create(b.get(d..d + dlen)?)?),
+    };
+    if id == crate::route::RCHE {
+        let blocks = (0..n)
+            .map(|k| {
+                let (at, end) = (u32_at(16 + 4 * k)? as usize, u32_at(20 + 4 * k)? as usize);
+                zframe::decompress_block(b.get(at..end)?, dict.as_ref()).ok()
+            })
+            .collect::<Option<_>>()?;
+        return Some(Sealed::Nodes(count, blocks));
+    }
     if n == 0 || 16 + 12 * n > b.len() {
         return None;
     }
@@ -428,10 +467,7 @@ fn unseal(b: &[u8]) -> Option<Sealed> {
             u32_at(24 + 12 * i)? as usize,
         );
         let frame = b.get(at..at + len)?;
-        blocks.push((
-            first,
-            zframe::decompress(&mut DCtx::create(), frame, None).ok()?,
-        ));
+        blocks.push((first, zframe::decompress_block(frame, dict.as_ref()).ok()?));
     }
     Some(Sealed::Blocks(count, blocks))
 }
@@ -458,6 +494,20 @@ fn seal(s: &Sealed) -> Vec<u8> {
             for f in &frames {
                 out.extend_from_slice(f);
             }
+            out
+        }
+        Sealed::Nodes(count, blocks) => {
+            let frames: Vec<Vec<u8>> = blocks.iter().map(|b| compress(b)).collect();
+            let mut at = 16 + 4 * (blocks.len() as u32 + 1);
+            let mut out = Vec::new();
+            for v in [*count, blocks.len() as u32, at, 0, at] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for f in &frames {
+                at += f.len() as u32;
+                out.extend_from_slice(&at.to_le_bytes());
+            }
+            out.extend(frames.iter().flatten());
             out
         }
     }
@@ -569,7 +619,10 @@ fn damaged_sections_are_errors_not_panics() {
         }
         let g = groups(s.id);
         let original = subject.section(s).to_vec();
-        let sealed = unseal(&original);
+        let sealed = unseal(s.id, &original);
+        // So that a new layout cannot drop out of the test unnoticed.
+        let raw = matches!(&s.id, b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST");
+        assert_eq!(sealed.is_none(), raw, "{name} could not be decompressed");
         let t = Instant::now();
         for i in 0..trials {
             // On disk.
@@ -595,20 +648,10 @@ fn damaged_sections_are_errors_not_panics() {
 
             // Decompressed, damaged and compressed again.
             let Some(sealed) = &sealed else { continue };
-            let damaged = match sealed {
-                Sealed::Frame(raw) => {
-                    let mut raw = raw.clone();
-                    let at = damage(&mut rng, &mut raw);
-                    (Sealed::Frame(raw), format!("{at:?}"))
-                }
-                Sealed::Blocks(count, blocks) => {
-                    let mut blocks = blocks.clone();
-                    let bi = rng.below(blocks.len());
-                    let at = damage(&mut rng, &mut blocks[bi].1);
-                    (Sealed::Blocks(*count, blocks), format!("block {bi} {at:?}"))
-                }
-            };
-            subject.relocate(s.id, &seal(&damaged.0));
+            let mut damaged = sealed.clone();
+            let (bytes, what) = damaged.pick(&mut rng);
+            let at = damage(&mut rng, bytes);
+            subject.relocate(s.id, &seal(&damaged));
             let r = trial(&first, &plan, g);
             subject.unrelocate();
             let tally = tallies.entry(format!("{name} sealed")).or_default();
@@ -617,7 +660,7 @@ fn damaged_sections_are_errors_not_panics() {
                 Ok(e) => tally.with_errors += usize::from(e > 0),
                 Err(e) => tally
                     .failures
-                    .push(format!("seed {seed:#x} at {}: {e}", damaged.1)),
+                    .push(format!("seed {seed:#x} at {what} {at:?}: {e}")),
             }
         }
         println!(
@@ -626,6 +669,7 @@ fn damaged_sections_are_errors_not_panics() {
             match &sealed {
                 Some(Sealed::Frame(_)) => "one frame".to_string(),
                 Some(Sealed::Blocks(_, b)) => format!("{} blocks", b.len()),
+                Some(Sealed::Nodes(_, b)) => format!("{} node blocks", b.len()),
                 None => "raw".into(),
             },
             t.elapsed().as_secs_f64()

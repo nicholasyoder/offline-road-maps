@@ -174,8 +174,8 @@ impl Run<'_> {
         if r.name.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = self.name_ids(&r.name)?;
-        if ids.is_empty() {
+        let found = self.name_ids(&r.name)?;
+        if found.ids.is_empty() && found.loose.is_empty() {
             return Ok(Vec::new());
         }
         let localities = if r.loc.is_empty() {
@@ -183,7 +183,12 @@ impl Run<'_> {
         } else {
             self.localities(r)?
         };
-        let chosen = self.regions(r, postcode, &localities, &ids)?;
+        let mut chosen = self.regions(r, postcode, &localities, &found.ids)?;
+        if !found.loose.is_empty() {
+            chosen.extend(self.regions(r, postcode, &localities, &found.loose)?);
+            chosen.sort_unstable();
+            chosen.dedup();
+        }
 
         let mut out = Vec::new();
         for (k, id) in chosen.into_iter().enumerate() {

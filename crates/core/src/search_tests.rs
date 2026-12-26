@@ -73,6 +73,8 @@ struct Fixture {
     codes: Vec<&'static str>,
     entries: Vec<Entry>,
     towns: Vec<&'static str>,
+    /// A generic token left out of the postings.
+    stopped: Option<&'static str>,
 }
 
 fn area(
@@ -295,6 +297,7 @@ fn fixture() -> Fixture {
         codes: vec!["43215", "K7L 3N6"],
         entries,
         towns: vec!["Columbus", "Grandview"],
+        stopped: None,
     }
 }
 
@@ -632,6 +635,8 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
     let (mut spst, mut fst) = (Vec::new(), fst::MapBuilder::memory());
     for (token, ids) in &postings {
         fst.insert(token, spst.len() as u64).unwrap();
+        let total = ids.len() as u64;
+        let ids: &[u32] = if f.stopped == Some(token) { &[] } else { ids };
         let mut deltas = Vec::new();
         let mut prev = 0;
         for &id in ids {
@@ -639,7 +644,7 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
             prev = id;
         }
         put(&mut spst, ids.len() as u64);
-        put(&mut spst, ids.len() as u64);
+        put(&mut spst, total);
         put(&mut spst, deltas.len() as u64);
         spst.extend_from_slice(&deltas);
     }
@@ -1162,5 +1167,40 @@ fn query_set_on_the_test_pack() {
                 .iter()
                 .all(|(e, _)| matches!(e.kind, Kind::Place | Kind::Poi | Kind::Feature))
         );
+    }
+}
+
+/// A generic token in very many entries is left out of the postings ("street" in North
+/// America). Typed last, it may still be a prefix, and must not rule out the streets.
+#[test]
+fn a_street_type_left_out_of_postings_is_found_while_typed() {
+    use crate::find::Request;
+    let mut f = fixture();
+    f.entries = query_entries();
+    f.stopped = Some("street");
+    let dir = tempfile::tempdir().unwrap();
+    let s = Search::open(write_pack(dir.path(), &sections(&f, 2)))
+        .unwrap()
+        .unwrap();
+    for (q, want) in [
+        ("Main Street", "Main Street"),
+        ("Main St", "Main Street"),
+        ("Main Stre", "Main Street"),
+        ("101 Main St", "101 Main Street"),
+        ("OH3", "Main Street"),
+    ] {
+        for prefix in [true, false] {
+            if !prefix && q == "Main Stre" {
+                continue;
+            }
+            let hits = s
+                .find(&Request {
+                    prefix,
+                    ..Request::new(q)
+                })
+                .unwrap();
+            let first = hits.first().map(|h| h.name.as_str());
+            assert_eq!(first, Some(want), "{q}, typing: {prefix}");
+        }
     }
 }
