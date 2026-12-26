@@ -37,9 +37,10 @@ pub struct SearchArgs {
     #[arg(long, default_value_t = 10)]
     limit: usize,
 
-    /// Treat the last word as still being typed (with `--check`, in every query).
+    /// Treat the query as finished, its last word whole. By default the last word may be
+    /// one still being typed, as the app always searches.
     #[arg(long)]
-    prefix: bool,
+    finished: bool,
 
     /// Print the hits as JSON.
     #[arg(long)]
@@ -77,6 +78,11 @@ pub struct SearchArgs {
     /// `nostate`, or `town:N` (the town's first N letters, no state).
     #[arg(long)]
     typed: Option<String>,
+
+    /// With `--check`, also type each query letter by letter, and report the keystrokes that
+    /// show nothing and those that lose the wanted hit after an earlier one showed it.
+    #[arg(long)]
+    letters: bool,
 
     /// Draw this many random addresses from the pack and write them as an address query
     /// set to `--out`.
@@ -203,10 +209,13 @@ pub fn search(args: SearchArgs) -> Result<()> {
             &s,
             &args.check,
             &region,
-            args.near.as_deref().map(parse_point).transpose()?,
-            args.prefix,
-            args.level,
-            args.verbose,
+            &CheckOpts {
+                near: args.near.as_deref().map(parse_point).transpose()?,
+                prefix: !args.finished,
+                level: args.level,
+                letters: args.letters,
+                verbose: args.verbose,
+            },
         );
     }
     let Some(text) = &args.query else {
@@ -217,7 +226,7 @@ pub fn search(args: SearchArgs) -> Result<()> {
         near: args.near.as_deref().map(parse_point).transpose()?,
         zoom: args.zoom,
         limit: args.limit,
-        prefix: args.prefix,
+        prefix: !args.finished,
     };
     let t = Instant::now();
     let hits = s.find(&req)?;
@@ -501,17 +510,76 @@ struct Tally {
     top5: usize,
 }
 
-/// Runs query sets: address files (`query lat lon approx`) and hand-written ones
-/// (`region category query near zoom kinds name lat,lon within_m`).
-fn check(
-    s: &Search,
-    files: &[PathBuf],
-    region: &str,
+/// How [`check`] searches.
+struct CheckOpts {
+    /// The view of the queries that give none.
     near: Option<P>,
     prefix: bool,
     level: usize,
+    letters: bool,
+    verbose: bool,
+}
+
+/// What typing queries letter by letter showed ([`letters`]).
+#[derive(Default)]
+struct Letters {
+    keys: usize,
+    /// Keystrokes with no hit at all, and those without the wanted hit among the first 5
+    /// after an earlier one had it.
+    empty: usize,
+    lost: usize,
+    times: Vec<f64>,
+}
+
+/// Types `req`'s text letter by letter, from its third character (the app searches from the
+/// first, but one or two letters say little), and counts what the keystrokes show.
+fn letters(
+    s: &Search,
+    req: &Request,
+    wanted: impl Fn(&[Hit]) -> bool,
+    out: &mut Letters,
     verbose: bool,
 ) -> Result<()> {
+    let mut seen = false;
+    let ends = req.text.char_indices().map(|(i, c)| i + c.len_utf8());
+    for end in ends.skip(2) {
+        let text = &req.text[..end];
+        let t = Instant::now();
+        let hits = s.find(&Request {
+            text,
+            prefix: true,
+            ..req.clone()
+        })?;
+        out.times.push(t.elapsed().as_secs_f64() * 1e3);
+        out.keys += 1;
+        let ok = wanted(&hits);
+        out.empty += usize::from(hits.is_empty());
+        out.lost += usize::from(seen && !ok);
+        if verbose && (hits.is_empty() || seen && !ok) {
+            let got = hits.first().map_or("nothing".into(), hit_line);
+            println!(
+                "  {} {text:?} of {:?}: {got}",
+                if hits.is_empty() { "EMPTY" } else { "LOST " },
+                req.text
+            );
+        }
+        seen |= ok;
+    }
+    Ok(())
+}
+
+/// Runs query sets: address files (`query lat lon approx`) and hand-written ones
+/// (`region category query near zoom kinds name lat,lon within_m`).
+fn check(s: &Search, files: &[PathBuf], region: &str, opts: &CheckOpts) -> Result<()> {
+    let &CheckOpts {
+        near,
+        prefix,
+        level,
+        verbose,
+        ..
+    } = opts;
+    let read = s.bytes_read();
+    let mut typed = Letters::default();
     let find = |req: &Request| -> Result<Vec<Hit>> {
         let mut session = s.start(req);
         let mut hits = Vec::new();
@@ -547,10 +615,15 @@ fn check(
                 times.push(t.elapsed().as_secs_f64() * 1e3);
                 slowest.push((*times.last().unwrap(), r[0].to_owned()));
                 n += 1;
-                let ok = hits.first().is_some_and(|h| {
+                let at = |h: &Hit| {
                     let d = geo::dist_m(want, h.p);
                     h.kind == HitKind::Address && (d <= 10.0 || h.approx && d <= 100.0)
-                });
+                };
+                let ok = hits.first().is_some_and(at);
+                if opts.letters {
+                    let wanted = |hits: &[Hit]| hits.iter().take(5).any(at);
+                    letters(s, &req, wanted, &mut typed, verbose)?;
+                }
                 // The same address at another of its points: the store keeps two points
                 // of one address when its sources put them over 250 m apart.
                 let label = |t: &str| loose_key(&street_key(t.split(',').next().unwrap_or("")));
@@ -647,6 +720,11 @@ fn check(
             let hits = find(&req)?;
             times.push(t.elapsed().as_secs_f64() * 1e3);
             slowest.push((*times.last().unwrap(), c.query.clone()));
+            // A query that finds nothing has no hit to lose, and may well show nothing.
+            if opts.letters && !c.kinds.is_empty() {
+                let wanted = |hits: &[Hit]| rank_of(c, hits).is_some();
+                letters(s, &req, wanted, &mut typed, verbose)?;
+            }
             let rank = if c.kinds.is_empty() {
                 hits.is_empty().then_some(0)
             } else {
@@ -705,12 +783,27 @@ fn check(
         }
     }
     println!(
-        "{n} queries: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms; readers hold {:.1} MiB",
+        "{n} queries{}: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms; {:.1} MiB read, readers hold \
+         {:.1} MiB",
+        if prefix { "" } else { ", finished" },
         quantile(&mut times, 0.5),
         quantile(&mut times, 0.95),
         quantile(&mut times, 1.0),
+        (s.bytes_read() - read) as f64 / (1u64 << 20) as f64,
         s.heap_bytes() as f64 / (1u64 << 20) as f64
     );
+    if opts.letters {
+        println!(
+            "letter by letter: {} keystrokes, {} show nothing, {} lose the wanted hit; p50 {:.1} \
+             ms, p95 {:.1} ms, max {:.1} ms",
+            typed.keys,
+            typed.empty,
+            typed.lost,
+            quantile(&mut typed.times, 0.5),
+            quantile(&mut typed.times, 0.95),
+            quantile(&mut typed.times, 1.0)
+        );
+    }
     Ok(())
 }
 

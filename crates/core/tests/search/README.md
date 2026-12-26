@@ -4,18 +4,26 @@ The queries that check the search engine (`omp_core::find`, phase 2 step 2.6), r
 
 ```
 omp-builder search <pack> --check crates/core/tests/search/queries.tsv \
-    crates/core/tests/search/addresses-<region>.tsv [--verbose] [--prefix]
+    crates/core/tests/search/addresses-<region>.tsv [--verbose] [--finished] [--letters]
 ```
 
 which prints pass rates by category, the "what's here" rate at the address points, and
-query times (warm: run it twice, or after another check on the same pack).
+query times and bytes read (warm: run it twice, or after another check on the same pack).
 
-- `queries.tsv`: hand-written queries for the Ohio, Quebec and Ontario packs (the `region`
-  column is the pack's name, lowercase): places, shared names, abbreviations, French names
+Queries are searched as the app searches them, with the last word possibly still being
+typed; `--finished` takes the last word as whole. `--letters` also types each query letter by
+letter from its third character. It counts the keystrokes that show nothing, and those that
+lose the wanted hit from the first 5 after an earlier keystroke showed it (`--verbose` lists
+them). Some are unavoidable: "Main S" is also "South Main Street".
+
+- `queries.tsv`: hand-written queries for the Ohio, Quebec, Ontario and North America packs (the
+  `region` column is the pack's name, lowercase): places, shared names, abbreviations, French names
   and missing accents, POIs and brands, streets, numbered streets, routes, addresses, units,
   postcodes, typos and queries that should give nothing. A query passes "first" if the first
   hit has an accepted kind, contains the name text and is within the distance; "top 5" if
-  one of the first five does. The column layout is in the file's header.
+  one of the first five does. The column layout is in the file's header. The North America
+  lines are mostly streets without a town, which the address sets never ask for; its
+  `rebuild` lines are known misses that need a new index (roadmap step 8.4).
 - `addresses-<region>.tsv`: random addresses drawn from a pack's merged store by
   `omp-builder search <pack> --sample <n> --out <file>` (deterministic), as "number street,
   town, state" with their points. "First at its point" means the first hit is an address

@@ -245,3 +245,34 @@ ontario	typos	Peterborogh	-	5	place|admin	Peterborough	44.30,-78.32	8000
 ontario	none	Atlantis Boulevard Xyzq	-	5	none	-	-	-
 ontario	none	zzzzzz	-	5	none	-	-	-
 ontario	none	Albuquerque	-	5	none	-	-	-
+# North America: streets with no town, as people type them, which the address set (always
+# with a town and state) cannot check. `view`: with the map on the place. `rebuild`: known
+# misses of the pack of October 2026, which an index built by roadmap step 8.4 should find.
+north america	streets	Wilshire Blvd	-	5	street	Wilshire Boulevard	34.06,-118.35	25000
+north america	streets	Sepulveda Boulevard	-	5	street	Sepulveda Boulevard	34.0,-118.4	40000
+north america	streets	Lombard St	-	5	street	Lombard Street	37.80,-122.42	4000
+north america	streets	Peachtree Road	-	5	street	Peachtree Road	33.85,-84.37	15000
+north america	streets	Trans-Canada Highway	-	5	street	Trans-Canada Highway	-	-
+north america	streets	Pacific Coast Highway	-	5	street	Pacific Coast Highway	-	-
+north america	streets	Lake Shore Drive	-	5	street	Lake Shore Drive	41.87,-87.62	15000
+north america	streets	Bourbon St	-	5	street|poi	Bourbon Street	29.96,-90.07	3000
+north america	streets	Hollywood Blvd	-	5	street	Hollywood Boulevard	-	-
+north america	view	W 42nd St	40.75,-73.98	13	street	West 42nd Street	40.757,-73.99	3000
+north america	view	Main St	40.75,-73.98	12	street	Main Street	40.76,-73.95	3000
+north america	view	Broadway	40.75,-73.98	13	street	Broadway	40.75,-73.98	8000
+north america	view	Michigan Ave	41.88,-87.63	13	street	Michigan Avenue	41.88,-87.62	8000
+north america	view	N High St	39.96,-83.00	13	street	North High Street	40.0,-83.01	10000
+north america	view	Yonge Street	43.66,-79.38	13	street	Yonge Street	43.66,-79.38	5000
+north america	view	rue Sainte-Catherine	45.50,-73.57	13	street	Sainte-Catherine	45.50,-73.57	5000
+north america	view	Wilshire Blvd	34.05,-118.25	12	street	Wilshire Boulevard	34.06,-118.30	20000
+north america	view	E 9th	41.50,-81.69	13	street	East 9th Street	41.50,-81.69	3000
+north america	view	County Road 12	39.24,-82.52	11	street	Kelly Road	39.23,-82.62	3000
+north america	addresses	11000 Wilshire Blvd	-	5	address	11000 Wilshire	34.057,-118.449	1000
+north america	addresses	1600 Pennsylvania Avenue	-	5	address	1600 Pennsylvania	38.88,-77.0	8000
+north america	addresses	350 5th Ave	40.75,-73.98	13	address	350 5th Avenue	40.748,-73.985	300
+north america	addresses	100 E Broad St	39.96,-83.00	12	address	100 East Broad Street	39.9626,-82.9975	300
+north america	addresses	100 E Broad St, Columbus, OH 43215, USA	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+north america	rebuild	Elm Court	-	5	street	Elm Court	-	-
+north america	rebuild	Oak Lane	-	5	street	Oak Lane	-	-
+north america	rebuild	Autoroute 40	-	5	street	Autoroute	46.0,-73.0	250000
+north america	rebuild	Route 1, Delaware	-	5	street	-	39.0,-75.5	90000
