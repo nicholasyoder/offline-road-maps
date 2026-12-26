@@ -12,7 +12,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | 7.4 Compass directions that match the signs | **Done** 2026-12-26, `9c932cd` |
 | 7.5 One way to load tiles | **Done** 2026-12-26, `8a08d48` |
 | 7.6 Files, printing and idle use | **Done** 2026-12-26, `f50f691` (saving off the UI thread comes with 7.2) |
-| 7.7 Search tests, then search | In progress |
+| 7.7 Search tests, then search | **Done** 2026-12-26, `4f55e96..dfb6bba` |
 | 7.8 Tests and CI | **Done** 2026-12-26, `ab2bd15..4fb3653` |
 
 ## To test by hand
@@ -28,6 +28,15 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 - [ ] Plan a trip along US 33 northwest of Columbus, and one on the I-270 ring. A direction shown with a road ("US 33 West") matches the "toward" text of the same step.
 - [ ] US routes and three-digit Interstates show a direction only where the step's sign gives one; otherwise the bare number. State and provincial routes now show one when signed ("SR 315 South").
 - [ ] The same wording is in the printed directions and the schedule.
+
+### Search (7.7)
+
+- [ ] Coordinates give one 📍 result with the town; fly to it, route to it, pin it. Try what the app's *Copy* button gives, `39.96, -83.0`, `40.7128 -83.0060`, `39.96000° N, 83.00000° W`, `39°57'36"N 83°0'0"W`, `N39 57.600 W083 00.000`. A point off the map says "Outside this map".
+- [ ] A ZIP outweighs the town: `2525 E Main St, Columbus, 43209` finds the house in Bexley; `1 Main St 43215` gives Main Street, Columbus, "number not found", not a house in West Jefferson; `100 E Broad St, Columbus, OH 43216` (wrong ZIP) still finds the address.
+- [ ] The name a result was found by is shown in the list, on the marker and in "what's here": `County Road 12` near Hamden, Ohio gives "Kelly Road (CR 12)", `US 23` near Columbus "South High Street (US 23)". Stops and pushpins keep the plain name.
+- [ ] While typing there is always something: `Wilshire Blv`, `E 9t` (view on Cleveland), `350 5t` (view on Manhattan).
+- [ ] `Apt 3, 100 E Broad St, Columbus`; `Pt Clinton`; `Cd Juarez`; `Quebec City`, which lists the province before the city.
+- [ ] `100 E Broad St, Columbus` shows a count and the first five units, not the whole list.
 
 ### Map tiles that fail to read (7.5)
 
@@ -81,6 +90,13 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 >
 > - Not tested: GL, Windows, a real printer.
 > - Open: `config.toml` is last writer wins, so a set opened in one copy can drop off the remembered list. Two saves within a few milliseconds can still overwrite each other. After *Save elsewhere…* from a locked stick, the next start lists both sets. Cancelling after the last page went to `lp` is too late.
+
+### 7.7 Search tests, then search
+
+> **Done 2026-12-26** (`4f55e96..dfb6bba`). `search --check` types by default (`--finished` for the old way), `--letters` types each query letter by letter, and the set has street-only North America queries, some with a view. All typed, before and after: Ohio queries 89/90 first, Ohio addresses 332/334, North America 1,000 addresses 967, 24/24 of the new North America queries; no change. The new behaviour: 25/26 first, 26 in the top 5. Time and bytes read are the same within 3%.
+>
+> - Coordinates: latitude first unless letters say otherwise. Whole numbers alone are not coordinates ("50 N 100 W" is a Utah address), but `40, -83` is.
+> - For 8.4 (needs a rebuild): `Elm Court`, `Oak Lane`, `Autoroute 40`, `Route 1, Delaware`, and Spanish street words as street types.
 
 ### 7.8 Tests and CI
 
