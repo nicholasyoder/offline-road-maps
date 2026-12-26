@@ -16,11 +16,9 @@ Road maps, search and driving directions for the whole of North America that wor
 
 ## Get it
 
-There are two ways to get Offline Road Maps. Either one ends with the same thing: one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
+You build it yourself: the program from this repository, and the maps from open data. The maps for all of North America are about 9 GB, far too large for the git repository, so there is no download of them. The result is one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
 
-**Have one made for you.** The maps for all of North America are about 9 GB, far too large for the git repository, and I don't run any infrastructure to host them. If you'd rather not build them, email me at [nicholasyoder@proton.me](mailto:nicholasyoder@proton.me) and I can set up a USB stick with the program and the maps and mail it to you, for a fee that covers the USB stick, postage, and my time.
-
-**Build it yourself.** This is free. It needs a reasonably modern computer and an internet connection for the one-time download of the map data, and you run a few commands in a terminal. [docs/BUILDING.md](docs/BUILDING.md) goes through it step by step:
+It needs a reasonably modern computer and an internet connection for the one-time download of the map data, and you run a few commands in a terminal. [docs/BUILDING.md](docs/BUILDING.md) goes through it step by step:
 
 - a single state or province takes a few minutes to about 15, download included (Delaware: about 5 minutes, of which the build is 12 seconds);
 - all of North America takes about 3 hours, most of it downloading 35 GB, and the build (about 45 minutes) needs a computer with at least 48 GB of RAM;
