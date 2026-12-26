@@ -1442,7 +1442,7 @@ impl WorkerState {
         }
         let (gpu, egui_pass) = self.gpu.as_mut().ok_or("no GPU")?;
         let opened = &self.pack.as_ref().ok_or("no pack")?.1;
-        let (style, _) = Style::compile(&job.style, &opened.schema);
+        let style = Arc::new(Style::compile(&job.style, &opened.schema).0);
         let mut note = String::new();
         let title = match &job.what {
             What::Map(p) => p.label.clone(),

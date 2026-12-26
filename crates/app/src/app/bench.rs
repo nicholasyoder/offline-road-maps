@@ -157,7 +157,7 @@ impl App {
                 interval,
                 cpu,
                 detailed: m.view.detailed,
-                cache_bytes: m.cache.bytes(),
+                cache_bytes: m.tiles.bytes(),
                 labels: m.view.label_time,
                 bytes_read: m.opened.reader.bytes_read(),
                 allocs,
@@ -167,7 +167,7 @@ impl App {
                 pack: m.opened.first_chunk.display().to_string(),
                 adapter: self.adapter.clone(),
                 pixels_per_point: ctx.pixels_per_point(),
-                cache_budget: m.cache.budget,
+                cache_budget: m.tiles.budget(),
                 search: (m.search.status() == Status::Ready).then(|| SearchContext {
                     open_ms: st.open.map(|d| d.as_secs_f64() * 1e3),
                     heap_bytes: st.heap_bytes,

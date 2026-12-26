@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use omp_core::tiles::{Tile, TileReader, TileTiming};
+use omp_core::tiles::{Tile, TileTiming};
 
 use crate::tiles::TileId;
 
@@ -44,6 +45,7 @@ pub struct Loader<T> {
     rx: Receiver<Done<T>>,
     /// When each queued tile was first asked for, so latency counts the time spent queued.
     asked: HashMap<TileId, Instant>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 /// A worker count that leaves the UI thread a core.
@@ -52,10 +54,11 @@ pub fn default_threads() -> usize {
 }
 
 impl<T: Send + 'static> Loader<T> {
-    /// Starts `threads` workers, which turn each decoded tile into a `T` with `prepare`.
+    /// Starts `threads` workers, which get each tile with `read` (`None`: the pack has no such
+    /// tile) and turn it into a `T` with `prepare`.
     /// `wake` is called after each finished tile, to repaint.
     pub fn new(
-        reader: Arc<TileReader>,
+        read: impl Fn(TileId) -> io::Result<(Option<Tile>, TileTiming)> + Send + Sync + 'static,
         threads: usize,
         prepare: impl Fn(TileId, Tile) -> T + Send + Sync + 'static,
         wake: impl Fn() + Send + Sync + 'static,
@@ -66,26 +69,28 @@ impl<T: Send + 'static> Loader<T> {
         });
         let (tx, rx) = channel();
         let wake = Arc::new(wake);
+        let read = Arc::new(read);
         let prepare = Arc::new(prepare);
-        for i in 0..threads.max(1) {
-            {
-                let (shared, reader, tx, wake, prepare) = (
+        let threads = (0..threads.max(1))
+            .map(|i| {
+                let (shared, read, tx, wake, prepare) = (
                     shared.clone(),
-                    reader.clone(),
+                    read.clone(),
                     tx.clone(),
                     wake.clone(),
                     prepare.clone(),
                 );
                 std::thread::Builder::new()
                     .name(format!("tile-loader-{i}"))
-                    .spawn(move || work(&shared, &reader, &*prepare, &tx, &*wake))
-                    .expect("spawn tile loader");
-            }
-        }
+                    .spawn(move || work(&shared, &*read, &*prepare, &tx, &*wake))
+                    .expect("spawn tile loader")
+            })
+            .collect();
         Self {
             shared,
             rx,
             asked: HashMap::new(),
+            threads,
         }
     }
 
@@ -116,6 +121,21 @@ impl<T: Send + 'static> Loader<T> {
         self.rx.try_iter()
     }
 
+    /// The next result, waiting for it up to `limit`.
+    pub fn wait(&mut self, limit: Duration) -> Option<Done<T>> {
+        self.rx.recv_timeout(limit).ok()
+    }
+
+    /// Ends the workers and waits for them: up to a tile's time each.
+    pub fn close(mut self) {
+        let threads = std::mem::take(&mut self.threads);
+        drop(self);
+        for t in threads {
+            // One that panicked has reported it already.
+            let _ = t.join();
+        }
+    }
+
     /// Tiles queued and tiles being read.
     pub fn pending(&self) -> (usize, usize) {
         let q = self.shared.queue.lock().unwrap();
@@ -134,7 +154,7 @@ impl<T> Drop for Loader<T> {
 
 fn work<T>(
     shared: &Shared,
-    reader: &TileReader,
+    read: &dyn Fn(TileId) -> io::Result<(Option<Tile>, TileTiming)>,
     prepare: &dyn Fn(TileId, Tile) -> T,
     tx: &Sender<Done<T>>,
     wake: &dyn Fn(),
@@ -153,7 +173,7 @@ fn work<T>(
                 q = shared.ready.wait(q).unwrap();
             }
         };
-        let (result, timing) = match reader.tile_timed(id.z, id.x, id.y) {
+        let (result, timing) = match read(id) {
             Ok((t, timing)) => (Ok(t), timing),
             Err(e) => (Err(e), TileTiming::default()),
         };
@@ -173,7 +193,9 @@ fn work<T>(
             prepare: t0.elapsed(),
             latency: asked.elapsed(),
         };
-        // Sent before leaving `in_flight`, so the UI never asks for a tile it is about to get.
+        // Sent before leaving `in_flight`, so a tile is always queued, being read or sent. The UI
+        // can still ask for one again that was sent after it last polled and left `in_flight`
+        // before it asked: that tile is read twice, which does no harm.
         let sent = tx.send(done).is_ok();
         shared.queue.lock().unwrap().in_flight.remove(&id);
         if !sent {
@@ -188,10 +210,12 @@ mod tests {
     use super::*;
     use omp_core::pack::{Info, Pack, Writer};
     use omp_core::tile::{Dictionaries, encode_layer};
-    use omp_core::tiles::{FrameCompressor, TileWriter};
+    use omp_core::tiles::{FrameCompressor, TileReader, TileWriter};
 
     /// A pack with an empty tile at 0/0/0 and 1/0/0.
-    fn reader(dir: &std::path::Path) -> Arc<TileReader> {
+    fn reader(
+        dir: &std::path::Path,
+    ) -> impl Fn(TileId) -> io::Result<(Option<Tile>, TileTiming)> + Send + Sync + 'static {
         let dicts = Dictionaries::default();
         let mut w = Writer::create(dir, "t", 1 << 20).unwrap();
         let mut fc = FrameCompressor::new(&dicts, 3).unwrap();
@@ -209,18 +233,12 @@ mod tests {
             snapshot: String::new(),
         };
         let first = w.finish(&info).unwrap().remove(0);
-        Arc::new(TileReader::open(Pack::open(&first).unwrap()).unwrap())
+        let r = TileReader::open(Pack::open(&first).unwrap()).unwrap();
+        move |id| r.tile_timed(id.z, id.x, id.y)
     }
 
     fn wait<T: Send + 'static>(l: &mut Loader<T>) -> Done<T> {
-        let t = Instant::now();
-        loop {
-            if let Some(d) = l.poll().next() {
-                return d;
-            }
-            assert!(t.elapsed() < Duration::from_secs(10), "no answer");
-            std::thread::yield_now();
-        }
+        l.wait(Duration::from_secs(10)).expect("an answer")
     }
 
     #[test]

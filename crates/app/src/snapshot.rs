@@ -5,30 +5,25 @@
 //! `--center` and `--zoom` say otherwise. With `--alternatives`, each leg's alternatives
 //! (phase 4 step 4.3) are drawn grey under it, as the app draws an open leg's.
 
-use std::collections::HashMap;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::camera::Camera;
-use crate::labels::{self, Placer};
+use crate::labels::Placer;
 use crate::layers::{Hidden, Layers};
+use crate::maptiles::MapTiles;
+use crate::packs;
 use crate::pages::{self, Egui};
 use crate::pdf::Pdf;
 use crate::pins::{GpuPins, Pin};
 use crate::pool::Pool;
 use crate::print::{Area, Layout, Orientation, Paper, TextSize};
-use crate::render::{self, GpuMesh, Renderer};
+use crate::render::{self, Renderer};
 use crate::routing::{self, GpuBand, Line, LineDraw, Look, RouteDraw};
 use crate::scale::Units;
 use crate::style::{Style, StyleFile};
-use crate::tiles::{self, Known, TileId};
-use crate::{loader, mesh, packs};
-
-/// A loaded tile: its mesh and labels.
-type Loaded = Option<mesh::Prepared>;
 
 pub struct Snapshot {
     pub pack: PathBuf,
@@ -120,6 +115,7 @@ impl Snapshot {
             .ok_or_else(|| format!("no pack (*.omp.000) in {}", self.pack.display()))?;
         let opened = packs::open(&first)?;
         let (style, warnings) = Style::compile(&self.style, &opened.schema);
+        let style = Arc::new(style);
         for w in warnings {
             eprintln!("{w}");
         }
@@ -346,6 +342,7 @@ impl Snapshot {
             .ok_or_else(|| format!("no pack (*.omp.000) in {}", self.pack.display()))?;
         let opened = packs::open(&first)?;
         let (style, warnings) = Style::compile(&self.style, &opened.schema);
+        let style = Arc::new(style);
         for w in warnings {
             eprintln!("{w}");
         }
@@ -632,7 +629,7 @@ pub struct Drawn {
 pub fn draw_image(
     gpu: &Gpu,
     opened: &packs::Opened,
-    style: &Style,
+    style: &Arc<Style>,
     view: &View,
 ) -> Result<(Drawn, Vec<u8>), String> {
     let mut pixels = Vec::new();
@@ -649,7 +646,7 @@ pub fn draw_image(
 pub fn draw_view(
     gpu: &Gpu,
     opened: &packs::Opened,
-    style: &Style,
+    style: &Arc<Style>,
     view: &View,
     rows: &mut dyn FnMut(usize, &[u8]),
 ) -> Result<Drawn, String> {
@@ -658,76 +655,23 @@ pub fn draw_view(
     let (cam, route) = (view.cam, view.lines);
     let ppp = view.pixels_per_point;
     let hidden = view.hidden;
-    let z = tiles::tile_zoom(cam.zoom);
-    let visible = tiles::select(z, cam.visible(), opened.bounds).visible;
-
-    let failed = AtomicUsize::new(0);
-    // `None`: not in the pack. Read in rounds: the visible tiles, then the ancestors of
-    // those left out, until each has a stored ancestor or none.
-    let mut known: HashMap<TileId, Loaded> = HashMap::new();
-    let mut errors = Vec::new();
-    let state = |known: &HashMap<TileId, Loaded>, t| {
-        known.get(&t).map(|m| match m {
-            Some(_) => Known::Loaded,
-            None => Known::Absent,
-        })
-    };
-    let caps = style.caps_below(z);
-    let mut plan = tiles::plan(&visible, &caps, |t| state(&known, t));
-    while !plan.need.is_empty() {
-        let wanted = &plan.need;
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            let workers: Vec<_> = (0..loader::default_threads())
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut out = Vec::new();
-                        while let Some(&id) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let r = opened.reader.tile(id.z, id.x, id.y).map(|t| {
-                                t.map(|t| {
-                                    let p = mesh::prepare_tile(id, &t, style, pool);
-                                    failed.fetch_add(p.2.failed, Ordering::Relaxed);
-                                    p
-                                })
-                            });
-                            out.push((id, r));
-                        }
-                        out
-                    })
-                })
-                .collect();
-            for w in workers {
-                for (id, r) in w.join().expect("tile worker") {
-                    match r {
-                        Ok(m) => known.insert(id, m),
-                        // Reported, and drawn from its ancestor.
-                        Err(e) => {
-                            errors.push(format!("{id}: {e}"));
-                            known.insert(id, None)
-                        }
-                    };
-                }
-            }
-        });
-        plan = tiles::plan(&visible, &caps, |t| state(&known, t));
-    }
-    let loaded: Vec<(TileId, Option<Arc<GpuMesh>>)> = plan
-        .draws
-        .iter()
-        .map(|&(t, _)| (t, known.get(&t).cloned().flatten().map(|m| m.0)))
-        .collect();
+    let mut tiles = MapTiles::offscreen(opened, style, pool.clone());
+    let shown = tiles.load(cam, style);
     let loaded_in = t0.elapsed();
     log::info!(
         "page: {} tiles read and meshed in {:.0} ms",
-        visible.len(),
+        shown.visible,
         loaded_in.as_secs_f64() * 1e3
     );
-    let mesh_bytes: usize = loaded
-        .iter()
-        .filter_map(|(_, m)| m.as_ref())
-        .map(|m| m.bytes)
-        .sum();
-    let tiles = loaded.len();
+    let draws = &shown.plan.draws;
+    let mesh_bytes = draws.iter().filter_map(|&(t, _)| tiles.mesh(t));
+    let mesh_bytes = mesh_bytes.map(|(m, _)| m.bytes).sum();
+    // Drawn from their ancestors.
+    let errors = shown.failed.iter().filter_map(|&t| {
+        let f = tiles.failure(t)?;
+        Some(format!("{t}: {}", f.error))
+    });
+    let errors = errors.collect();
 
     // wgpu's GL backend reads back a black image from a multisampled offscreen target (the
     // window is fine), so `--render` draws without MSAA there.
@@ -739,11 +683,7 @@ pub fn draw_view(
         t0.elapsed().as_secs_f64() * 1e3
     );
     let paints = render::paints(style, hidden, cam.zoom, ppp, renderer.srgb);
-    let capped = plan.capped.iter().filter_map(|&(t, cap, s)| {
-        let m = known.get(&s).cloned().flatten()?;
-        Some((t, cap, s, m.0))
-    });
-    let mut frame = render::layout(cam, ppp, paints, loaded, capped, &style.pass_cap);
+    let mut frame = tiles.layout(&shown, cam, ppp, paints, style);
     let mut route_msg = String::new();
     if !route.is_empty() {
         let t = Instant::now();
@@ -769,19 +709,7 @@ pub fn draw_view(
     let pin_refs: Vec<&Pin> = view.pins.iter().collect();
     frame.pins = GpuPins::upload(pool, &pin_refs).map(|g| Arc::new(g).draw(cam, ppp));
     let t1 = Instant::now();
-    let sources: Vec<labels::Source> = plan
-        .labels
-        .iter()
-        .filter_map(|&(tile, square, cap)| {
-            let (_, l, _) = known.get(&tile)?.as_ref()?;
-            Some(labels::Source {
-                labels: l,
-                tile,
-                square,
-                cap,
-            })
-        })
-        .collect();
+    let sources = tiles.labels(&shown);
     let mut placer = Placer::default();
     let placed = placer.place(cam, ppp, style, hidden, &sources, renderer.srgb, None);
     let label_ms = t1.elapsed().as_secs_f64() * 1e3;
@@ -804,14 +732,15 @@ pub fn draw_view(
         rows,
     );
     // The readback waited for the GPU: the tiles' ranges can be reused by the next page.
-    drop((frame, known));
+    drop(frame);
+    let failed = tiles.stats.failed;
+    tiles.close();
     pool.idle();
     drawn?;
     log::info!("page: drawn, {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
-    let failed = failed.into_inner();
     Ok(Drawn {
-        z,
-        tiles,
+        z: shown.z,
+        tiles: shown.plan.draws.len(),
         mesh_bytes,
         loaded_in,
         labels: n_labels,
@@ -854,6 +783,7 @@ mod tests {
         let first = std::path::PathBuf::from(std::env::var_os("OMP_TEST_PACK").expect("pack"));
         let opened = packs::open(&first).unwrap();
         let (style, _) = Style::compile(&StyleFile::builtin(), &opened.schema);
+        let style = Arc::new(style);
         let gpu = Gpu::headless().unwrap();
         let mut cam = Camera::new(opened.bounds);
         cam.size = [800.0, 600.0];
@@ -886,6 +816,7 @@ mod tests {
         let first = std::path::PathBuf::from(std::env::var_os("OMP_TEST_PACK").expect("pack"));
         let opened = packs::open(&first).unwrap();
         let (style, _) = Style::compile(&StyleFile::builtin(), &opened.schema);
+        let style = Arc::new(style);
         let gpu = Gpu::headless().unwrap();
         let hidden = Hidden::default();
         for (zoom, ppp, msaa) in [(2.0, 1.0, 4), (4.0, 2.0, 4), (3.0, 1.5, 1)] {

@@ -27,6 +27,7 @@ mod labels;
 mod layers;
 mod loader;
 mod logger;
+mod maptiles;
 mod memory;
 mod mesh;
 mod packs;

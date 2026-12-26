@@ -20,6 +20,12 @@ impl TileId {
         (self.z > 0).then(|| Self::new(self.z - 1, self.x / 2, self.y / 2))
     }
 
+    /// The tile itself, or its ancestor at zoom `z`.
+    pub fn at_zoom(self, z: u8) -> Self {
+        let d = self.z.saturating_sub(z);
+        Self::new(self.z - d, self.x >> d, self.y >> d)
+    }
+
     pub fn children(self) -> [Self; 4] {
         let (z, x, y) = (self.z + 1, self.x * 2, self.y * 2);
         [
@@ -100,30 +106,40 @@ pub enum Known {
     Loaded,
     /// Not in the pack: it is drawn from its nearest stored ancestor (format.md).
     Absent,
+    /// It could not be read: drawn from its nearest stored ancestor too.
+    Failed,
 }
 
-/// What stands for tile `t` once its absent ancestors are skipped.
+/// What stands for tile `t` once absent and failed tiles are skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolved {
     /// `t` itself or its nearest stored ancestor, loaded.
     Stored(TileId),
     /// Neither `t` nor any ancestor is stored: bare land.
     Empty,
+    /// No ancestor is stored either, but one of these tiles could not be read, so what is
+    /// there is not known.
+    Failed,
     /// This tile (`t` or an ancestor) has not been read yet.
     Unknown(TileId),
 }
 
-/// Walks up from `t` past the tiles known to be absent.
+/// Walks up from `t` past the tiles known to be absent or that could not be read.
 pub fn resolve(t: TileId, known: impl Fn(TileId) -> Option<Known>) -> Resolved {
     let mut at = t;
+    let mut failed = false;
     loop {
         match known(at) {
             Some(Known::Loaded) => return Resolved::Stored(at),
             None => return Resolved::Unknown(at),
-            Some(Known::Absent) => match at.parent() {
-                Some(p) => at = p,
-                None => return Resolved::Empty,
-            },
+            Some(k) => {
+                failed |= k == Known::Failed;
+                match at.parent() {
+                    Some(p) => at = p,
+                    None if failed => return Resolved::Failed,
+                    None => return Resolved::Empty,
+                }
+            }
         }
     }
 }
@@ -133,7 +149,8 @@ pub fn resolve(t: TileId, known: impl Fn(TileId) -> Option<Known>) -> Resolved {
 pub enum Cover {
     /// The wanted tile itself.
     Exact,
-    /// The nearest stored ancestor of wanted tiles the pack leaves out.
+    /// The nearest stored ancestor of wanted tiles the pack leaves out or that could not be
+    /// read.
     Ancestor,
     /// A wanted tile with nothing stored at or above it, drawn as bare land.
     Empty,
@@ -141,7 +158,7 @@ pub enum Cover {
     Parent,
     /// A child, one of four that together cover a wanted tile that has not loaded yet.
     Child,
-    /// Wanted, not loaded, and nothing loaded covers it.
+    /// Wanted, not loaded (yet, or it failed), and nothing loaded covers it.
     Missing,
 }
 
@@ -199,11 +216,15 @@ pub fn plan(visible: &[TileId], caps: &[u8], known: impl Fn(TileId) -> Option<Kn
                 out.draws.push((t, Cover::Empty));
                 continue;
             }
-            Resolved::Unknown(u) => u,
+            // Every ancestor is known, and none can stand in.
+            Resolved::Failed => t,
+            Resolved::Unknown(u) => {
+                if !out.need.contains(&u) {
+                    out.need.push(u);
+                }
+                u
+            }
         };
-        if !out.need.contains(&unknown) {
-            out.need.push(unknown);
-        }
         // Until it is known, draw any loaded ancestor of the unknown tile, else its children.
         let mut p = unknown.parent();
         let mut found = false;
@@ -236,8 +257,7 @@ pub fn plan(visible: &[TileId], caps: &[u8], known: impl Fn(TileId) -> Option<Kn
             continue;
         }
         for &m in caps.iter().filter(|&&m| t.z > m) {
-            let d = t.z - m;
-            match resolve(TileId::new(m, t.x >> d, t.y >> d), &known) {
+            match resolve(t.at_zoom(m), &known) {
                 Resolved::Stored(s) => out.capped.push((t, m, s)),
                 Resolved::Unknown(u) if !out.need.contains(&u) => out.need.push(u),
                 _ => {}

@@ -14,7 +14,7 @@ mod open;
 mod panel;
 mod settings;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,44 +23,37 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Str
 use eframe::egui_wgpu::{self, wgpu};
 
 use crate::bench::Bench;
-use crate::cache::Cache;
 use crate::camera::{Camera, Motion};
 use crate::config::Movement;
 use crate::config::{Config, Location, View};
 use crate::here::HereUi;
 use crate::keys::{self, Command};
-use crate::labels::{self, Placer, TileLabels};
+use crate::labels::{self, Placer};
 use crate::layers::{Hidden, Layers};
-use crate::loader::{Done, Loader};
+use crate::maptiles::{MapTiles, Shown};
 use crate::memory::mib;
-use crate::mesh::{Prepared, TileInfo};
 use crate::packs::Opened;
 use crate::pins::{self, GpuPins, PinsUi};
 use crate::pool::Pool;
 use crate::printui::{self, PrintUi};
-use crate::render::{self, Frame, GpuMesh, MapCallback, Renderer};
+use crate::render::{self, Frame, MapCallback, Renderer};
 use crate::routing::{Bands, Place, RouteDraw, RouteUi, StopAction, TripDoc};
 use crate::scale::Units;
 use crate::search::{self, SearchUi};
 use crate::side::Page;
 use crate::style::{self, Style, StyleFile};
 use crate::styles::{self, Entry};
-use crate::tiles::{self, Cover, Known, Resolved, TileId};
+use crate::tiles::{Cover, TileId};
 use crate::trips::TripsUi;
 use crate::verify::Verify;
 
 use bench::set_stops;
-use open::{compile_style, start_loader};
+use open::{compile_style, window_tiles};
 
-/// Tile cache budget: the tiles' vertex data, which lives on the GPU (phase1-plan.md 1.4).
-const CACHE_BUDGET: usize = 96 << 20;
 /// Shown where no tile is drawn: outside the pack, and tiles not loaded yet.
 pub const NO_MAP: Color32 = Color32::from_rgb(222, 222, 216);
 /// How often a changed view is written to `config.toml`.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
-/// Tile timings kept for the overlay's averages.
-const RECENT_TILES: usize = 256;
-
 /// What the app was started with.
 pub struct Startup {
     pub exe_dir: PathBuf,
@@ -80,33 +73,12 @@ pub struct Startup {
     pub style_arg: Option<PathBuf>,
 }
 
-enum TileData {
-    /// Not in the pack; drawn from its nearest stored ancestor.
-    Absent,
-    Mesh(Arc<GpuMesh>, Arc<TileLabels>, TileInfo),
-    Error,
-}
-
-#[derive(Default)]
-struct TileStats {
-    loaded: usize,
-    absent: usize,
-    errors: usize,
-    /// Polygons that could not be tessellated.
-    failed: usize,
-    last_error: Option<String>,
-    /// Recent (latency, read, decode, prepare) in ms.
-    recent: VecDeque<[f32; 4]>,
-}
-
 struct MapState {
     opened: Opened,
     style: Arc<Style>,
-    loader: Loader<Prepared>,
-    cache: Cache<TileData>,
+    tiles: MapTiles,
     camera: Camera,
     motion: Motion,
-    stats: TileStats,
     /// Set until the first frame, which gives the viewport size to fit the pack to.
     fit_on_first_frame: bool,
     view: FrameView,
@@ -116,7 +88,7 @@ struct MapState {
     hidden_for: Option<Layers>,
     /// The scale bar's units unless the config sets them.
     units: Units,
-    /// A tile failed to load and "Verify pack" was suggested.
+    /// A tile failed to load, also when read again, and "Verify pack" was suggested.
     error_suggested: bool,
     search: SearchUi,
     here: HereUi,
@@ -143,7 +115,7 @@ struct FrameKey {
     layers: Layers,
     /// The factor on the labels' sizes (Settings).
     label_size: f64,
-    /// [`Cache::version`]: what the frame can draw of the tiles.
+    /// [`MapTiles::version`]: what the frame can draw of the tiles.
     tiles: u64,
     /// The buffers of the route's lines and of the pins; the last frame holds them, so a
     /// new one is never at the address of an old one.
@@ -427,8 +399,9 @@ impl App {
             let (style, warned) = compile_style(&self.style, &m.opened, &self.style_id);
             m.style = style;
             self.notices.extend(warned);
-            m.loader = start_loader(&m.opened, &m.style, pool, ctx);
-            m.cache = Cache::new(CACHE_BUDGET);
+            let stats = std::mem::take(&mut m.tiles.stats);
+            m.tiles = window_tiles(&m.opened, &m.style, pool, ctx);
+            m.tiles.stats = stats;
             m.placer = Placer::default();
             m.hidden_for = None;
             m.last_frame = None;
@@ -551,43 +524,6 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 }
 
 impl MapState {
-    fn take_results(&mut self, bench: &mut Option<Bench>) {
-        let done: Vec<Done<_>> = self.loader.poll().collect();
-        for d in done {
-            if let Some(b) = bench {
-                b.tile(&d);
-            }
-            let s = &mut self.stats;
-            s.recent.push_back([
-                d.latency.as_secs_f32() * 1e3,
-                d.timing.read.as_secs_f32() * 1e3,
-                d.timing.decode.as_secs_f32() * 1e3,
-                d.prepare.as_secs_f32() * 1e3,
-            ]);
-            if s.recent.len() > RECENT_TILES {
-                s.recent.pop_front();
-            }
-            let (data, bytes) = match d.result {
-                Ok(Some((mesh, labels, info))) => {
-                    s.loaded += 1;
-                    s.failed += info.failed;
-                    let bytes = mesh.bytes + labels.bytes;
-                    (TileData::Mesh(mesh, labels, info), bytes)
-                }
-                Ok(None) => {
-                    s.absent += 1;
-                    (TileData::Absent, 0)
-                }
-                Err(e) => {
-                    s.errors += 1;
-                    s.last_error = Some(e.to_string());
-                    (TileData::Error, 0)
-                }
-            };
-            self.cache.insert(d.id, data, bytes + 64);
-        }
-    }
-
     fn input(
         &mut self,
         ui: &egui::Ui,
@@ -694,14 +630,15 @@ impl MapState {
             srgb,
             layers: *layers,
             label_size,
-            tiles: self.cache.version,
+            tiles: self.tiles.version(),
             route: self.routing.bands(pool, &self.camera),
             pins: pins.gpu(pool),
         };
-        // Not while labels fade in or the atlas left some out, nor with the outlines, which
-        // need the tile plan.
+        // Not while labels fade in or the atlas left some out, when a tile is to be read again,
+        // nor with the outlines, which need the tile plan.
+        let retry = self.tiles.retry_at().is_some_and(|at| at <= Instant::now());
         let again = self.last_frame.as_ref().filter(|(k, _)| {
-            k.same(&key) && !self.view.fading && !self.placer.atlas.full() && !outlines
+            k.same(&key) && !retry && !self.view.fading && !self.placer.atlas.full() && !outlines
         });
         let frame = match again {
             Some((_, f)) => {
@@ -730,85 +667,26 @@ impl MapState {
     ) -> Frame {
         let (ppp, srgb) = (key.pixels_per_point, key.srgb);
         let cam = &self.camera;
-        self.cache.next_frame();
-        let z = tiles::tile_zoom(cam.zoom);
-        let sel = tiles::select(z, cam.visible(), self.opened.bounds);
-        let cache = &self.cache;
-        let known = |t| {
-            cache.peek(t).map(|d| match d {
-                TileData::Absent => Known::Absent,
-                TileData::Mesh(..) | TileData::Error => Known::Loaded,
-            })
+        let shown = self.tiles.view(cam, &self.style, Instant::now());
+        let covers = |of: &[Cover]| {
+            let draws = shown.plan.draws.iter();
+            draws.filter(|(_, c)| of.contains(c)).count()
         };
-        let caps = self.style.caps_below(z);
-        let plan = tiles::plan(&sel.visible, &caps, known);
-        // The margin's next unread tiles, past the absent ones, so short pans find them ready.
-        let margin: Vec<TileId> = sel
-            .margin
-            .iter()
-            .filter_map(|&t| match tiles::resolve(t, known) {
-                Resolved::Unknown(u) => Some(u),
-                _ => None,
-            })
-            .collect();
-        let mut wanted = plan.need.clone();
-        let mut seen: HashSet<TileId> = wanted.iter().copied().collect();
-        wanted.extend(margin.into_iter().filter(|&t| seen.insert(t)));
-        self.loader.request(&wanted);
-        // Keep what this frame uses, absent tiles included, from being evicted.
-        for &t in sel.visible.iter().chain(&sel.margin) {
-            let mut at = Some(t);
-            while let Some(a) = at {
-                at = match self.cache.get(a) {
-                    Some(TileData::Absent) => a.parent(),
-                    _ => None,
-                };
-            }
-        }
         let mut view = FrameView {
-            tile_zoom: z,
-            visible: sel.visible.len(),
-            drawn: plan.draws.len(),
-            detailed: plan.detailed(),
+            tile_zoom: shown.z,
+            visible: shown.visible,
+            drawn: shown.plan.draws.len(),
+            fallbacks: covers(&[Cover::Parent, Cover::Child]),
+            missing: covers(&[Cover::Missing]),
+            detailed: shown.plan.detailed(),
             ..Default::default()
         };
-        let mut draws = Vec::with_capacity(plan.draws.len());
-        for &(t, cover) in &plan.draws {
-            match cover {
-                Cover::Missing => view.missing += 1,
-                Cover::Parent | Cover::Child => view.fallbacks += 1,
-                Cover::Exact | Cover::Ancestor | Cover::Empty => {}
-            }
-            match (cover, self.cache.get(t)) {
-                (Cover::Empty, _) => draws.push((t, None)),
-                (_, Some(TileData::Mesh(m, ..))) => draws.push((t, Some(m.clone()))),
-                _ => {}
-            }
-        }
-        let mut capped = Vec::with_capacity(plan.capped.len());
-        for &(t, cap, s) in &plan.capped {
-            if let Some(TileData::Mesh(m, ..)) = self.cache.get(s) {
-                capped.push((t, cap, s, m.clone()));
-            }
-        }
         let paints = render::paints(&self.style, &self.hidden, cam.zoom, ppp, srgb);
-        let mut frame = render::layout(cam, ppp, paints, draws, capped, &self.style.pass_cap);
+        let mut frame = self.tiles.layout(&shown, cam, ppp, paints, &self.style);
         frame.route = RouteDraw::layout(&key.route, cam, ppp);
         frame.pins = key.pins.clone().map(|p| p.draw(cam, ppp));
         let t0 = Instant::now();
-        let sources: Vec<labels::Source> = plan
-            .labels
-            .iter()
-            .filter_map(|&(tile, square, cap)| match self.cache.peek(tile) {
-                Some(TileData::Mesh(_, l, _)) => Some(labels::Source {
-                    labels: l,
-                    tile,
-                    square,
-                    cap,
-                }),
-                _ => None,
-            })
-            .collect();
+        let sources = self.tiles.labels(&shown);
         self.placer.label_scale = labels::LabelScale(key.label_size as f32);
         let placed = self.placer.place(
             cam,
@@ -828,12 +706,12 @@ impl MapState {
         view.label_time = t0.elapsed();
         self.view = view;
         if outlines {
-            self.outlines(painter, origin, &plan.draws);
+            self.outlines(painter, origin, &shown);
         }
         frame
     }
 
-    fn outlines(&mut self, painter: &egui::Painter, origin: Pos2, plan: &[(TileId, Cover)]) {
+    fn outlines(&self, painter: &egui::Painter, origin: Pos2, shown: &Shown) {
         let cam = &self.camera;
         let to_screen = |w: [f64; 2]| {
             let p = cam.world_to_screen(w);
@@ -847,39 +725,10 @@ impl MapState {
             Stroke::new(2.0, Color32::from_rgb(90, 140, 200)),
             StrokeKind::Middle,
         );
-        for &(t, cover) in plan {
+        let outline = |t: TileId, color: Color32, text: Option<String>| {
             let r = world_rect(t.world_rect()).shrink(1.0);
-            let data = self.cache.get(t);
-            let stroke = match (cover, data) {
-                (Cover::Missing, _) => Color32::from_gray(150),
-                (_, Some(TileData::Error)) => Color32::from_rgb(200, 40, 40),
-                (Cover::Parent, _) => Color32::from_rgb(220, 140, 30),
-                (Cover::Child, _) => Color32::from_rgb(60, 160, 80),
-                (Cover::Empty, _) => Color32::from_gray(200),
-                (Cover::Ancestor, _) => Color32::from_rgb(40, 120, 200),
-                (Cover::Exact, _) => Color32::from_rgb(70, 90, 120),
-            };
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
-            if matches!(cover, Cover::Exact | Cover::Ancestor | Cover::Empty) && r.width() > 150.0 {
-                let text = match data {
-                    Some(TileData::Mesh(m, _, i)) => {
-                        let failed = match i.failed {
-                            0 => String::new(),
-                            n => format!(", {n} failed"),
-                        };
-                        format!(
-                            "{t}\n{} features, {} vertices{failed}\n{:.1} KiB read, {:.0} KiB mesh",
-                            i.features,
-                            i.vertices,
-                            i.bytes as f64 / 1024.0,
-                            m.bytes as f64 / 1024.0
-                        )
-                    }
-                    _ if cover == Cover::Empty => format!("{t}\nnothing stored"),
-                    Some(TileData::Error) => format!("{t}\nerror"),
-                    Some(TileData::Absent) => format!("{t}\nabsent"),
-                    None => t.to_string(),
-                };
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+            if let Some(text) = text.filter(|_| r.width() > 150.0) {
                 painter.text(
                     r.min + Vec2::new(6.0, 6.0),
                     Align2::LEFT_TOP,
@@ -888,6 +737,42 @@ impl MapState {
                     Color32::from_gray(40),
                 );
             }
+        };
+        for &(t, cover) in &shown.plan.draws {
+            let color = match cover {
+                Cover::Missing => Color32::from_gray(150),
+                Cover::Parent => Color32::from_rgb(220, 140, 30),
+                Cover::Child => Color32::from_rgb(60, 160, 80),
+                Cover::Empty => Color32::from_gray(200),
+                Cover::Ancestor => Color32::from_rgb(40, 120, 200),
+                Cover::Exact => Color32::from_rgb(70, 90, 120),
+            };
+            let text = match (cover, self.tiles.mesh(t)) {
+                (Cover::Empty, _) => Some(format!("{t}\nnothing stored")),
+                (Cover::Exact | Cover::Ancestor, Some((m, i))) => {
+                    let failed = match i.failed {
+                        0 => String::new(),
+                        n => format!(", {n} failed"),
+                    };
+                    Some(format!(
+                        "{t}\n{} features, {} vertices{failed}\n{:.1} KiB read, {:.0} KiB mesh",
+                        i.features,
+                        i.vertices,
+                        i.bytes as f64 / 1024.0,
+                        m.bytes as f64 / 1024.0
+                    ))
+                }
+                _ => None,
+            };
+            outline(t, color, text);
+        }
+        for &t in shown.failed.iter().filter(|t| t.z == shown.z) {
+            let next = match self.tiles.failure(t).and_then(|f| f.retry) {
+                Some(_) => "will be tried again",
+                None => "given up",
+            };
+            let text = format!("\n\n\n{t}\nerror, {next}");
+            outline(t, Color32::from_rgb(200, 40, 40), Some(text));
         }
     }
 }
@@ -949,10 +834,18 @@ impl eframe::App for App {
                     m.fit_on_first_frame = false;
                 }
                 m.camera.clamp();
-                m.take_results(&mut self.bench);
-                if m.stats.errors > 0 && !m.error_suggested && self.bench.is_none() {
+                m.tiles.take(Instant::now(), |d| {
+                    if let Some(b) = &mut self.bench {
+                        b.tile(d);
+                    }
+                });
+                // Not at the first failure: reading it again may well help.
+                if let Some(e) = &m.tiles.stats.lasting_error
+                    && !m.error_suggested
+                    && self.bench.is_none()
+                {
                     m.error_suggested = true;
-                    self.tile_error = m.stats.last_error.clone();
+                    self.tile_error = Some(e.clone());
                 }
                 if let Some(stops) = self.bench.as_mut().and_then(Bench::route_ask) {
                     set_stops(&mut m.routing, &mut self.trip, &stops);
@@ -1037,6 +930,9 @@ impl eframe::App for App {
                         pool,
                         &mut self.pins,
                     );
+                    if let Some(at) = m.tiles.retry_at() {
+                        ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+                    }
                 }
                 self.pins.draw_names(&painter, rect.min, &m.camera);
                 if let Some(h) = &m.search.session.marker {
@@ -1162,7 +1058,7 @@ impl App {
             if let Some([lon, lat]) = self.cursor {
                 lines.push(format!("cursor {lat:.5}, {lon:.5}"));
             }
-            let (queued, reading) = m.loader.pending();
+            let (queued, reading) = m.tiles.pending();
             lines.push(format!(
                 "tiles: {} visible, {} drawn ({} fallback, {} missing), {queued} queued, {reading} reading",
                 v.visible, v.drawn, v.fallbacks, v.missing
@@ -1178,11 +1074,11 @@ impl App {
             ));
             lines.push(format!(
                 "cache: {} tiles, {:.1} / {:.0} MiB",
-                m.cache.len(),
-                mib(m.cache.bytes() as u64),
-                mib(m.cache.budget as u64)
+                m.tiles.cached(),
+                mib(m.tiles.bytes() as u64),
+                mib(m.tiles.budget() as u64)
             ));
-            let s = &m.stats;
+            let s = &m.tiles.stats;
             let k = s.recent.len().max(1) as f32;
             let avg = |i: usize| s.recent.iter().map(|r| r[i]).sum::<f32>() / k;
             lines.push(format!(

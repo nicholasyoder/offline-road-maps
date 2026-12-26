@@ -9,6 +9,8 @@
 //! size` pixels per point, so the map's labels and egui's text and symbols are sized alike.
 //! The directions are the route page's own rows, paginated.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
 use omp_core::geo;
@@ -250,7 +252,7 @@ fn blank(size: [u32; 2]) -> Vec<u8> {
 pub fn render_map(
     gpu: &Gpu,
     opened: &Opened,
-    style: &Style,
+    style: &Arc<Style>,
     egui_pass: &mut Egui,
     page: &MapPage,
 ) -> Result<(Page, MapStats), String> {

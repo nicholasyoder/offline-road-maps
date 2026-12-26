@@ -7,15 +7,13 @@ use std::sync::Arc;
 use eframe::egui::{self, Rect};
 
 use super::bench::set_stops;
-use super::{App, CACHE_BUDGET, FrameView, MapState, TileStats};
-use crate::cache::Cache;
+use super::{App, FrameView, MapState};
 use crate::camera::{Camera, Motion};
 use crate::config;
 use crate::here::HereUi;
 use crate::labels::Placer;
 use crate::layers::Hidden;
-use crate::loader::{self, Loader};
-use crate::mesh::{self, Prepared};
+use crate::maptiles::MapTiles;
 use crate::packs::{self, Opened};
 use crate::pins;
 use crate::pool::Pool;
@@ -58,7 +56,7 @@ impl App {
         };
         let (style, warned) = compile_style(&self.style, &opened, &self.style_id);
         self.notices.extend(warned);
-        let loader = start_loader(&opened, &style, pool, ctx);
+        let tiles = window_tiles(&opened, &style, pool, ctx);
         self.cfg.pack = Some(config::store_path(&dir, &self.exe_dir));
         let units = packs::default_units(opened.meta.as_ref().ok());
         let search = SearchUi::start(opened.first_chunk.clone(), &opened.schema, ctx);
@@ -72,11 +70,9 @@ impl App {
         self.map = Some(MapState {
             opened,
             style,
-            loader,
-            cache: Cache::new(CACHE_BUDGET),
+            tiles,
             camera,
             motion: Motion::default(),
-            stats: TileStats::default(),
             fit_on_first_frame: fit,
             view: FrameView::default(),
             placer: Placer::default(),
@@ -151,21 +147,15 @@ pub(super) fn warnings_notice(id: &str, warnings: &[String]) -> Option<String> {
     Some(s)
 }
 
-/// Loader threads that read, tessellate with `style` and upload the pack's tiles.
-pub(super) fn start_loader(
+/// The pack's tiles for the window, prepared with `style`; each one read repaints it.
+pub(super) fn window_tiles(
     opened: &Opened,
     style: &Arc<Style>,
     pool: Arc<Pool>,
     ctx: &egui::Context,
-) -> Loader<Prepared> {
+) -> MapTiles {
     let ctx = ctx.clone();
-    let style = style.clone();
-    Loader::new(
-        opened.reader.clone(),
-        loader::default_threads(),
-        move |id, tile| mesh::prepare_tile(id, &tile, &style, &pool),
-        move || ctx.request_repaint(),
-    )
+    MapTiles::window(opened, style, pool, move || ctx.request_repaint())
 }
 
 #[cfg(test)]

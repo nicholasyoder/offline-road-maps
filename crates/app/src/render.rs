@@ -68,6 +68,18 @@ pub struct GpuMesh {
 }
 
 impl GpuMesh {
+    /// Of a tile with nothing in it.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            fill: None,
+            segments: None,
+            fills: std::array::from_fn(|_| 0..0),
+            lines: std::array::from_fn(|_| 0..0),
+            bytes: 0,
+        }
+    }
+
     pub fn upload(pool: &Arc<Pool>, m: &Mesh) -> Self {
         let fill = (!m.indices.is_empty()).then(|| {
             (
