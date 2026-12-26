@@ -1,6 +1,6 @@
 # Phase 1 Plan: Map Viewer MVP
 
-*Draft 1, 2026-10-24. Expands Phase 1 of [roadmap.md](../roadmap.md#phase-1-map-viewer-mvp). Builds on the format in [format.md](../format.md) and the measurements in [phase0-plan.md](phase0-plan.md).*
+*Draft 1, 2026-10-24. Expands Phase 1 of [roadmap.md](../roadmap.md#phases-06-done). Builds on the format in [format.md](../format.md) and the measurements in [phase0-plan.md](phase0-plan.md).*
 
 ## Purpose
 

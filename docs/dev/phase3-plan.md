@@ -1,6 +1,6 @@
 # Phase 3 Plan: Car Routing
 
-*Draft 2, 2026-10-27, with the owner's answers to the planning questions (decisions 1–12); done 2026-10-28, its misses accepted by the owner (decisions 15 and 16). Expands Phase 3 of [roadmap.md](../roadmap.md#phase-3-car-routing). Builds on the routing estimate from phase 0 ([step 0.3](phase0-plan.md#routing-and-search-estimates), [0.5](phase0-plan.md#05-full-north-america-run)), the provisional routing note in [format.md](../format.md#routing--provisional), the street table and spatial grid from [phase 2](phase2-plan.md), and the builder as restructured by the [refactor plan](refactor-plan.md).*
+*Draft 2, 2026-10-27, with the owner's answers to the planning questions (decisions 1–12); done 2026-10-28, its misses accepted by the owner (decisions 15 and 16). Expands Phase 3 of [roadmap.md](../roadmap.md#phases-06-done). Builds on the routing estimate from phase 0 ([step 0.3](phase0-plan.md#routing-and-search-estimates), [0.5](phase0-plan.md#05-full-north-america-run)), the provisional routing note in [format.md](../format.md#routing--provisional), the street table and spatial grid from [phase 2](phase2-plan.md), and the builder as restructured by the [refactor plan](refactor-plan.md).*
 
 ## Purpose
 

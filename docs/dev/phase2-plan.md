@@ -1,6 +1,6 @@
 # Phase 2 Plan: Search and Addresses
 
-*Draft 1, 2026-10-25; done 2026-10-26, exit criteria accepted by the owner (decision 9). Expands Phase 2 of [roadmap.md](../roadmap.md#phase-2-search-and-addresses). Builds on the address spike ([phase 0 step 0.4](phase0-plan.md#04-address-spike-ohio-first-then-ontario-and-quebec), [0.5](phase0-plan.md#05-full-north-america-run)), the address format in [format.md](../format.md#addresses), and the pack and app from [phase 1](phase1-plan.md).*
+*Draft 1, 2026-10-25; done 2026-10-26, exit criteria accepted by the owner (decision 9). Expands Phase 2 of [roadmap.md](../roadmap.md#phases-06-done). Builds on the address spike ([phase 0 step 0.4](phase0-plan.md#04-address-spike-ohio-first-then-ontario-and-quebec), [0.5](phase0-plan.md#05-full-north-america-run)), the address format in [format.md](../format.md#addresses), and the pack and app from [phase 1](phase1-plan.md).*
 
 ## Purpose
 

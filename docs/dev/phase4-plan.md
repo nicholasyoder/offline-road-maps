@@ -1,6 +1,6 @@
 # Phase 4 Plan: Trip Planner Features
 
-*Draft 2, 2026-10-28, with the owner's answers to the planning questions (decisions 14–19) and decision 12 reworded; decisions 1–13 confirmed by the owner the same day, decision 20 from step 4.4, decisions 21 and 22 from step 4.2, and decisions 23 and 24 from the hand checks of step 4.3. Expands Phase 4 of [roadmap.md](../roadmap.md#phase-4-trip-planner-features). Builds on phase 3's routing ([phase3-plan.md](phase3-plan.md)): the contraction hierarchy and its queries in `omp_core::route`, the route page and side panel (steps 3.7 and 3.8, which already hold this phase's placeholders), and `omp-app --render`'s offscreen renderer.*
+*Draft 2, 2026-10-28, with the owner's answers to the planning questions (decisions 14–19) and decision 12 reworded; decisions 1–13 confirmed by the owner the same day, decision 20 from step 4.4, decisions 21 and 22 from step 4.2, and decisions 23 and 24 from the hand checks of step 4.3. Expands Phase 4 of [roadmap.md](../roadmap.md#phases-06-done). Builds on phase 3's routing ([phase3-plan.md](phase3-plan.md)): the contraction hierarchy and its queries in `omp_core::route`, the route page and side panel (steps 3.7 and 3.8, which already hold this phase's placeholders), and `omp-app --render`'s offscreen renderer.*
 
 ## Purpose
 

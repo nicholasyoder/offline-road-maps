@@ -1,6 +1,6 @@
 # Phase 6 Plan: Distribution
 
-*Draft 1, 2026-11-04. Expands Phase 6 of [roadmap.md](../roadmap.md#phase-6-distribution). Changed with the owner while planning: the planet build moves to *Later or optional*, the attribution item is dropped (About covers it, checked in 6.6), a user-friendly binary name is added, and so is a clean-up of what development left behind.*
+*Draft 1, 2026-11-04. Expands Phase 6 of [roadmap.md](../roadmap.md#phases-06-done). Changed with the owner while planning: the planet build moves to *Later or optional*, the attribution item is dropped (About covers it, checked in 6.6), a user-friendly binary name is added, and so is a clean-up of what development left behind.*
 
 ## Purpose
 

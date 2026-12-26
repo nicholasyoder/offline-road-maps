@@ -1,6 +1,6 @@
 # Phase 0 Plan: Measure and Prototype
 
-*Draft 2, 2026-10-23. Expands Phase 0 of [roadmap.md](../roadmap.md#phase-0-measure-and-prototype).*
+*Draft 2, 2026-10-23. Expands Phase 0 of [roadmap.md](../roadmap.md#phases-06-done).*
 
 ## Purpose
 
