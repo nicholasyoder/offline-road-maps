@@ -70,6 +70,7 @@ pub struct Inputs<'a> {
     pub msaa: u32,
     pub settings: Settings,
     pub routing: &'a RouteUi,
+    pub trip: &'a crate::routing::TripDoc,
     pub pins: &'a PinsUi,
     /// The window's GPU, for the workers; they open their own without it.
     pub gpu: Option<crate::snapshot::Shared>,
@@ -921,7 +922,7 @@ impl PrintUi {
                     stops: if s.hide_stops {
                         Vec::new()
                     } else {
-                        inputs.routing.stop_marks()
+                        inputs.routing.stop_marks(inputs.trip)
                     },
                     pins: inputs.pins.shown_pins(),
                 })))
@@ -929,7 +930,7 @@ impl PrintUi {
             Kind::Directions => {
                 let doc = inputs
                     .routing
-                    .directions_doc(&self.label, inputs.units)
+                    .directions_doc(inputs.trip, &self.label, inputs.units)
                     .ok_or("there is no route to print")?;
                 Ok(What::Directions(Box::new(doc), s.paper, s.text, dpi))
             }
@@ -1094,12 +1095,12 @@ impl PrintUi {
             (look as u8, line.points).hash(&mut h);
             line.bounds.map(f64::to_bits).hash(&mut h);
         }
-        for m in inputs.routing.stop_marks() {
+        for m in inputs.routing.stop_marks(inputs.trip) {
             (m.p.map(f64::to_bits), &m.label).hash(&mut h);
         }
         inputs.pins.hash_shown(&mut h);
         if self.kind == Kind::Directions
-            && let Some(d) = inputs.routing.directions_doc("", inputs.units)
+            && let Some(d) = inputs.routing.directions_doc(inputs.trip, "", inputs.units)
         {
             (d.steps.len(), &d.totals, d.notes.len(), &d.notices).hash(&mut h);
             for (_, name) in &d.stops {
@@ -1556,6 +1557,7 @@ mod tests {
     fn the_signature_follows_what_the_page_is_made_from() {
         let mut r = Rig::new();
         let routing = RouteUi::stub();
+        let trip = crate::routing::TripDoc::new(Default::default());
         let pins = PinsUi::empty(PathBuf::from("pins"));
         let style = StyleFile::builtin();
         let inputs = |settings: Settings| Inputs {
@@ -1567,6 +1569,7 @@ mod tests {
             msaa: 1,
             settings,
             routing: &routing,
+            trip: &trip,
             pins: &pins,
         };
         let a = r.print.signature(&inputs(r.settings.clone()));

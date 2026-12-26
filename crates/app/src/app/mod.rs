@@ -39,7 +39,7 @@ use crate::pins::{self, GpuPins, PinsUi};
 use crate::pool::Pool;
 use crate::printui::{self, PrintUi};
 use crate::render::{self, Frame, GpuMesh, MapCallback, Renderer};
-use crate::routing::{Bands, Place, RouteDraw, RouteUi, StopAction};
+use crate::routing::{Bands, Place, RouteDraw, RouteUi, StopAction, TripDoc};
 use crate::scale::Units;
 use crate::search::{self, SearchUi};
 use crate::side::Page;
@@ -244,6 +244,8 @@ pub struct App {
     sys_theme: crate::systheme::Watch,
     /// MSAA samples the window was created with.
     msaa_now: u32,
+    /// The trip being planned: it outlives the map it was planned on.
+    trip: TripDoc,
     /// Saved trips and pushpins (phase 4 step 4.7).
     trips: TripsUi,
     pins: PinsUi,
@@ -296,6 +298,7 @@ impl App {
             None => PinsUi::load(&s.exe_dir),
         };
         let mut app = Self {
+            trip: TripDoc::new(cfg.schedule.clone()),
             trips: TripsUi::new(&s.exe_dir),
             pins,
             print: PrintUi::new(&s.exe_dir),
@@ -951,18 +954,18 @@ impl eframe::App for App {
                     self.tile_error = m.stats.last_error.clone();
                 }
                 if let Some(stops) = self.bench.as_mut().and_then(Bench::route_ask) {
-                    set_stops(&mut m.routing, &stops);
+                    set_stops(&mut m.routing, &mut self.trip, &stops);
                 }
                 let waiting = m.routing.waiting.is_some();
                 let looking = m.routing.looking();
-                let fit = m.routing.take(&m.camera);
+                let fit = m.routing.take(&mut self.trip, &m.camera);
                 match &mut self.bench {
                     None => {
                         if let Some((c, z)) = fit {
                             m.motion.fly_to(&m.camera, c, z);
                         }
                     }
-                    Some(b) => bench::routing(b, m, waiting, looking),
+                    Some(b) => bench::routing(b, m, &mut self.trip, waiting, looking),
                 }
                 if self.bench.is_none() {
                     // The print page's rectangle takes a drag that starts on it.
@@ -983,7 +986,7 @@ impl eframe::App for App {
                         match self.pins.hit(&m.camera, at) {
                             Some(r) => self.pins.show(r),
                             None => {
-                                m.routing.click(&m.camera, at);
+                                m.routing.click(&mut self.trip, &m.camera, at);
                                 // A click elsewhere on the map drops the search's marker.
                                 let world = m.camera.screen_to_world(at);
                                 if marker_at(&m.search, &m.camera, world).is_none() {
@@ -992,7 +995,7 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    let menu = m.routing.menu_state();
+                    let menu = m.routing.menu_state(&self.trip);
                     let picked = m
                         .here
                         .map_input(&resp, rect.min, &m.camera, &m.search, &menu);
@@ -1000,7 +1003,7 @@ impl eframe::App for App {
                         let place = marker_at(&m.search, &m.camera, at)
                             .map_or_else(|| Place::at(at), Place::of_hit);
                         let unnamed = place.name.is_none() && a != StopAction::Clear;
-                        m.routing.apply(a, place);
+                        m.routing.apply(&mut self.trip, a, place);
                         if unnamed {
                             m.here.ask_stop(&m.search, at);
                         }
@@ -1038,7 +1041,8 @@ impl eframe::App for App {
                 if let Some(h) = &m.search.session.marker {
                     search::draw_marker(&painter, rect.min, &m.camera, h);
                 }
-                m.routing.draw_markers(&painter, rect.min, &m.camera);
+                m.routing
+                    .draw_markers(&self.trip, &painter, rect.min, &m.camera);
                 m.here.draw_marker(&painter, rect.min, &m.camera);
                 if m.page == Page::Print && self.print.shows_rectangle() {
                     self.print
@@ -1056,7 +1060,7 @@ impl eframe::App for App {
         if let Some(m) = &mut self.map
             && m.page == Page::Print
         {
-            m.routing.refresh_times();
+            m.routing.refresh_times(&self.trip);
         }
         if let Some(m) = &self.map
             && m.page == Page::Print
@@ -1069,6 +1073,7 @@ impl eframe::App for App {
                 msaa: render::samples(self.cfg.msaa),
                 settings: self.cfg.print.clone(),
                 routing: &m.routing,
+                trip: &self.trip,
                 pins: &self.pins,
                 gpu: self.gpu.clone(),
             };

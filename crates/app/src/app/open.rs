@@ -63,8 +63,12 @@ impl App {
         let units = packs::default_units(opened.meta.as_ref().ok());
         let search = SearchUi::start(opened.first_chunk.clone(), &opened.schema, ctx);
         let mut routing = RouteUi::start(opened.first_chunk.clone(), ctx);
-        routing.plan.s = self.cfg.schedule.clone();
-        routing.plan.time = self.cfg.schedule.depart.clone();
+        // The trip stays, routed again on this map; the route page shows it, with what this
+        // map lacks of it.
+        let page = match routing.take_over(&mut self.trip) {
+            true => Page::Route,
+            false => Page::default(),
+        };
         self.map = Some(MapState {
             opened,
             style,
@@ -83,7 +87,7 @@ impl App {
             search,
             here: HereUi::default(),
             routing,
-            page: Page::default(),
+            page,
             last_rect: Rect::NOTHING,
             no_map: std::env::var_os("OMP_BENCH_NO_MAP").is_some(),
             last_frame: None,
@@ -97,15 +101,19 @@ impl App {
             m.fit_on_first_frame = false;
             b.start(&mut m.camera, m.opened.reader.bytes_read());
             // Checked when the flight was loaded.
-            set_stops(&mut m.routing, &b.flight.route_stops().unwrap_or_default());
+            set_stops(
+                &mut m.routing,
+                &mut self.trip,
+                &b.flight.route_stops().unwrap_or_default(),
+            );
             if let Some(n) = b.flight.pins {
                 self.pins.replace(vec![pins::bench_set(n, m.opened.bounds)]);
             }
             if let Some((date, time)) = b.flight.depart.as_deref().and_then(|d| d.split_once('T')) {
-                m.routing.plan.s = config::Schedule::default();
-                m.routing.plan.date = date.into();
-                m.routing.plan.time = time.into();
-                m.routing.plan.mode = crate::routing::Mode::Depart;
+                self.trip.plan.s = config::Schedule::default();
+                self.trip.plan.date = date.into();
+                self.trip.plan.time = time.into();
+                self.trip.plan.mode = crate::routing::Mode::Depart;
                 m.routing.times_open = true;
                 m.routing.retime();
             }

@@ -8,6 +8,75 @@ use super::worker::{self, Alternatives, Answer, Choices, Reply, Request};
 use super::*;
 use crate::scale::Units;
 
+/// A route page with its trip, as the app holds them; the methods that take the trip are
+/// given it.
+pub(super) struct Page {
+    pub ui: RouteUi,
+    pub doc: TripDoc,
+}
+
+impl std::ops::Deref for Page {
+    type Target = RouteUi;
+    fn deref(&self) -> &RouteUi {
+        &self.ui
+    }
+}
+
+impl std::ops::DerefMut for Page {
+    fn deref_mut(&mut self) -> &mut RouteUi {
+        &mut self.ui
+    }
+}
+
+impl Page {
+    pub fn new(worker: Worker) -> Self {
+        Self {
+            ui: RouteUi::with_worker(worker),
+            doc: TripDoc::new(Default::default()),
+        }
+    }
+
+    pub fn apply(&mut self, action: StopAction, place: Place) {
+        self.ui.apply(&mut self.doc, action, place);
+    }
+
+    pub fn take(&mut self, cam: &Camera) -> Option<(camera::Vec2, f64)> {
+        self.ui.take(&mut self.doc, cam)
+    }
+
+    fn set_avoid(&mut self, flag: u8, on: bool) {
+        self.ui.set_avoid(&mut self.doc, flag, on);
+    }
+
+    fn move_stop(&mut self, from: usize, to: usize) {
+        self.ui.move_stop(&mut self.doc, from, to);
+    }
+
+    fn remove_stop(&mut self, i: usize) {
+        self.ui.remove_stop(&mut self.doc, i);
+    }
+
+    fn reverse(&mut self) {
+        self.ui.reverse(&mut self.doc);
+    }
+
+    fn choose(&mut self, leg: usize, k: usize) {
+        self.ui.choose(&mut self.doc, leg, k);
+    }
+
+    fn click(&mut self, cam: &Camera, at: camera::Vec2) -> bool {
+        self.ui.click(&mut self.doc, cam, at)
+    }
+
+    fn name_stops_at(&mut self, p: P, a: &HereAddress) {
+        self.ui.name_stops_at(&mut self.doc, p, a);
+    }
+
+    fn open_file(&mut self, file: &crate::trips::TripFile, named: crate::trips::Named) {
+        self.ui.open_file(&mut self.doc, file, named);
+    }
+}
+
 fn place(lat: f64, lon: f64) -> Place {
     Place::at(geo::lonlat_to_unit(lon, lat))
 }
@@ -195,7 +264,7 @@ pub(super) fn alternatives(a: &Answer, best: &[usize]) -> Vec<Reply> {
 #[test]
 fn alternatives_are_shown_and_picked() {
     let (worker, tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
+    let mut r = Page::new(worker);
     let mut cam = Camera::new([0.2, 0.3, 0.3, 0.4]);
     cam.size = [1000.0, 700.0];
     r.apply(StopAction::From, place(40.0, -83.0));
@@ -230,7 +299,7 @@ fn alternatives_are_shown_and_picked() {
     assert_eq!(r.chosen, [0, 0]);
     assert_eq!(r.route.as_ref().unwrap().trip.time_s(), time);
     // Grey: both legs' alternatives.
-    let grey = |r: &RouteUi| {
+    let grey = |r: &Page| {
         r.overlays
             .iter()
             .find(|o| o.0 == Look::Alternative)
@@ -349,7 +418,7 @@ fn tags_go_where_routes_part() {
 #[test]
 fn stops_ask_and_the_latest_answer_is_shown() {
     let (worker, tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
+    let mut r = Page::new(worker);
     let mut cam = Camera::new([0.2, 0.3, 0.3, 0.4]);
     cam.size = [1000.0, 700.0];
     cam.set_lonlat(-83.0, 40.0, 16.0);
@@ -357,7 +426,7 @@ fn stops_ask_and_the_latest_answer_is_shown() {
     // A start alone asks for nothing.
     r.apply(StopAction::From, place(40.0, -83.0));
     assert!(r.worker.take_request().is_none());
-    assert!(r.menu_state().has_stops);
+    assert!(r.ui.menu_state(&r.doc).has_stops);
 
     // A destination asks for the route; a stop added goes between them.
     r.apply(StopAction::To, place(41.5, -81.7));
@@ -372,7 +441,7 @@ fn stops_ask_and_the_latest_answer_is_shown() {
         .collect();
     assert!((lats[0] - 40.0).abs() < 1e-6 && (lats[1] - 40.8).abs() < 1e-6);
     assert!((lats[2] - 41.5).abs() < 1e-6);
-    let kinds: Vec<StopAction> = r.stops().iter().map(|s| s.0).collect();
+    let kinds: Vec<StopAction> = r.doc.stops().iter().map(|s| s.0).collect();
     assert_eq!(kinds, [StopAction::From, StopAction::Add, StopAction::To]);
 
     // The first request's answer is stale and dropped; the second's is shown, and the
@@ -393,7 +462,7 @@ fn stops_ask_and_the_latest_answer_is_shown() {
     // Already in view: no flight.
     cam.center = c;
     cam.zoom = z;
-    r.reroute();
+    r.ui.reroute(&mut r.doc);
     let third = r.worker.take_request().unwrap();
     tx.send(answer(&third).into()).unwrap();
     assert!(r.take(&cam).is_none());
@@ -411,17 +480,18 @@ fn stops_ask_and_the_latest_answer_is_shown() {
 
     // Clearing drops the route and the stops.
     r.apply(StopAction::Clear, place(0.0, 0.0));
-    assert!(r.route.is_none() && r.stops().is_empty());
+    assert!(r.route.is_none() && r.doc.stops().is_empty());
     assert!(r.worker.take_request().is_none());
-    assert!(!r.menu_state().has_stops);
+    assert!(!r.ui.menu_state(&r.doc).has_stops);
 }
 
 #[test]
 fn stops_are_moved_removed_and_reversed() {
     let (worker, _tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
-    let names = |r: &RouteUi| -> Vec<(StopAction, String)> {
-        r.stops()
+    let mut r = Page::new(worker);
+    let names = |r: &Page| -> Vec<(StopAction, String)> {
+        r.doc
+            .stops()
             .iter()
             .map(|(k, p)| (*k, p.name.clone().unwrap()))
             .collect()
@@ -436,7 +506,7 @@ fn stops_are_moved_removed_and_reversed() {
     r.apply(Add, named("c", 40.2));
     r.apply(To, named("d", 40.3));
     assert!(r.opened);
-    let order = |r: &RouteUi| names(r).into_iter().map(|n| n.1).collect::<String>();
+    let order = |r: &Page| names(r).into_iter().map(|n| n.1).collect::<String>();
     // The last goes first: it is the start now, and the old start a stop between.
     r.move_stop(3, 0);
     assert_eq!(order(&r), "dabc");
@@ -489,7 +559,7 @@ fn legs_with_no_route_are_named() {
 #[test]
 fn notices_and_steps() {
     let (worker, tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
+    let mut r = Page::new(worker);
     let mut cam = Camera::new([0.2, 0.3, 0.3, 0.4]);
     cam.size = [1000.0, 700.0];
     r.apply(StopAction::From, place(40.0, -83.0));
@@ -531,7 +601,7 @@ fn notices_and_steps() {
 #[test]
 fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     let (worker, tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
+    let mut r = Page::new(worker);
     let cam = Camera::new([0.2, 0.3, 0.3, 0.4]);
     // A search result's stop, on its street; a point that stays the night; a point.
     let mut start = place(40.0, -83.0);
@@ -546,7 +616,7 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     r.apply(StopAction::Add, night);
     r.apply(StopAction::To, place(41.0, -82.0));
     r.set_avoid(FERRY, true);
-    r.ends.round_trip = true;
+    r.doc.ends.round_trip = true;
     let req = r.worker.take_request().unwrap();
     let a = answer(&req);
     let alts = alternatives(&a, &[]);
@@ -554,7 +624,7 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     r.take(&cam);
     // The worker names the result's street, which the file keeps.
     assert_eq!(
-        r.from.as_ref().unwrap().street_name.as_deref(),
+        r.doc.from.as_ref().unwrap().street_name.as_deref(),
         Some("Street 7")
     );
     // The second leg's alternative picked.
@@ -564,7 +634,7 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     }
     r.take(&cam);
     r.choose(1, 1);
-    let file = r.to_file("Test pack");
+    let file = r.doc.to_file("Test pack");
     let kinds: Vec<StopKind> = file.stops.iter().map(|s| s.kind).collect();
     use crate::trips::StopKind;
     assert_eq!(
@@ -590,7 +660,7 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     // Opened on another build: the street is found again by name, by the worker, and the
     // alternative passing the via point is picked again.
     let (worker, tx) = Worker::stub();
-    let mut o = RouteUi::with_worker(worker);
+    let mut o = Page::new(worker);
     let named = crate::trips::Named {
         name: "t".into(),
         path: path.clone(),
@@ -610,28 +680,28 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
     let alts = alternatives(&a, &[]);
     tx.send(a.into()).unwrap();
     o.take(&cam);
-    let from = o.from.as_ref().unwrap();
+    let from = o.doc.from.as_ref().unwrap();
     assert_eq!(
         (from.street, from.street_name.as_deref()),
         (Some(9), Some("Street 7"))
     );
     // The leg with a route saved is looked at at once, without opening it.
     assert_eq!(o.worker.take_alternatives(), Some((req.id, vec![1])));
-    assert!(!o.unsaved(), "a trip just opened has no changes");
+    assert!(!o.doc.unsaved(), "a trip just opened has no changes");
     for x in alts {
         tx.send(x).unwrap();
     }
     o.take(&cam);
     assert_eq!(o.chosen, [0, 1]);
     assert_eq!(o.expanded, [false, false]);
-    assert_eq!(o.to_file("Test pack"), file);
-    assert!(!o.unsaved());
-    o.set_stay(1, Stay::default());
-    assert!(o.unsaved());
+    assert_eq!(o.doc.to_file("Test pack"), file);
+    assert!(!o.doc.unsaved());
+    o.ui.set_stay(&mut o.doc, 1, Stay::default());
+    assert!(o.doc.unsaved());
 
     // On a build where no alternative passes it, the quickest is shown, and said so.
     let (worker, tx) = Worker::stub();
-    let mut o = RouteUi::with_worker(worker);
+    let mut o = Page::new(worker);
     let named = crate::trips::Named {
         name: "t".into(),
         path,
@@ -666,7 +736,7 @@ fn saved_trips_open_unchanged_with_their_streets_and_routes() {
 #[test]
 fn a_map_stop_is_named_by_the_address_found_near_it() {
     let (worker, _tx) = Worker::stub();
-    let mut r = RouteUi::with_worker(worker);
+    let mut r = Page::new(worker);
     let (at, other) = (place(40.0, -83.0), place(41.0, -82.0));
     r.apply(StopAction::From, at.clone());
     r.apply(StopAction::To, other.clone());
@@ -680,11 +750,11 @@ fn a_map_stop_is_named_by_the_address_found_near_it() {
         units: Vec::new(),
     };
     r.name_stops_at(at.p, &a);
-    let from = r.from.as_ref().unwrap();
+    let from = r.doc.from.as_ref().unwrap();
     assert_eq!(from.name.as_deref(), Some("12 Main Street"));
     assert_eq!(from.street, Some(7));
     // Another stop is left as it was, and a named one is not renamed.
-    assert_eq!(r.to, Some(other));
+    assert_eq!(r.doc.to, Some(other));
     r.name_stops_at(
         at.p,
         &omp_core::here::HereAddress {
@@ -693,7 +763,106 @@ fn a_map_stop_is_named_by_the_address_found_near_it() {
         },
     );
     assert_eq!(
-        r.from.as_ref().unwrap().name.as_deref(),
+        r.doc.from.as_ref().unwrap().name.as_deref(),
         Some("12 Main Street")
+    );
+}
+
+#[test]
+fn a_trip_outlives_the_map_it_was_planned_on() {
+    let (worker, tx) = Worker::stub();
+    let mut r = Page::new(worker);
+    let cam = Camera::new([0.2, 0.3, 0.3, 0.4]);
+    let mut start = place(40.0, -83.0);
+    start.street = Some(7);
+    start.name = Some("1 Main St".into());
+    r.apply(StopAction::From, start);
+    r.apply(StopAction::Add, place(40.5, -82.5));
+    r.apply(StopAction::To, place(41.0, -82.0));
+    r.set_avoid(FERRY, true);
+    r.doc.plan.mode = Mode::Depart;
+    r.doc.plan.date = "2026-09-01".into();
+    let a = answer(&r.worker.take_request().unwrap());
+    let alts = alternatives(&a, &[]);
+    tx.send(a.into()).unwrap();
+    r.take(&cam);
+    r.expand(1, true);
+    for x in alts {
+        tx.send(x).unwrap();
+    }
+    r.take(&cam);
+    let quickest = r.doc.clone();
+    r.choose(1, 1);
+    assert!(
+        !r.doc.same(&quickest),
+        "the route picked is part of the trip"
+    );
+    let before = r.doc.clone();
+
+    // Another map: a new page and worker. It is asked for the same trip, the start's street
+    // by name as its ID is the old map's.
+    let (worker, tx) = Worker::stub();
+    r.ui = RouteUi::with_worker(worker);
+    assert!(r.ui.take_over(&mut r.doc));
+    assert!(r.doc.same(&before));
+    let mut req = r.worker.take_request().unwrap();
+    assert_eq!((req.stops.len(), req.avoid), (3, FERRY));
+    assert!(req.stops[0].street.is_none());
+    assert_eq!(req.names[0].as_deref(), Some("Street 7"));
+
+    // This map ends before the destination: said so, and the trip still whole.
+    req.stops[0].street = Some(9);
+    let mut a = answer(&req);
+    let routed = a.routed.as_mut().unwrap();
+    routed.trip.snaps[2] = None;
+    routed.trip.legs[1] = None;
+    routed.steps.retain(|s| s.leg == 0);
+    tx.send(a.into()).unwrap();
+    r.take(&cam);
+    assert_eq!(r.doc.from.as_ref().unwrap().street, Some(9));
+    let n = r.notices(Units::Kilometres);
+    assert!(
+        n.contains(&"The destination has no road within 50 km.".into()),
+        "{n:?}"
+    );
+    assert!(r.worker.take_alternatives().is_none());
+    assert!(r.doc.same(&before));
+
+    // Back on the first: the route picked is found again.
+    let (worker, tx) = Worker::stub();
+    r.ui = RouteUi::with_worker(worker);
+    r.ui.take_over(&mut r.doc);
+    let req = r.worker.take_request().unwrap();
+    let a = answer(&req);
+    let alts = alternatives(&a, &[]);
+    tx.send(a.into()).unwrap();
+    r.take(&cam);
+    assert_eq!(r.worker.take_alternatives(), Some((req.id, vec![1])));
+    for x in alts {
+        tx.send(x).unwrap();
+    }
+    r.take(&cam);
+    assert_eq!(r.chosen, [0, 1]);
+    assert!(r.doc.same(&before));
+
+    // With no stops there is nothing to route.
+    r.apply(StopAction::Clear, place(0.0, 0.0));
+    assert!(!r.ui.take_over(&mut r.doc));
+    assert!(r.worker.take_request().is_none());
+}
+
+#[test]
+fn a_map_without_routing_does_not_wait_for_ever() {
+    let (worker, _tx) = Worker::stub();
+    let mut r = Page::new(worker);
+    r.apply(StopAction::From, place(40.0, -83.0));
+    r.apply(StopAction::To, place(41.0, -82.0));
+    r.worker.set_status(Status::Missing(7));
+    assert!(r.waiting.is_some());
+    r.take(&Camera::new([0.2, 0.3, 0.3, 0.4]));
+    assert!(r.waiting.is_none() && r.route.is_none());
+    assert_eq!(
+        r.error.as_deref(),
+        Some("This map was built without routing.")
     );
 }

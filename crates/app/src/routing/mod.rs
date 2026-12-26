@@ -31,6 +31,7 @@
 //! a small disc with the next day's number, and *Make overnight stop* puts a stop there
 //! that stays the night.
 
+mod doc;
 mod line;
 mod panel;
 mod saved;
@@ -45,7 +46,7 @@ use eframe::egui::{self, Color32, Pos2};
 use omp_core::find::Hit;
 use omp_core::geo::{self, P};
 use omp_core::here::HereAddress;
-use omp_core::route::{Ends, FAR_SNAP_M, FERRY, Stop, TOLL, Trip};
+use omp_core::route::{FAR_SNAP_M, FERRY, Stop, TOLL, Trip};
 use omp_core::schedule::Stay;
 
 use crate::camera::{self, Camera, TILE_PX};
@@ -54,11 +55,12 @@ use crate::pool::Pool;
 use crate::scale::Units;
 use crate::search::{self, distance_text};
 
+pub use doc::TripDoc;
 pub use line::{Bands, GpuBand, Line, LineDraw, Look, RouteDraw, RouteSegment, band_for};
 pub use panel::{DirectionsDoc, PrintRows};
 pub use times::Note;
 pub use times::{Mode, parse_time};
-use times::{Plan, Timed, Towns};
+use times::{Timed, Towns};
 pub use worker::{Choices, Quickest, choices};
 use worker::{Job, Reply, Request, Worker};
 pub use worker::{Routed, Status};
@@ -378,15 +380,10 @@ pub enum Reordered {
     Failed(String),
 }
 
+/// The route page and the route it shows: what was worked out on the map open from the
+/// app's [`TripDoc`], which the methods are given. Dropped with the map.
 pub struct RouteUi {
     worker: Worker,
-    pub from: Option<Place>,
-    pub via: Vec<Place>,
-    pub to: Option<Place>,
-    /// [`omp_core::route::TOLL`] and [`omp_core::route::FERRY`].
-    pub avoid: u8,
-    /// The ends *Optimize stop order* keeps.
-    pub ends: Ends,
     /// Whether the *Optimize stop order* window is open.
     pub optimize_open: bool,
     /// Whether *More options* is open.
@@ -425,8 +422,6 @@ pub struct RouteUi {
     /// What the panel drew last frame, for the tests to click on.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) targets: Vec<(panel::Target, egui::Rect)>,
-    /// The schedule's settings (phase 4 step 4.5).
-    pub plan: Plan,
     /// Whether *Depart at / Arrive by* is open.
     pub times_open: bool,
     /// The stop whose time field is open.
@@ -435,9 +430,7 @@ pub struct RouteUi {
     times: Times,
     notes: Vec<Note>,
     towns: Towns,
-    /// The saved trip shown, once saved or opened (phase 4 step 4.7).
-    pub named: Option<crate::trips::Named>,
-    /// Per leg of a trip just opened, the via point of its route saved, until its
+    /// Per leg of a trip just shown ([`Self::show`]), the via point of its route, until its
     /// alternatives come and the one passing it is picked.
     wanted: Vec<Option<P>>,
     /// Legs whose saved route was not found again.
@@ -479,15 +472,6 @@ impl RouteUi {
     fn with_worker(worker: Worker) -> Self {
         Self {
             worker,
-            from: None,
-            via: Vec::new(),
-            to: None,
-            avoid: 0,
-            ends: Ends {
-                keep_first: true,
-                keep_last: true,
-                round_trip: false,
-            },
             optimize_open: false,
             more_open: false,
             optimizing: None,
@@ -510,13 +494,11 @@ impl RouteUi {
             alt_taken: None,
             rows: None,
             targets: Vec::new(),
-            plan: Plan::new(Default::default()),
             times_open: false,
             stay_open: None,
             times: Times::Off,
             notes: Vec::new(),
             towns: Towns::new(PathBuf::new(), Arc::new(|| {})),
-            named: None,
             wanted: Vec::new(),
             lost: Vec::new(),
         }
@@ -526,184 +508,130 @@ impl RouteUi {
         self.worker.status()
     }
 
-    pub fn menu_state(&self) -> MenuState {
+    pub fn menu_state(&self, doc: &TripDoc) -> MenuState {
         let status = self.status();
         MenuState {
             enabled: status.usable(),
             why: status.why_not(),
-            has_stops: self.has_stops(),
+            has_stops: doc.has_stops(),
         }
-    }
-
-    pub fn has_stops(&self) -> bool {
-        self.from.is_some() || self.to.is_some() || !self.via.is_empty()
-    }
-
-    /// The stops in order, each with its kind.
-    pub fn stops(&self) -> Vec<(StopAction, &Place)> {
-        let from = self.from.iter().map(|p| (StopAction::From, p));
-        let via = self.via.iter().map(|p| (StopAction::Add, p));
-        let to = self.to.iter().map(|p| (StopAction::To, p));
-        from.chain(via).chain(to).collect()
     }
 
     /// Changes the stops and asks for the route again. A stop set opens the route page.
-    pub fn apply(&mut self, action: StopAction, place: Place) {
+    pub fn apply(&mut self, doc: &mut TripDoc, action: StopAction, place: Place) {
         match action {
-            StopAction::From => self.from = Some(place),
-            StopAction::To => self.to = Some(place),
-            StopAction::Add => self.via.push(place),
-            StopAction::Clear => {
-                self.from = None;
-                self.via.clear();
-                self.to = None;
-                self.named = None;
-            }
+            StopAction::From => doc.from = Some(place),
+            StopAction::To => doc.to = Some(place),
+            StopAction::Add => doc.via.push(place),
+            StopAction::Clear => doc.clear(),
         }
         self.opened = action != StopAction::Clear;
-        self.reroute();
+        self.reroute(doc);
     }
 
     /// Names the unnamed stops at `p` by the address found near them, and snaps them to its
     /// street.
-    pub fn name_stops_at(&mut self, p: P, a: &HereAddress) {
-        let mut found = false;
-        for s in self
-            .from
-            .iter_mut()
-            .chain(&mut self.via)
-            .chain(self.to.iter_mut())
-            .filter(|s| s.p == p && s.name.is_none())
-        {
-            *s = Place {
-                stay: s.stay,
-                ..Place::at_address(p, a)
-            };
-            found = true;
-        }
-        if found {
-            self.reroute();
+    pub fn name_stops_at(&mut self, doc: &mut TripDoc, p: P, a: &HereAddress) {
+        if doc.name_stops_at(p, a) {
+            self.reroute(doc);
         }
     }
 
     /// Puts `places` back as the stops, the first as the start if `from` and the last as
     /// the destination if `to`.
-    fn set_stops(&mut self, places: Vec<Place>, from: bool, to: bool) {
-        self.put_stops(places, from, to);
-        self.reroute();
+    fn set_stops(&mut self, doc: &mut TripDoc, places: Vec<Place>, from: bool, to: bool) {
+        doc.put_stops(places, from, to);
+        self.reroute(doc);
     }
 
-    /// [`Self::set_stops`] without asking for the route.
-    fn put_stops(&mut self, mut places: Vec<Place>, from: bool, to: bool) {
-        self.from = (from && !places.is_empty()).then(|| places.remove(0));
-        self.to = if to { places.pop() } else { None };
-        self.via = places;
-    }
-
-    fn places(&self) -> Vec<Place> {
-        self.stops().into_iter().map(|(_, p)| p.clone()).collect()
-    }
-
-    /// Moves stop `from` (in [`Self::stops`]' order) to `to`; the first is then the start
+    /// Moves stop `from` (in [`TripDoc::stops`]' order) to `to`; the first is then the start
     /// and the last the destination.
-    pub fn move_stop(&mut self, from: usize, to: usize) {
-        let mut places = self.places();
+    pub fn move_stop(&mut self, doc: &mut TripDoc, from: usize, to: usize) {
+        let mut places = doc.places();
         if from >= places.len() || to >= places.len() || from == to {
             return;
         }
         let p = places.remove(from);
         places.insert(to, p);
-        let (f, t) = (self.from.is_some(), self.to.is_some());
-        self.set_stops(places, f, t);
+        let (f, t) = (doc.from.is_some(), doc.to.is_some());
+        self.set_stops(doc, places, f, t);
     }
 
     /// Removes stop `i`. The stop next to a removed start or destination takes its place.
-    pub fn remove_stop(&mut self, i: usize) {
-        let mut places = self.places();
+    pub fn remove_stop(&mut self, doc: &mut TripDoc, i: usize) {
+        let mut places = doc.places();
         if i >= places.len() {
             return;
         }
         let n = places.len();
-        let via = !self.via.is_empty();
-        let from = self.from.is_some() && (i != 0 || via);
-        let to = self.to.is_some() && (i != n - 1 || via);
+        let via = !doc.via.is_empty();
+        let from = doc.from.is_some() && (i != 0 || via);
+        let to = doc.to.is_some() && (i != n - 1 || via);
         places.remove(i);
-        self.set_stops(places, from, to);
+        self.set_stops(doc, places, from, to);
     }
 
     /// Reverses the stops: the destination becomes the start.
-    pub fn reverse(&mut self) {
-        let mut places = self.places();
+    pub fn reverse(&mut self, doc: &mut TripDoc) {
+        let mut places = doc.places();
         places.reverse();
-        let (f, t) = (self.to.is_some(), self.from.is_some());
-        self.set_stops(places, f, t);
+        let (f, t) = (doc.to.is_some(), doc.from.is_some());
+        self.set_stops(doc, places, f, t);
     }
 
     /// Turns an avoid option ([`TOLL`], [`FERRY`]) on or off, and routes again.
-    pub fn set_avoid(&mut self, flag: u8, on: bool) {
+    pub fn set_avoid(&mut self, doc: &mut TripDoc, flag: u8, on: bool) {
         let avoid = match on {
-            true => self.avoid | flag,
-            false => self.avoid & !flag,
+            true => doc.avoid | flag,
+            false => doc.avoid & !flag,
         };
-        if avoid != self.avoid {
-            self.avoid = avoid;
-            self.reroute();
+        if avoid != doc.avoid {
+            doc.avoid = avoid;
+            self.reroute(doc);
         }
-    }
-
-    /// The stops *Optimize stop order* sends: all of them, but for a round trip whose
-    /// destination is already back at the start, without it.
-    fn to_optimize(&self) -> Vec<Place> {
-        let mut places = self.places();
-        let back = places.len() > 2 && places.first().map(|p| p.p) == places.last().map(|p| p.p);
-        if self.ends.round_trip && back {
-            places.pop();
-        }
-        places
     }
 
     /// The route is shown, with stops that a new order could change.
-    pub fn can_optimize(&self) -> bool {
-        self.optimize_blocked().is_none()
+    pub fn can_optimize(&self, doc: &TripDoc) -> bool {
+        self.optimize_blocked(doc).is_none()
     }
 
     /// Why *Optimize* cannot run now, said under its button; `None` when it can.
-    pub fn optimize_blocked(&self) -> Option<&'static str> {
+    pub fn optimize_blocked(&self, doc: &TripDoc) -> Option<&'static str> {
         if self.waiting.is_some() {
             return Some("Waiting for the route…");
         }
         if !self.route.as_ref().is_some_and(|r| r.trip.complete()) {
             return Some("Needs a route to every stop.");
         }
-        let places = self.to_optimize();
-        let round =
-            self.ends.round_trip && places.len() >= 2 && places.len() == self.places().len();
-        match self.ends.free(places.len()) >= 2 || round {
+        let places = doc.to_optimize();
+        let round = doc.ends.round_trip && places.len() >= 2 && places.len() == doc.places().len();
+        match doc.ends.free(places.len()) >= 2 || round {
             true => None,
             false => Some("Already optimal: with these ends kept, the stops have only one order."),
         }
     }
 
-    /// Asks for the route through the stops in their quickest order, keeping [`Self::ends`].
-    pub fn optimize(&mut self) {
-        let Some(route) = self.route.as_ref().filter(|_| self.can_optimize()) else {
+    /// Asks for the route through the stops in their quickest order, keeping [`TripDoc::ends`].
+    pub fn optimize(&mut self, doc: &mut TripDoc) {
+        let Some(route) = self.route.as_ref().filter(|_| self.can_optimize(doc)) else {
             return;
         };
         let before = Before {
-            places: self.places(),
+            places: doc.places(),
             time_s: route.trip.time_s(),
             metres: route.trip.metres(),
         };
-        let places = self.to_optimize();
+        let places = doc.to_optimize();
         self.next_id += 1;
         self.waiting = Some(self.next_id);
         self.reordered = None;
         self.worker.ask(Job::Route(Request {
             id: self.next_id,
             stops: places.iter().map(Place::stop).collect(),
-            avoid: self.avoid,
+            avoid: doc.avoid,
             asked: Instant::now(),
-            optimize: Some(self.ends),
+            optimize: Some(doc.ends),
             names: places.iter().map(Place::name_to_find).collect(),
         }));
         self.optimizing = Some((before, places));
@@ -719,18 +647,18 @@ impl RouteUi {
     }
 
     /// Puts the stops back as they were before the last *Optimize stop order*.
-    pub fn undo_optimize(&mut self) {
+    pub fn undo_optimize(&mut self, doc: &mut TripDoc) {
         if let Some(Reordered::Saved { before, .. }) = self.reordered.take() {
-            self.set_stops(before.places, true, true);
+            self.set_stops(doc, before.places, true, true);
         }
     }
 
     /// Works out the schedule again once the route or its settings changed, and takes the
     /// towns found for its nights.
-    pub fn refresh_times(&mut self) {
+    pub fn refresh_times(&mut self, doc: &TripDoc) {
         let mut renote = self.towns.poll();
         if matches!(self.times, Times::Stale) {
-            self.times = self.work_out_times();
+            self.times = self.work_out_times(doc);
             renote = true;
         }
         if renote {
@@ -763,16 +691,16 @@ impl RouteUi {
         local(zones.as_deref()).tz(p)
     }
 
-    fn work_out_times(&self) -> Times {
+    fn work_out_times(&self, doc: &TripDoc) -> Times {
         let Some(r) = &self.route else {
             return Times::Off;
         };
         let zones = self.zones();
         let local = local(zones.as_deref());
-        let places = self.places();
+        let places = doc.places();
         let refs: Vec<&Place> = places.iter().collect();
-        match self.plan.settings(&refs, &self.routed_stops, &local) {
-            None => self.work_out_untimed(&local),
+        match doc.plan.settings(&refs, &self.routed_stops, &local) {
+            None => self.work_out_untimed(doc, &local),
             Some(Err(e)) => Times::Failed(e),
             Some(Ok(st)) => match Timed::new(r, &self.routed_stops, &st, &local) {
                 Some(t) => Times::Ready(Box::new(t)),
@@ -786,8 +714,8 @@ impl RouteUi {
 
     /// With no time set, the trip's length with its breaks, from a departure that does not
     /// show: nothing but the driving and the breaks counts, so it does not matter.
-    fn work_out_untimed(&self, local: &omp_core::schedule::Local) -> Times {
-        let Some((r, st)) = self.route.as_ref().zip(self.plan.untimed_settings()) else {
+    fn work_out_untimed(&self, doc: &TripDoc, local: &omp_core::schedule::Local) -> Times {
+        let Some((r, st)) = self.route.as_ref().zip(doc.plan.untimed_settings()) else {
             return Times::Off;
         };
         let total =
@@ -835,11 +763,11 @@ impl RouteUi {
 
     /// Turns night `k` of the schedule into a stop that stays the night, named after the
     /// town it is near.
-    pub fn make_overnight(&mut self, k: usize) {
+    pub fn make_overnight(&mut self, doc: &mut TripDoc, k: usize) {
         let Some(e) = self.timed().and_then(|t| t.sched.events.get(k)).cloned() else {
             return;
         };
-        let mut places = self.places();
+        let mut places = doc.places();
         if e.leg + 1 > places.len() {
             return;
         }
@@ -857,20 +785,20 @@ impl RouteUi {
                 },
             },
         );
-        let (f, t) = (self.from.is_some(), self.to.is_some());
-        self.set_stops(places, f, t);
+        let (f, t) = (doc.from.is_some(), doc.to.is_some());
+        self.set_stops(doc, places, f, t);
     }
 
     /// Sets stop `i`'s time there.
-    pub fn set_stay(&mut self, i: usize, stay: Stay) {
-        let mut places = self.places();
+    pub fn set_stay(&mut self, doc: &mut TripDoc, i: usize, stay: Stay) {
+        let mut places = doc.places();
         let Some(p) = places.get_mut(i) else { return };
         if p.stay == stay {
             return;
         }
         p.stay = stay;
-        let (f, t) = (self.from.is_some(), self.to.is_some());
-        self.put_stops(places, f, t);
+        let (f, t) = (doc.from.is_some(), doc.to.is_some());
+        doc.put_stops(places, f, t);
         self.retime();
     }
 
@@ -919,14 +847,36 @@ impl RouteUi {
         }
     }
 
+    /// Shows `doc`, a trip put there whole (opened, or kept from the map open before): asks
+    /// for its route, and for the alternatives of the legs that had one picked, to pick it
+    /// again.
+    pub fn show(&mut self, doc: &mut TripDoc) {
+        let routes = doc.routes.clone();
+        self.reroute(doc);
+        self.wanted.clone_from(&routes);
+        doc.set_routes(routes);
+        self.retime();
+    }
+
+    /// On a map just opened: takes over the trip planned on the one before, routed again
+    /// here. Returns whether it has stops.
+    pub fn take_over(&mut self, doc: &mut TripDoc) -> bool {
+        doc.leave_pack();
+        if doc.has_stops() {
+            self.show(doc);
+        }
+        doc.has_stops()
+    }
+
     /// Asks for the route through the stops, or drops it when there is no start or no
     /// destination.
-    pub fn reroute(&mut self) {
+    pub fn reroute(&mut self, doc: &mut TripDoc) {
         self.optimizing = None;
         self.reordered = None;
         self.wanted.clear();
+        doc.set_routes(Vec::new());
         self.lost.clear();
-        let (Some(from), Some(to)) = (&self.from, &self.to) else {
+        let (Some(from), Some(to)) = (&doc.from, &doc.to) else {
             self.worker.cancel();
             self.waiting = None;
             self.route = None;
@@ -942,7 +892,7 @@ impl RouteUi {
             return;
         };
         let places: Vec<&Place> = std::iter::once(from)
-            .chain(&self.via)
+            .chain(&doc.via)
             .chain(std::iter::once(to))
             .collect();
         self.next_id += 1;
@@ -950,16 +900,28 @@ impl RouteUi {
         self.worker.ask(Job::Route(Request {
             id: self.next_id,
             stops: places.iter().map(|p| p.stop()).collect(),
-            avoid: self.avoid,
+            avoid: doc.avoid,
             asked: Instant::now(),
             optimize: None,
             names: places.iter().map(|p| p.name_to_find()).collect(),
         }));
     }
 
+    /// A map without routing never answers: says so instead of waiting for ever, for a trip
+    /// kept from the map open before.
+    fn give_up(&mut self) {
+        if self.waiting.is_some()
+            && let Some(why) = self.status().why_not()
+        {
+            self.waiting = None;
+            self.error = Some(why);
+        }
+    }
+
     /// Takes the worker's answers to the latest request, dropping the others. Returns the
     /// view to fly to when a new route is not already in view.
-    pub fn take(&mut self, cam: &Camera) -> Option<(camera::Vec2, f64)> {
+    pub fn take(&mut self, doc: &mut TripDoc, cam: &Camera) -> Option<(camera::Vec2, f64)> {
+        self.give_up();
         let mut fit = None;
         let replies: Vec<_> = self.worker.poll().collect();
         for reply in replies {
@@ -984,7 +946,7 @@ impl RouteUi {
                         Err(e) => LegAlts::Failed(e),
                     };
                     self.refresh_grey();
-                    self.pick_wanted(x.leg);
+                    self.pick_wanted(doc, x.leg);
                     continue;
                 }
             };
@@ -1001,7 +963,7 @@ impl RouteUi {
                     Ok(order) => {
                         // As asked: the boxes may have been changed since.
                         let round = a.request.optimize.is_some_and(|e| e.round_trip);
-                        self.put_order(before, &sent, order, round, &a.routed);
+                        self.put_order(doc, before, &sent, order, round, &a.routed);
                     }
                     // The route shown stays, and what its legs were looking for.
                     Err(e) => {
@@ -1011,7 +973,8 @@ impl RouteUi {
                     }
                 }
             }
-            self.fill_streets(&a.request.stops, &a.street_names);
+            doc.fill_streets(&a.request.stops, &a.street_names);
+            doc.set_routes(self.wanted.clone());
             self.picked = None;
             self.rows = None;
             self.times = Times::Stale;
@@ -1063,28 +1026,6 @@ impl RouteUi {
             self.ask_alternatives();
         }
         fit
-    }
-
-    /// Takes what the worker found of the stops' streets: the ID of a street found by name,
-    /// and the name of a street given by ID, for the stops as they were routed.
-    fn fill_streets(&mut self, stops: &[Stop], names: &[Option<String>]) {
-        let mut places = self.places();
-        if places.len() != stops.len() {
-            return;
-        }
-        for (i, (p, s)) in places.iter_mut().zip(stops).enumerate() {
-            if p.p != s.p {
-                return;
-            }
-            if p.street.is_none() {
-                p.street = s.street;
-            }
-            if p.street_name.is_none() {
-                p.street_name = names.get(i).cloned().flatten();
-            }
-        }
-        let (f, t) = (self.from.is_some(), self.to.is_some());
-        self.put_stops(places, f, t);
     }
 
     /// The alternatives found to the route shown, over every leg.
@@ -1151,12 +1092,15 @@ impl RouteUi {
     }
 
     /// Shows route `k` of leg `leg`'s alternatives.
-    pub fn choose(&mut self, leg: usize, k: usize) {
-        let ok = match self.alts.get(leg) {
-            Some(LegAlts::Found(c)) => k < c.routes.len(),
-            _ => false,
+    pub fn choose(&mut self, doc: &mut TripDoc, leg: usize, k: usize) {
+        let route = match self.alts.get(leg) {
+            Some(LegAlts::Found(c)) => c.routes.get(k),
+            _ => None,
         };
-        if ok && self.chosen[leg] != k {
+        if let Some(route) = route
+            && self.chosen[leg] != k
+        {
+            doc.set_route(leg, route.via.filter(|_| k > 0));
             self.chosen[leg] = k;
             self.show_choices();
         }
@@ -1218,7 +1162,7 @@ impl RouteUi {
 
     /// Picks the grey line or tag at `at` (points in the map), if any. Returns whether it
     /// did.
-    pub fn click(&mut self, cam: &Camera, at: camera::Vec2) -> bool {
+    pub fn click(&mut self, doc: &mut TripDoc, cam: &Camera, at: camera::Vec2) -> bool {
         let w = cam.screen_to_world(at);
         let mut best: Option<(f64, usize, usize)> = None;
         for (li, k, x) in self.not_shown() {
@@ -1235,7 +1179,7 @@ impl RouteUi {
             }
         }
         let Some((_, li, k)) = best else { return false };
-        self.choose(li, k);
+        self.choose(doc, li, k);
         true
     }
 
@@ -1269,6 +1213,7 @@ impl RouteUi {
     /// Puts the stops in the order an optimize request found, and says what it saved.
     fn put_order(
         &mut self,
+        doc: &mut TripDoc,
         before: Before,
         sent: &[Place],
         order: &[usize],
@@ -1294,7 +1239,7 @@ impl RouteUi {
                 before,
             },
         });
-        self.put_stops(places, true, true);
+        doc.put_stops(places, true, true);
     }
 
     /// The route's bounds, for fitting a printed page to it.
@@ -1320,8 +1265,8 @@ impl RouteUi {
     }
 
     /// The stops' numbered pins for a printed page.
-    pub fn stop_marks(&self) -> Vec<crate::pages::StopMark> {
-        self.stops()
+    pub fn stop_marks(&self, doc: &TripDoc) -> Vec<crate::pages::StopMark> {
+        doc.stops()
             .iter()
             .enumerate()
             .map(|(i, (kind, place))| crate::pages::StopMark {
@@ -1362,7 +1307,7 @@ impl RouteUi {
     }
 
     /// The alternatives' tags, then the stops' markers: numbered pins, green at the start and red at the destination.
-    pub fn draw_markers(&self, painter: &egui::Painter, origin: Pos2, cam: &Camera) {
+    pub fn draw_markers(&self, doc: &TripDoc, painter: &egui::Painter, origin: Pos2, cam: &Camera) {
         self.draw_tags(painter, origin, cam);
         // Where each day's driving ends along a leg: a small disc with the next day's number.
         for n in self.notes.iter().filter(|n| n.movable) {
@@ -1384,7 +1329,7 @@ impl RouteUi {
                 Color32::WHITE,
             );
         }
-        let stops = self.stops();
+        let stops = doc.stops();
         for (i, (kind, place)) in stops.iter().enumerate().rev() {
             let s = cam.world_to_screen(geo::to_unit(place.p));
             let tip = Pos2::new(origin.x + s[0] as f32, origin.y + s[1] as f32);

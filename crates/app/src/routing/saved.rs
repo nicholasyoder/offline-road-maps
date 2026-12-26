@@ -8,18 +8,18 @@ use omp_core::route::{Ends, FERRY, TOLL};
 use omp_core::schedule::Stay;
 
 use super::times::Mode;
-use super::{LegAlts, Place, RouteUi};
+use super::{LegAlts, Place, RouteUi, TripDoc};
 use crate::trips::{Named, Optimize, StopFile, StopKind, Times, TimesMode, TripFile, VERSION};
 
 /// How near a leg's alternative must pass its saved via point to be the one picked again,
 /// in metres.
 const VIA_M: f64 = 100.0;
 
-impl RouteUi {
+impl TripDoc {
     /// The trip as a file says it; `pack` names the pack it is made on.
     pub fn to_file(&self, pack: &str) -> TripFile {
         let places = self.places();
-        let vias = self.vias(places.len());
+        let vias = &self.routes;
         let mut stops = Vec::with_capacity(places.len() + vias.len());
         for (i, p) in places.iter().enumerate() {
             if let Some(v) = i
@@ -73,27 +73,8 @@ impl RouteUi {
         }
     }
 
-    /// Per leg of `n` stops, where its route leaves the quickest: the alternative picked,
-    /// or a saved one not yet found again.
-    fn vias(&self, n: usize) -> Vec<Option<P>> {
-        let legs = n.saturating_sub(1);
-        let points: Vec<P> = self.places().iter().map(|p| p.p).collect();
-        let current = self.route.is_some() && self.routed_stops == points;
-        (0..legs)
-            .map(|leg| {
-                let picked = match (current, self.alts.get(leg), self.chosen.get(leg)) {
-                    (true, Some(LegAlts::Found(c)), Some(&k)) if k > 0 => {
-                        c.routes.get(k).and_then(|r| r.via)
-                    }
-                    _ => None,
-                };
-                picked.or_else(|| self.wanted.get(leg).copied().flatten())
-            })
-            .collect()
-    }
-
-    /// Puts the trip of `file` in the page and asks for its route; `named` is its file.
-    pub fn open_file(&mut self, file: &TripFile, named: Named) {
+    /// Becomes the trip of `file`; `named` is its file.
+    pub(super) fn set_file(&mut self, file: &TripFile, named: Named) {
         let mut places = Vec::new();
         let mut wanted = Vec::new();
         let mut via = None;
@@ -136,10 +117,7 @@ impl RouteUi {
         self.plan.s = t.settings.clone();
         let n = places.len();
         self.put_stops(places, n >= 1, n >= 2);
-        self.reroute();
-        self.wanted = wanted;
-        self.retime();
-        self.opened = true;
+        self.set_routes(wanted);
         self.named = Some(named);
     }
 
@@ -149,13 +127,23 @@ impl RouteUi {
             .as_ref()
             .is_none_or(|n| n.file.compared() != self.to_file("").compared())
     }
+}
+
+impl RouteUi {
+    /// Puts the trip of `file` in the page and asks for its route; `named` is its file.
+    pub fn open_file(&mut self, doc: &mut TripDoc, file: &TripFile, named: Named) {
+        doc.set_file(file, named);
+        self.show(doc);
+        self.opened = true;
+    }
 
     /// Leg `leg`'s alternatives came: picks the one passing its saved via point, if it
     /// waits for one. A leg with none passing it keeps the quickest, and says so.
-    pub(super) fn pick_wanted(&mut self, leg: usize) {
+    pub(super) fn pick_wanted(&mut self, doc: &mut TripDoc, leg: usize) {
         let Some(v) = self.wanted.get_mut(leg).and_then(Option::take) else {
             return;
         };
+        doc.set_route(leg, None);
         let Some(LegAlts::Found(c)) = self.alts.get(leg) else {
             self.lost.push(leg);
             return;
@@ -168,7 +156,7 @@ impl RouteUi {
             .filter(|&(_, d)| d <= VIA_M)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         match best {
-            Some((k, _)) => self.choose(leg, k),
+            Some((k, _)) => self.choose(doc, leg, k),
             None => self.lost.push(leg),
         }
     }

@@ -15,7 +15,7 @@ use crate::keys::{self, Command};
 use crate::packs::{self, Opened};
 use crate::pins::{PinRef, PinsUi};
 use crate::printui::{self, PrintUi};
-use crate::routing::{Place, RouteUi, StopAction};
+use crate::routing::{Place, RouteUi, StopAction, TripDoc};
 use crate::scale::Units;
 use crate::search::{self, SearchUi, Status};
 use crate::side::{self, Action, Page};
@@ -31,6 +31,7 @@ impl App {
             search: &mut m.search,
             here: &mut m.here,
             routing: &mut m.routing,
+            trip: &mut self.trip,
             page: &mut m.page,
             camera: &m.camera,
             pack_units: m.units,
@@ -53,10 +54,10 @@ impl App {
             m.motion.fly_to(&m.camera, c, z);
         }
         if let Some((a, h)) = o.out.route {
-            m.routing.apply(a, Place::of_hit(&h));
+            m.routing.apply(&mut self.trip, a, Place::of_hit(&h));
         }
         if let Some((a, place)) = o.stop {
-            m.routing.apply(a, place);
+            m.routing.apply(&mut self.trip, a, place);
         }
         if let Some((c, z)) = o.fly {
             m.motion.fly_to(&m.camera, c, z);
@@ -79,15 +80,15 @@ impl App {
         }
         let Some(m) = &mut self.map else { return };
         if let Some((from, to)) = o.trips.renamed
-            && let Some(n) = m.routing.named.as_mut().filter(|n| n.path == from)
+            && let Some(n) = self.trip.named.as_mut().filter(|n| n.path == from)
         {
             n.name = trips_name(&to);
             n.path = to;
         }
         if let Some(ask) = o.trips.save {
-            let file = m.routing.to_file(&pack_label(&m.opened));
-            if let Some(n) = self.trips.save(ask, file, m.routing.named.as_ref()) {
-                m.routing.named = Some(n);
+            let file = self.trip.to_file(&pack_label(&m.opened));
+            if let Some(n) = self.trips.save(ask, file, self.trip.named.as_ref()) {
+                self.trip.named = Some(n);
             }
         }
         let ctx = ui.ctx().clone();
@@ -107,7 +108,7 @@ impl App {
                     path: path.to_path_buf(),
                     file: file.clone(),
                 };
-                m.routing.open_file(&file, named);
+                m.routing.open_file(&mut self.trip, &file, named);
                 self.trips.error = None;
             }
             Err(e) => self.trips.error = Some(e),
@@ -116,23 +117,18 @@ impl App {
 
     /// The save window and the file browser, for trips and pushpin sets.
     pub(super) fn trip_windows(&mut self, ctx: &egui::Context) {
-        if let Some(n) = self.trips.save_window(ctx, &self.exe_dir)
-            && let Some(m) = &mut self.map
-        {
-            m.routing.named = Some(n);
+        if let Some(n) = self.trips.save_window(ctx, &self.exe_dir) {
+            self.trip.named = Some(n);
         }
         if let Some(gone) = self.trips.delete_window(ctx, &mut self.pins)
-            && let Some(m) = &mut self.map
-            && m.routing.named.as_ref().is_some_and(|n| n.path == gone)
+            && self.trip.named.as_ref().is_some_and(|n| n.path == gone)
         {
-            m.routing.named = None;
+            self.trip.named = None;
         }
         self.pins.delete_window(ctx);
         match self.trips.browser_window(ctx) {
             Some(Browsed::Saved(n)) => {
-                if let Some(m) = &mut self.map {
-                    m.routing.named = Some(*n);
-                }
+                self.trip.named = Some(*n);
             }
             Some(Browsed::OpenTrip(path)) => self.open_trip(&path),
             Some(Browsed::SavePins(set, path)) => self.pins.save_as(set, path),
@@ -155,6 +151,7 @@ impl App {
                         search: &mut m.search,
                         here: &mut m.here,
                         routing: &mut m.routing,
+                        trip: &mut self.trip,
                         page: &mut m.page,
                         camera: &m.camera,
                         pack_units: m.units,
@@ -188,6 +185,7 @@ struct Parts<'a> {
     search: &'a mut SearchUi,
     here: &'a mut HereUi,
     routing: &'a mut RouteUi,
+    trip: &'a mut TripDoc,
     page: &'a mut Page,
     camera: &'a Camera,
     /// The units the pack suggests.
@@ -293,7 +291,7 @@ fn side_panel(
         }
     }
     for (at, address) in p.here.take_stops() {
-        p.routing.name_stops_at(at, &address);
+        p.routing.name_stops_at(p.trip, at, &address);
     }
     let key = bench.as_mut().and_then(|b| b.search_key(available));
     if std::mem::take(&mut p.here.asked) || key.is_some() {
@@ -312,7 +310,7 @@ fn side_panel(
         *p.page = page;
         p.search.hide(&ctx);
     }
-    p.search.route_menu = p.routing.menu_state();
+    p.search.route_menu = p.routing.menu_state(p.trip);
     if !side.open {
         p.search.hide(&ctx);
         return o;
@@ -374,18 +372,18 @@ fn side_panel(
                     }
                 }
                 Page::Route => {
-                    o.fly = p.routing.page_ui(ui, p.camera, units);
+                    o.fly = p.routing.page_ui(p.trip, ui, p.camera, units);
                     // The settings last used are the next trip's.
-                    if *schedule != p.routing.plan.s {
-                        *schedule = p.routing.plan.s.clone();
+                    if *schedule != p.trip.plan.s {
+                        *schedule = p.trip.plan.s.clone();
                     }
                 }
                 Page::Trips => {
                     let can_open = p.routing.status().usable();
                     let current = trips::Current {
-                        can_save: p.routing.from.is_some() && p.routing.to.is_some(),
-                        named: p.routing.named.as_ref(),
-                        unsaved: p.routing.unsaved(),
+                        can_save: p.trip.from.is_some() && p.trip.to.is_some(),
+                        named: p.trip.named.as_ref(),
+                        unsaved: p.trip.unsaved(),
                     };
                     o.trips = p.trips.page_ui(ui, p.pins, current, can_open, p.exe_dir);
                 }
@@ -433,7 +431,7 @@ fn search_page(
     units: Units,
     out: &mut search::Out,
 ) -> Option<(StopAction, Place)> {
-    let menu = p.routing.menu_state();
+    let menu = p.routing.menu_state(p.trip);
     let pin_stop = p.pins.panel_ui(ui, &menu);
     if p.pins.open.is_some() && p.here.panel.is_some() {
         ui.separator();

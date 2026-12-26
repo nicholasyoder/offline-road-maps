@@ -11,15 +11,15 @@ use crate::bench::{
     Bench, FrameSample, OptimizeReport, Poll, ReportContext, RouteReport, SearchContext,
 };
 use crate::printui::{self, PrintUi};
-use crate::routing::{Place, RouteUi, StopAction};
+use crate::routing::{Place, RouteUi, StopAction, TripDoc};
 use crate::search::Status;
 use crate::side::Page;
 
 /// The bench's stops, set as the right-click menu would: the first as the start, the last
 /// as the destination. Replaces any stops there were.
-pub(super) fn set_stops(routing: &mut RouteUi, stops: &[crate::camera::Vec2]) {
-    if routing.has_stops() {
-        routing.apply(StopAction::Clear, Place::at([0.0, 0.0]));
+pub(super) fn set_stops(routing: &mut RouteUi, trip: &mut TripDoc, stops: &[crate::camera::Vec2]) {
+    if trip.has_stops() {
+        routing.apply(trip, StopAction::Clear, Place::at([0.0, 0.0]));
     }
     let last = stops.len().saturating_sub(1);
     for (i, &w) in stops.iter().enumerate() {
@@ -28,14 +28,20 @@ pub(super) fn set_stops(routing: &mut RouteUi, stops: &[crate::camera::Vec2]) {
             i if i == last => StopAction::To,
             _ => StopAction::Add,
         };
-        routing.apply(a, Place::at(w));
+        routing.apply(trip, a, Place::at(w));
     }
 }
 
 /// After the route page has taken its answers: tells the bench of a route, *Optimize* or
 /// alternatives found, and asks for the next. `waiting` and `looking` are as they were
 /// before the answers were taken.
-pub(super) fn routing(b: &mut Bench, m: &mut MapState, waiting: bool, looking: bool) {
+pub(super) fn routing(
+    b: &mut Bench,
+    m: &mut MapState,
+    trip: &mut TripDoc,
+    waiting: bool,
+    looking: bool,
+) {
     if looking
         && !m.routing.looking()
         && let Some(t) = m.routing.alt_taken
@@ -77,8 +83,8 @@ pub(super) fn routing(b: &mut Bench, m: &mut MapState, waiting: bool, looking: b
         }
     }
     if b.optimize_ask() {
-        let why = m.routing.optimize_blocked();
-        m.routing.optimize();
+        let why = m.routing.optimize_blocked(trip);
+        m.routing.optimize(trip);
         if m.routing.waiting.is_none() {
             b.optimize_answer(Err(why.unwrap_or("not asked")));
         }

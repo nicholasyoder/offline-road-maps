@@ -294,6 +294,11 @@ impl Worker {
         (Self { shared, rx }, tx)
     }
 
+    #[cfg(test)]
+    pub fn set_status(&self, status: Status) {
+        self.shared.slot.lock().unwrap().status = status;
+    }
+
     /// The route request waiting, taken; an alternatives job is left.
     #[cfg(test)]
     pub fn take_request(&self) -> Option<Request> {

@@ -19,6 +19,7 @@ struct Window {
     search: SearchUi,
     here: HereUi,
     routing: RouteUi,
+    trip: TripDoc,
     page: Page,
     cam: Camera,
     size: Vec2,
@@ -57,6 +58,7 @@ impl Window {
             search,
             here: HereUi::default(),
             routing,
+            trip: TripDoc::new(Default::default()),
             page: Page::default(),
             cam,
             size: Vec2::new(1200.0, 800.0),
@@ -79,6 +81,7 @@ impl Window {
                 search: &mut self.search,
                 here: &mut self.here,
                 routing: &mut self.routing,
+                trip: &mut self.trip,
                 page: &mut self.page,
                 camera: &self.cam,
                 pack_units: Units::Kilometres,
@@ -105,33 +108,33 @@ impl Window {
                     path: path.clone(),
                     file: file.clone(),
                 };
-                self.routing.open_file(&file, named);
+                self.routing.open_file(&mut self.trip, &file, named);
             }
             self.trips_out.push(o.trips);
             // Saved as the app saves, through the save window.
             if let Some(ask) = self.trips_out.last().and_then(|o| o.save) {
-                let file = self.routing.to_file("Test");
-                if let Some(n) = self.trips.save(ask, file, self.routing.named.as_ref()) {
-                    self.routing.named = Some(n);
+                let file = self.trip.to_file("Test");
+                if let Some(n) = self.trips.save(ask, file, self.trip.named.as_ref()) {
+                    self.trip.named = Some(n);
                 }
             }
             if let Some(n) = self.trips.save_window(ui.ctx(), self.dir.path()) {
-                self.routing.named = Some(n);
+                self.trip.named = Some(n);
             }
             if let Some(gone) = self.trips.delete_window(ui.ctx(), &mut self.pins)
-                && self.routing.named.as_ref().is_some_and(|n| n.path == gone)
+                && self.trip.named.as_ref().is_some_and(|n| n.path == gone)
             {
-                self.routing.named = None;
+                self.trip.named = None;
             }
             self.pins.delete_window(ui.ctx());
             // As the app does with what was picked.
             if let Some((a, h)) = o.out.route {
-                self.routing.apply(a, Place::of_hit(&h));
+                self.routing.apply(&mut self.trip, a, Place::of_hit(&h));
             }
             if let Some((a, place)) = o.stop {
-                self.routing.apply(a, place);
+                self.routing.apply(&mut self.trip, a, place);
             }
-            let _ = self.routing.take(&self.cam);
+            let _ = self.routing.take(&mut self.trip, &self.cam);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
@@ -226,7 +229,7 @@ fn open_close_resize_and_pages() {
     // A stop set shows the route page, "what's here" the search page.
     let at = w.cam.center;
     w.routing
-        .apply(crate::routing::StopAction::From, Place::at(at));
+        .apply(&mut w.trip, crate::routing::StopAction::From, Place::at(at));
     w.frame(Vec::new());
     assert_eq!(w.page, Page::Route);
     w.here.ask(&w.search, at, &w.cam);
@@ -300,7 +303,7 @@ fn picked_result_and_whats_here_set_stops() {
 
     // "Route from here": the stop is the result, with its own street; the route page shows.
     w.stop_button(0);
-    assert_eq!(w.routing.from, Some(Place::of_hit(&a)));
+    assert_eq!(w.trip.from, Some(Place::of_hit(&a)));
     assert_eq!(w.page, Page::Route);
     // Back on the search page, "Route to here" for another result.
     w.click(w.tabs[0].center());
@@ -310,7 +313,7 @@ fn picked_result_and_whats_here_set_stops() {
     w.frame(Vec::new());
     w.click(w.tabs[0].center());
     w.stop_button(1);
-    assert_eq!(w.routing.to, Some(Place::of_hit(&b)));
+    assert_eq!(w.trip.to, Some(Place::of_hit(&b)));
 
     // A right-clicked point's "what's here": "Add stop" puts the point between.
     let p = [c[0], c[1] + 1e-4];
@@ -318,7 +321,7 @@ fn picked_result_and_whats_here_set_stops() {
     w.frame(Vec::new());
     assert!(w.here.panel.as_ref().unwrap().hit.is_none());
     w.stop_button(2);
-    assert_eq!(w.routing.via, vec![Place::at(p)]);
+    assert_eq!(w.trip.via, vec![Place::at(p)]);
     assert!(w.routing.waiting.is_some(), "asks for the route");
 
     // The marker cleared leaves a point's panel; it closes the result's own.
@@ -398,7 +401,7 @@ fn real_pack_result_and_point_route() {
     eprintln!("its areas: {}", shown.areas.join(", "));
     assert!(shown.areas.iter().any(|a| a == "Ohio"), "{:?}", shown.areas);
     w.stop_button(0);
-    assert_eq!(w.routing.from, Some(Place::of_hit(&first)));
+    assert_eq!(w.trip.from, Some(Place::of_hit(&first)));
 
     // A point in Cleveland, right-clicked for "what's here", made the destination.
     w.click(w.tabs[0].center());
@@ -408,14 +411,14 @@ fn real_pack_result_and_point_route() {
         w.here.panel.as_ref().is_some_and(|p| p.answer.is_some())
     });
     w.stop_button(1);
-    assert!(w.routing.to.as_ref().is_some_and(|p| p.street.is_none()));
+    assert!(w.trip.to.as_ref().is_some_and(|p| p.street.is_none()));
     until(&mut w, "the route", &|w| w.routing.route.is_some());
     let trip = &w.routing.route.as_ref().unwrap().trip;
     let km = trip.metres() / 1000.0;
     eprintln!("route: {km:.1} km, {:.0} min", trip.time_s() / 60.0);
     assert!(trip.complete() && (180.0..260.0).contains(&km), "{km} km");
-    let street = w.routing.from.as_ref().unwrap().street;
-    let street_name = w.routing.from.as_ref().unwrap().street_name.clone();
+    let street = w.trip.from.as_ref().unwrap().street;
+    let street_name = w.trip.from.as_ref().unwrap().street_name.clone();
     eprintln!("start's street: {street:?} {street_name:?}");
     assert!(
         street_name.is_some(),
@@ -431,26 +434,27 @@ fn real_pack_result_and_point_route() {
     w.click(at(&w, "save-trip"));
     w.frame(Vec::new());
     w.click(at(&w, "save-window"));
-    let named = w.routing.named.clone().expect("saved");
+    let named = w.trip.named.clone().expect("saved");
     eprintln!("saved as {} in {}", named.name, named.path.display());
-    assert!(named.path.is_file() && !w.routing.unsaved());
+    assert!(named.path.is_file() && !w.trip.unsaved());
     let text = std::fs::read_to_string(&named.path).unwrap();
     assert!(text.contains(street_name.as_deref().unwrap()), "{text}");
 
     // Cleared, then opened from the Trips page: the start is snapped to its street again,
     // found by name, and the route is the same.
-    w.routing.apply(StopAction::Clear, Place::at([0.0, 0.0]));
+    w.routing
+        .apply(&mut w.trip, StopAction::Clear, Place::at([0.0, 0.0]));
     w.click(w.tabs[2].center());
     w.click(at(&w, &format!("open:{}", named.name)));
     assert_eq!(w.page, Page::Route);
     until(&mut w, "the route of the trip opened", &|w| {
         w.routing.route.is_some() && w.routing.waiting.is_none()
     });
-    let from = w.routing.from.as_ref().unwrap();
+    let from = w.trip.from.as_ref().unwrap();
     assert_eq!(from.street, street, "the same street, found by its name");
     let again = w.routing.route.as_ref().unwrap().trip.metres() / 1000.0;
     assert!((again - km).abs() < 0.01, "{again} km against {km}");
-    assert!(!w.routing.unsaved());
+    assert!(!w.trip.unsaved());
 
     let on_street = |w: &Window| {
         w.routing.route.as_ref().unwrap().trip.snaps[0]
@@ -472,11 +476,11 @@ fn real_pack_result_and_point_route() {
         );
         o.frame(Vec::new());
         let file = TripFile::read(&named.path).unwrap();
-        o.routing.open_file(&file, named.clone());
+        o.routing.open_file(&mut o.trip, &file, named.clone());
         until(&mut o, "the trip on the other pack", &|w| {
             w.routing.route.is_some() && w.routing.waiting.is_none()
         });
-        let f = o.routing.from.as_ref().unwrap();
+        let f = o.trip.from.as_ref().unwrap();
         eprintln!(
             "on the other pack: street {:?} {:?}",
             f.street, f.street_name
@@ -486,7 +490,7 @@ fn real_pack_result_and_point_route() {
         assert!(on_street(&o));
         let there = o.routing.route.as_ref().unwrap().trip.metres() / 1000.0;
         eprintln!("route there: {there:.1} km");
-        assert!(!o.routing.unsaved());
+        assert!(!o.trip.unsaved());
     }
 
     // A pushpin at the start, saved in its set and read back.
@@ -494,7 +498,7 @@ fn real_pack_result_and_point_route() {
     w.frame(Vec::new());
     let back = PinsUi::load(w.dir.path());
     assert_eq!(back.sets[0].pins[0].name, "Start");
-    assert_eq!(back.sets[0].pins[0].p, w.routing.from.as_ref().unwrap().p);
+    assert_eq!(back.sets[0].pins[0].p, w.trip.from.as_ref().unwrap().p);
 }
 
 #[test]
@@ -514,17 +518,12 @@ fn trips_page_opens_renames_copies_and_deletes() {
     // Opened: in the route page, its stops without the via point, and no changes.
     w.click(at(&w, "open:Lake Erie"));
     assert_eq!(w.page, Page::Route);
-    let names: Vec<_> = w
-        .routing
-        .stops()
-        .iter()
-        .map(|(_, p)| p.name.clone())
-        .collect();
+    let names: Vec<_> = w.trip.stops().iter().map(|(_, p)| p.name.clone()).collect();
     assert_eq!(names.len(), 3);
     assert_eq!(names[1].as_deref(), Some("Mansfield"));
-    assert!(w.routing.via[0].stay.overnight);
-    assert_eq!(w.routing.named.as_ref().unwrap().name, "Lake Erie");
-    assert!(!w.routing.unsaved());
+    assert!(w.trip.via[0].stay.overnight);
+    assert_eq!(w.trip.named.as_ref().unwrap().name, "Lake Erie");
+    assert!(!w.trip.unsaved());
 
     // Renamed, by typing a new name and Enter.
     w.click(w.tabs[2].center());

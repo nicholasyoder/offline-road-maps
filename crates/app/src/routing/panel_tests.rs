@@ -5,13 +5,13 @@ use std::sync::mpsc::Sender;
 use eframe::egui::{Event, Key, PointerButton};
 
 use super::*;
-use crate::routing::tests::answer;
+use crate::routing::tests::{Page, answer};
 use crate::routing::worker::{Reply, Request, Worker};
 use crate::routing::{Look, Place};
 
 struct Ui {
     ctx: egui::Context,
-    r: RouteUi,
+    r: Page,
     tx: Sender<Reply>,
     cam: Camera,
     rect: Rect,
@@ -28,7 +28,7 @@ impl Ui {
         ctx.all_styles_mut(|s| s.animation_time = 0.0);
         Self {
             ctx,
-            r: RouteUi::with_worker(worker),
+            r: Page::new(worker),
             tx,
             cam,
             rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0)),
@@ -48,7 +48,10 @@ impl Ui {
             self.r.escape(ui.ctx());
             self.r.take(&self.cam);
             egui::Panel::left("side").exact_size(360.0).show(ui, |ui| {
-                self.fly = self.r.page_ui(ui, &self.cam, Units::Kilometres);
+                self.fly = self
+                    .r
+                    .ui
+                    .page_ui(&mut self.r.doc, ui, &self.cam, Units::Kilometres);
             });
         });
         full.textures_delta.clear();
@@ -79,6 +82,7 @@ impl Ui {
 
     fn names(&self) -> String {
         self.r
+            .doc
             .stops()
             .iter()
             .map(|(_, p)| p.name.clone().unwrap())
@@ -159,7 +163,7 @@ fn stop_list() {
     assert_eq!(u.names(), "cb");
     u.answer();
     // Two stops and both ends kept: nothing to reorder, and the window says so.
-    let why = u.r.optimize_blocked().unwrap();
+    let why = u.r.optimize_blocked(&u.r.doc).unwrap();
     assert!(why.starts_with("Already optimal"), "{why}");
     u.click(Target::Reverse);
     assert_eq!(u.names(), "bc");
@@ -167,13 +171,13 @@ fn stop_list() {
     u.click(Target::MoreOptions);
     u.frame(Vec::new());
     u.click(Target::Avoid(FERRY));
-    assert_eq!(u.r.avoid, FERRY);
+    assert_eq!(u.r.doc.avoid, FERRY);
     u.answer();
     // Closed again, it still says what is avoided.
     u.click(Target::MoreOptions);
     u.frame(Vec::new());
     assert!(!u.drawn(Target::Avoid(FERRY)));
-    assert_eq!(more_title(u.r.avoid), "More options: avoiding ferries");
+    assert_eq!(more_title(u.r.doc.avoid), "More options: avoiding ferries");
     assert_eq!(
         more_title(TOLL | FERRY),
         "More options: avoiding tolls and ferries"
@@ -199,7 +203,7 @@ fn stop_list() {
     assert!(u.r.picked.is_none() && u.r.route.is_some());
     assert!(!u.r.overlays.iter().any(|o| o.0 == Look::Picked));
     u.click(Target::Clear);
-    assert!(!u.r.has_stops() && u.r.route.is_none());
+    assert!(!u.r.doc.has_stops() && u.r.route.is_none());
 }
 
 impl Ui {
@@ -256,9 +260,12 @@ fn optimize_stop_order() {
     u.r.apply(StopAction::To, named("d", 40.6));
     u.frame(Vec::new());
     // Not before the route is shown.
-    assert_eq!(u.r.optimize_blocked(), Some("Waiting for the route…"));
+    assert_eq!(
+        u.r.optimize_blocked(&u.r.doc),
+        Some("Waiting for the route…")
+    );
     u.answer();
-    assert!(u.r.can_optimize());
+    assert!(u.r.can_optimize(&u.r.doc));
 
     // The window opens in a window of its own.
     assert!(!u.drawn(Target::Optimize));
@@ -275,7 +282,7 @@ fn optimize_stop_order() {
     assert!(ends.keep_first && ends.keep_last && !ends.round_trip);
     assert_eq!(req.stops.len(), 4);
     assert_eq!(u.names(), "acbd");
-    let kinds: Vec<StopAction> = u.r.stops().iter().map(|s| s.0).collect();
+    let kinds: Vec<StopAction> = u.r.doc.stops().iter().map(|s| s.0).collect();
     use StopAction::{Add, From, To};
     assert_eq!(kinds, [From, Add, Add, To]);
     match &u.r.reordered {
@@ -319,13 +326,13 @@ fn optimize_stop_order() {
 
     // A round trip: from the first, every other stop reordered, and back.
     u.click(Target::RoundTrip);
-    assert!(u.r.ends.round_trip);
+    assert!(u.r.doc.ends.round_trip);
     u.frame(Vec::new());
     u.click(Target::Optimize);
     // The box cleared while it runs changes the next one, not this one.
-    u.r.ends.round_trip = false;
+    u.r.doc.ends.round_trip = false;
     let req = u.optimized(Ok(&[0, 3, 1, 2]));
-    u.r.ends.round_trip = true;
+    u.r.doc.ends.round_trip = true;
     assert!(req.optimize.unwrap().round_trip);
     assert_eq!(u.names(), "dacbd");
     assert_eq!(u.r.route.as_ref().unwrap().trip.snaps.len(), 5);
@@ -461,11 +468,11 @@ fn schedule() {
     u.click(Target::Times);
     u.frame(Vec::new());
     u.click(Target::Mode(Mode::Depart));
-    assert_eq!(u.r.plan.mode, Mode::Depart);
-    assert!(!u.r.plan.date.is_empty());
-    u.r.plan.date = "2026-09-01".into();
-    u.r.plan.time = "08:00".into();
-    u.r.plan.s.window = false;
+    assert_eq!(u.r.doc.plan.mode, Mode::Depart);
+    assert!(!u.r.doc.plan.date.is_empty());
+    u.r.doc.plan.date = "2026-09-01".into();
+    u.r.doc.plan.time = "08:00".into();
+    u.r.doc.plan.s.window = false;
     u.r.retime();
     u.frame(Vec::new());
     // With a time set, the section still closes, and opens again.
@@ -476,7 +483,7 @@ fn schedule() {
             .iter()
             .any(|t| t.0 == Target::Mode(Mode::Depart))
     );
-    assert_eq!(u.r.plan.mode, Mode::Depart);
+    assert_eq!(u.r.doc.plan.mode, Mode::Depart);
     u.click(Target::Times);
     u.frame(Vec::new());
     assert!(
@@ -512,7 +519,7 @@ fn schedule() {
     u.click(Target::Stay(1));
     u.frame(Vec::new());
     u.click(Target::Overnight(1));
-    assert!(u.r.stops()[1].1.stay.overnight);
+    assert!(u.r.doc.stops()[1].1.stay.overnight);
     u.frame(Vec::new());
     let t = u.r.timed().expect("a schedule");
     assert_eq!(t.sched.days(), 2);
@@ -532,9 +539,9 @@ fn schedule() {
     // A driving day of 2 minutes: the first leg ends on day 2, and its night can be made a
     // stop.
     u.click(Target::Overnight(1));
-    u.r.plan.s.window = true;
-    u.r.plan.s.day_start = "08:00".into();
-    u.r.plan.s.day_end = "08:02".into();
+    u.r.doc.plan.s.window = true;
+    u.r.doc.plan.s.day_start = "08:00".into();
+    u.r.doc.plan.s.day_end = "08:02".into();
     u.r.retime();
     u.frame(Vec::new());
     u.frame(Vec::new());
@@ -556,7 +563,7 @@ fn schedule() {
     assert_eq!(note.kind, NoteKind::Night { event: night, day });
     assert!(note.text.starts_with(&format!("Day {day} ")));
     u.click(Target::MakeOvernight(night));
-    let stops = u.r.stops();
+    let stops = u.r.doc.stops();
     assert_eq!(stops.len(), 4);
     assert!(stops[1].1.stay.overnight);
     assert_eq!(u.answer(), 4);
@@ -621,9 +628,9 @@ fn total_time_with_breaks() {
     assert_eq!(u.r.total_s(), None);
 
     // Breaks, no time: the total grows by the breaks, and nothing is timed.
-    u.r.plan.s.breaks = true;
-    u.r.plan.s.break_every_h = 0.04;
-    u.r.plan.s.break_min = 5.0;
+    u.r.doc.plan.s.breaks = true;
+    u.r.doc.plan.s.break_every_h = 0.04;
+    u.r.doc.plan.s.break_min = 5.0;
     u.r.retime();
     u.frame(Vec::new());
     let breaks = (driving / 144.0 - 1e-9).floor();
@@ -637,17 +644,19 @@ fn total_time_with_breaks() {
     assert!(u.r.notes.is_empty());
 
     // Breaks off: the driving alone.
-    u.r.plan.s.breaks = false;
+    u.r.doc.plan.s.breaks = false;
     u.r.retime();
     u.frame(Vec::new());
     assert_eq!(u.r.total_s(), None);
 
     // With a time, the same total as the schedule's.
-    u.r.plan.s.breaks = true;
-    u.r.plan.set_mode(Mode::Depart, &jiff::tz::TimeZone::UTC);
-    u.r.plan.date = "2026-09-01".into();
-    u.r.plan.time = "08:00".into();
-    u.r.plan.s.window = false;
+    u.r.doc.plan.s.breaks = true;
+    u.r.doc
+        .plan
+        .set_mode(Mode::Depart, &jiff::tz::TimeZone::UTC);
+    u.r.doc.plan.date = "2026-09-01".into();
+    u.r.doc.plan.time = "08:00".into();
+    u.r.doc.plan.s.window = false;
     u.r.retime();
     u.frame(Vec::new());
     let with_time = u.r.total_s().expect("a total");

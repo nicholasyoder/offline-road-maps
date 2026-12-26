@@ -22,7 +22,8 @@ use omp_core::schedule::Stay;
 use super::times::{Mode, Note, NoteKind, parse_time};
 use super::worker::Choices;
 use super::{
-    LegAlts, Place, Reordered, RouteUi, StopAction, delta_text, duration_text, end, start, via,
+    LegAlts, Place, Reordered, RouteUi, StopAction, TripDoc, delta_text, duration_text, end, start,
+    via,
 };
 use crate::camera::{self, Camera};
 use crate::dialog::{self, Size};
@@ -113,54 +114,55 @@ impl RouteUi {
     /// the view to fly to when a step or a stop is clicked.
     pub fn page_ui(
         &mut self,
+        doc: &mut TripDoc,
         ui: &mut egui::Ui,
         cam: &Camera,
         units: Units,
     ) -> Option<(camera::Vec2, f64)> {
         self.targets.clear();
-        self.refresh_times();
+        self.refresh_times(doc);
         let mut edits = Vec::new();
-        if self.has_stops() {
-            self.stop_rows(ui, &mut edits);
+        if doc.has_stops() {
+            self.stop_rows(doc, ui, &mut edits);
             ui.add_space(4.0);
         }
-        self.options(ui, &mut edits);
-        self.optimize_window(&ui.ctx().clone(), units, &mut edits);
+        self.options(doc, ui, &mut edits);
+        self.optimize_window(doc, &ui.ctx().clone(), units, &mut edits);
         ui.separator();
-        self.summary(ui, units, &mut edits);
+        self.summary(doc, ui, units, &mut edits);
         let left = ui.available_height();
         self.directions(ui, left.max(80.0), units, &mut edits);
         let mut fly = None;
         for e in edits {
             match e {
-                Edit::Clear => self.apply(StopAction::Clear, Place::at([0.0, 0.0])),
-                Edit::Move(a, b) => self.move_stop(a, b),
-                Edit::Remove(i) => self.remove_stop(i),
+                Edit::Clear => self.apply(doc, StopAction::Clear, Place::at([0.0, 0.0])),
+                Edit::Move(a, b) => self.move_stop(doc, a, b),
+                Edit::Remove(i) => self.remove_stop(doc, i),
                 Edit::Show(i) => {
-                    fly = Some(cam.point_view(geo::to_unit(self.stops()[i].1.p)));
+                    fly = Some(cam.point_view(geo::to_unit(doc.stops()[i].1.p)));
                 }
-                Edit::Reverse => self.reverse(),
-                Edit::Avoid(flag, on) => self.set_avoid(flag, on),
-                Edit::Optimize => self.optimize(),
+                Edit::Reverse => self.reverse(doc),
+                Edit::Avoid(flag, on) => self.set_avoid(doc, flag, on),
+                Edit::Optimize => self.optimize(doc),
                 Edit::CancelOptimize => self.cancel_optimize(),
-                Edit::Undo => self.undo_optimize(),
+                Edit::Undo => self.undo_optimize(doc),
                 Edit::Expand(leg, open) => self.expand(leg, open),
-                Edit::Choose(leg, k) => self.choose(leg, k),
+                Edit::Choose(leg, k) => self.choose(doc, leg, k),
                 Edit::Pick(i) => {
                     self.pick(Some(i));
                     fly = self.step_view(i, cam.size);
                 }
                 Edit::Mode(m) => {
-                    let stops = self.stops();
-                    let at = self.plan.anchor(stops.len());
+                    let stops = doc.stops();
+                    let at = doc.plan.anchor(stops.len());
                     let tz = stops.get(at).map(|(_, p)| self.tz_at(p.p));
                     let tz = tz.unwrap_or(jiff::tz::TimeZone::UTC);
-                    self.plan.set_mode(m, &tz);
+                    doc.plan.set_mode(m, &tz);
                     self.retime();
                 }
                 Edit::Retime => self.retime(),
-                Edit::Stay(i, stay) => self.set_stay(i, stay),
-                Edit::MakeOvernight(k) => self.make_overnight(k),
+                Edit::Stay(i, stay) => self.set_stay(doc, i, stay),
+                Edit::MakeOvernight(k) => self.make_overnight(doc, k),
             }
         }
         fly
@@ -168,14 +170,14 @@ impl RouteUi {
 
     /// The stops, each a row with its numbered pin, name and remove button: clicking it shows
     /// the stop on the map, and dragging it anywhere but on the button changes the order.
-    fn stop_rows(&mut self, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
-        let stops: Vec<(StopAction, String)> = self
+    fn stop_rows(&mut self, doc: &TripDoc, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
+        let stops: Vec<(StopAction, String)> = doc
             .stops()
             .iter()
             .map(|(k, p)| (*k, p.name.clone().unwrap_or_default()))
             .collect();
         let roads = self.route.as_ref().map(|r| r.roads.clone());
-        let places: Vec<_> = self.stops().iter().map(|(_, p)| p.p).collect();
+        let places: Vec<_> = doc.stops().iter().map(|(_, p)| p.p).collect();
         let n = stops.len();
         for (i, (kind, name)) in stops.iter().enumerate() {
             let row = row(ui, Sense::click_and_drag(), |ui| {
@@ -228,7 +230,7 @@ impl RouteUi {
                             }
                         });
                     });
-                    self.stop_times(ui, i, n, edits);
+                    self.stop_times(doc, ui, i, n, edits);
                 })
             });
             let row = row.response;
@@ -256,11 +258,11 @@ impl RouteUi {
 
     /// Clear, Reverse and *Optimize…* in a row, a spinner while a route is looked for, and
     /// the avoid options under *More options*.
-    fn options(&mut self, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
-        let full = self.from.is_some() && self.to.is_some();
+    fn options(&mut self, doc: &mut TripDoc, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
+        let full = doc.from.is_some() && doc.to.is_some();
         ui.horizontal(|ui| {
             let r = ui
-                .add_enabled(self.has_stops(), egui::Button::new("Clear"))
+                .add_enabled(doc.has_stops(), egui::Button::new("Clear"))
                 .on_hover_text("Remove every stop and the route");
             self.targets.push((Target::Clear, r.rect));
             if r.clicked() {
@@ -296,7 +298,7 @@ impl RouteUi {
             ui,
             "more-options",
             open,
-            &more_title(self.avoid),
+            &more_title(doc.avoid),
             Some(hover),
         );
         self.targets.push((Target::MoreOptions, r.rect));
@@ -306,7 +308,7 @@ impl RouteUi {
         if open {
             ui.indent("more-options", |ui| {
                 for (flag, label) in [(TOLL, "Avoid tolls"), (FERRY, "Avoid ferries")] {
-                    let mut on = self.avoid & flag != 0;
+                    let mut on = doc.avoid & flag != 0;
                     let r = ui.checkbox(&mut on, label);
                     self.targets.push((Target::Avoid(flag), r.rect));
                     if r.changed() {
@@ -315,13 +317,14 @@ impl RouteUi {
                 }
             });
         }
-        self.times_section(ui, edits);
+        self.times_section(doc, ui, edits);
     }
 
     /// Under stop `i`'s row, with a time set: when it arrives and leaves, and for a stop
     /// between the ends, its time there, which opens a field to change it.
     fn stop_times(
         &mut self,
+        doc: &TripDoc,
         ui: &mut egui::Ui,
         i: usize,
         n: usize,
@@ -353,7 +356,7 @@ impl RouteUi {
         } else {
             weak()
         };
-        let stay = self.stops().get(i).map(|(_, p)| p.stay).unwrap_or_default();
+        let stay = doc.stops().get(i).map(|(_, p)| p.stay).unwrap_or_default();
         let between = i > 0 && i + 1 < n;
         // Under the name, wrapping there: the times, and on a line of their own the
         // difference from the departure's zone and the time spent there.
@@ -423,10 +426,10 @@ impl RouteUi {
     /// *Depart at / Arrive by*: closed by default, and closed or opened like *More
     /// options* whether a time is set or not; closed, its title says what is set. Off, a departure time or an arrival time, in the zone of the stop it is at;
     /// the driving day; the breaks.
-    fn times_section(&mut self, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
-        let set = self.plan.mode != Mode::Off;
+    fn times_section(&mut self, doc: &mut TripDoc, ui: &mut egui::Ui, edits: &mut Vec<Edit>) {
+        let set = doc.plan.mode != Mode::Off;
         let open = self.times_open;
-        let title = self.times_title();
+        let title = self.times_title(doc);
         let hover = match open {
             true => "Hide these options",
             false => "Time the trip: when to leave or arrive, and the hours to drive",
@@ -447,28 +450,28 @@ impl RouteUi {
                     (Mode::Depart, "Depart at"),
                     (Mode::ArriveBy, "Arrive by"),
                 ] {
-                    let r = ui.radio(self.plan.mode == m, label);
+                    let r = ui.radio(doc.plan.mode == m, label);
                     self.targets.push((Target::Mode(m), r.rect));
-                    if r.clicked() && self.plan.mode != m {
+                    if r.clicked() && doc.plan.mode != m {
                         edits.push(Edit::Mode(m));
                     }
                 }
             });
             if set {
                 ui.horizontal_wrapped(|ui| {
-                    let bad_date = self.plan.date.trim().parse::<jiff::civil::Date>().is_err();
-                    changed |= field(ui, &mut self.plan.date, 96.0, bad_date, "2026-11-01")
+                    let bad_date = doc.plan.date.trim().parse::<jiff::civil::Date>().is_err();
+                    changed |= field(ui, &mut doc.plan.date, 96.0, bad_date, "2026-11-01")
                         .on_hover_text("The date, year-month-day")
                         .changed();
-                    let bad = parse_time(&self.plan.time).is_none();
-                    changed |= field(ui, &mut self.plan.time, 64.0, bad, "8:00 AM")
+                    let bad = parse_time(&doc.plan.time).is_none();
+                    changed |= field(ui, &mut doc.plan.time, 64.0, bad, "8:00 AM")
                         .on_hover_text("The time, like 8:00 AM (24-hour also works)")
                         .changed();
-                    let at = match self.plan.mode {
+                    let at = match doc.plan.mode {
                         Mode::ArriveBy => "at the destination",
                         _ => "at the start",
                     };
-                    let zone = self.timed().and_then(|t| match self.plan.mode {
+                    let zone = self.timed().and_then(|t| match doc.plan.mode {
                         Mode::ArriveBy => t.sched.arrival(),
                         _ => t.sched.departure(),
                     });
@@ -478,13 +481,12 @@ impl RouteUi {
                     };
                     ui.label(egui::RichText::new(text).size(11.5).color(weak()));
                 });
-                if self.plan.time.trim() != self.plan.s.depart
-                    && parse_time(&self.plan.time).is_some()
+                if doc.plan.time.trim() != doc.plan.s.depart && parse_time(&doc.plan.time).is_some()
                 {
-                    self.plan.s.depart = self.plan.time.trim().to_owned();
+                    doc.plan.s.depart = doc.plan.time.trim().to_owned();
                 }
             }
-            let s = &mut self.plan.s;
+            let s = &mut doc.plan.s;
             // The day's hours need a clock; the breaks do not.
             ui.add_enabled_ui(set, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -556,18 +558,18 @@ impl RouteUi {
 
     /// *Depart at / Arrive by*'s title: the time set, in its stop's zone, "Depart Sat Oct
     /// 10, 8:00 AM EDT".
-    fn times_title(&self) -> String {
-        let verb = match self.plan.mode {
+    fn times_title(&self, doc: &TripDoc) -> String {
+        let verb = match doc.plan.mode {
             Mode::Off => return "Depart at / Arrive by".into(),
             Mode::Depart => "Depart",
             Mode::ArriveBy => "Arrive by",
         };
-        let tz = self.timed().and_then(|t| match self.plan.mode {
+        let tz = self.timed().and_then(|t| match doc.plan.mode {
             Mode::ArriveBy => t.sched.arrival(),
             _ => t.sched.departure(),
         });
-        let date = self.plan.date.trim().parse::<jiff::civil::Date>().ok();
-        let asked = match (tz, date, parse_time(&self.plan.time)) {
+        let date = doc.plan.date.trim().parse::<jiff::civil::Date>().ok();
+        let asked = match (tz, date, parse_time(&doc.plan.time)) {
             (Some(z), Some(d), Some(t)) => z.time_zone().to_zoned(d.to_datetime(t)).ok(),
             _ => None,
         };
@@ -579,7 +581,13 @@ impl RouteUi {
 
     /// The *Optimize stop order* window: the ends it keeps, Optimize (or Cancel while it
     /// runs), and what it did last, with Undo. Closing it lets a search running finish.
-    fn optimize_window(&mut self, ctx: &egui::Context, units: Units, edits: &mut Vec<Edit>) {
+    fn optimize_window(
+        &mut self,
+        doc: &mut TripDoc,
+        ctx: &egui::Context,
+        units: Units,
+        edits: &mut Vec<Edit>,
+    ) {
         if !self.optimize_open {
             return;
         }
@@ -590,14 +598,14 @@ impl RouteUi {
             "Optimize stop order",
             Size::Fit(280.0),
             |ui| {
-                let round = self.ends.round_trip;
+                let round = doc.ends.round_trip;
                 let boxes = [
                     (Target::KeepFirst, "Keep first stop", round),
                     (Target::KeepLast, "Keep last stop", round),
                     (Target::RoundTrip, "Round trip", false),
                 ];
                 for (target, label, disabled) in boxes {
-                    let ends = &mut self.ends;
+                    let ends = &mut doc.ends;
                     let on = match target {
                         Target::KeepFirst => &mut ends.keep_first,
                         Target::KeepLast => &mut ends.keep_last,
@@ -641,7 +649,7 @@ impl RouteUi {
                         }
                     });
                 }
-                let blocked = self.optimize_blocked();
+                let blocked = self.optimize_blocked(doc);
                 if let Some(why) = blocked.filter(|_| self.optimizing.is_none()) {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(why).color(weak()));
@@ -691,16 +699,16 @@ impl RouteUi {
     }
 
     /// The totals, each leg's row, and the notices.
-    fn summary(&mut self, ui: &mut egui::Ui, units: Units, edits: &mut Vec<Edit>) {
+    fn summary(&mut self, doc: &TripDoc, ui: &mut egui::Ui, units: Units, edits: &mut Vec<Edit>) {
         let Some(r) = &self.route else {
-            let text = match (&self.error, self.from.is_some() && self.to.is_some()) {
-                (None, _) if !self.has_stops() => {
+            let text = match (&self.error, doc.from.is_some() && doc.to.is_some()) {
+                (None, _) if !doc.has_stops() => {
                     "Pick a search result or right-click the map: “Route from here”, “Route to here”."
                         .into()
                 }
                 (Some(e), _) => format!("No route could be worked out ({e}). Try again, or move the stops."),
                 (None, true) => "Routing…".into(),
-                (None, false) if self.from.is_none() => {
+                (None, false) if doc.from.is_none() => {
                     "Pick a search result or right-click the map: “Route from here”.".into()
                 }
                 (None, false) => "Pick a search result or right-click the map: “Route to here”.".into(),
@@ -1025,10 +1033,15 @@ fn triangle(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
 
 impl RouteUi {
     /// The directions as a printout holds them, with `label` for its header.
-    pub fn directions_doc(&self, label: &str, units: Units) -> Option<DirectionsDoc> {
+    pub fn directions_doc(
+        &self,
+        doc: &TripDoc,
+        label: &str,
+        units: Units,
+    ) -> Option<DirectionsDoc> {
         let r = self.route.as_ref().filter(|r| !r.steps.is_empty())?;
         let timed = self.timed();
-        let stops = self
+        let stops = doc
             .stops()
             .iter()
             .enumerate()
