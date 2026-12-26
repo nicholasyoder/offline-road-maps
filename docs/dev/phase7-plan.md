@@ -13,7 +13,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | 7.5 One way to load tiles | In progress |
 | 7.6 Files, printing and idle use | In progress |
 | 7.7 Search tests, then search | In progress |
-| 7.8 Tests and CI | In progress |
+| 7.8 Tests and CI | **Done** 2026-12-26, `ab2bd15..4fb3653` |
 
 ## To test by hand
 
@@ -29,6 +29,11 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 - [ ] US routes and three-digit Interstates show a direction only where the step's sign gives one; otherwise the bare number. State and provincial routes now show one when signed ("SR 315 South").
 - [ ] The same wording is in the printed directions and the schedule.
 
+### Labels and styles (7.8)
+
+- [ ] Drag the map slowly so that town names, road names and shields cross each edge of the window: they slide off instead of vanishing halfway.
+- [ ] Optional: a custom style that puts `water` in the `roads` pass gives a notice naming the pass and its layers.
+
 ## Results
 
 ### 7.1 The trip as its own object
@@ -43,3 +48,10 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 >
 > - The rule holds for every route number. A sign with both ways gives none, except a one- or two-digit Interstate whose odd/even direction is one of them. "N" and "Northbound" become "North"; French stays as signed.
 > - Left: with no sign on the step, the odd/even rule can still be wrong; where a sign was there to compare, it would have differed 27 times in 1,630. A complete answer needs directions from the OSM route relations (a format change).
+
+### 7.8 Tests and CI
+
+> **Done 2026-12-26** (`ab2bd15..4fb3653`). CI runs lint, tests (Linux and Windows) and the other checks (network crates, licences, doc links) as separate jobs, with `--locked`. `.gitattributes` keeps LF everywhere; the damaged-tile test runs on Windows too. The 15 stale links are fixed. `build --uturn-penalty` is gone (`graph` and `ch` keep it for measuring; its trace in the format can go with 9.1), and `ch --uturn-penalty` is range-checked. Tiles use the shared block cache, by bytes (6 MiB): random lookups 5.8–6.0 → 4.3–4.5 µs, the rest the same. "What's here" copies no polygons.
+>
+> - A label on screen stays until all of it has left; a new one still waits for its anchor. Letting new ones in from outside left slivers at a printed page's edges, so names missing there (the rest of *render 7*) stay missing.
+> - Open: a label can still vanish early when its tile leaves the view before its text does.
