@@ -110,7 +110,7 @@ Take the steps in order; each is about one session. The order matters: 7 needs n
 
 Results and the list of what to test by hand: [phase7-plan.md](dev/phase7-plan.md).
 
-- [ ] **7.1 The trip as its own object** (M; review section 6, *ui 3*). Move stops, stays, avoid options, schedule, chosen routes and file name out of `RouteUi` into a plain `TripDoc` owned by `App`. No change in behaviour. *Done when* changing the map no longer drops the trip and the tests pass.
+- [x] **7.1 The trip as its own object** (M; review section 6, *ui 3*). Move stops, stays, avoid options, schedule, chosen routes and file name out of `RouteUi` into a plain `TripDoc` owned by `App`. No change in behaviour. *Done when* changing the map no longer drops the trip and the tests pass. **Done 2026-12-26** (`0e56bf2`).
 - [ ] **7.2 Never lose a trip** (S–M; review 20, 26). Save the open trip to a session file as settings are saved, and restore it at start. Ask before opening a trip over unsaved changes. Always write a crash log. *Done when* killing the app loses at most the last few seconds.
 - [ ] **7.3 Undo** (M; review 30, *ui D11, D12, D14*). Ctrl+Z over a list of earlier `TripDoc`s, Ctrl+S, reordering stops by keyboard. An address found late no longer cancels an *Optimize*. Old error lines clear.
 - [x] **7.4 Compass directions that match the signs** (S; review 21). Use the direction on the step's own sign; else only for one- and two-digit Interstates; else the bare number. *Done when* the review's Ohio comparison shows none that contradict a sign. **Done 2026-12-26** (`9c932cd`): 478 contradictions on 1,500 Ohio routes became 0.

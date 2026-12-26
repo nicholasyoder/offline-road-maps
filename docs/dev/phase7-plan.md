@@ -6,16 +6,22 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 
 | Step | State |
 |---|---|
-| 7.1 The trip as its own object | In progress |
-| 7.2 Never lose a trip | To do |
-| 7.3 Undo | To do |
+| 7.1 The trip as its own object | **Done** 2026-12-26, `0e56bf2` |
+| 7.2 Never lose a trip | In progress |
+| 7.3 Undo | In progress |
 | 7.4 Compass directions that match the signs | **Done** 2026-12-26, `9c932cd` |
 | 7.5 One way to load tiles | In progress |
-| 7.6 Files, printing and idle use | To do |
+| 7.6 Files, printing and idle use | In progress |
 | 7.7 Search tests, then search | In progress |
 | 7.8 Tests and CI | In progress |
 
 ## To test by hand
+
+### Changing the map keeps the trip (7.1)
+
+- [ ] Plan a trip with a stay, a departure time, an avoid option and a picked alternative, then open another map (Ctrl+O). The trip is still there, routed again on the new map, and the app shows the Route page.
+- [ ] Open a map that lacks some of the stops: the stops stay, and the Route page says "… has no road within …". Going back to the first map gives the route again.
+- [ ] Nothing else should differ: drag, remove and reverse stops, *Optimize* and its *Undo*, save and reopen a trip, print the directions.
 
 ### Directions (7.4)
 
@@ -24,6 +30,12 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 - [ ] The same wording is in the printed directions and the schedule.
 
 ## Results
+
+### 7.1 The trip as its own object
+
+> **Done 2026-12-26** (`0e56bf2`). `TripDoc` (`crates/app/src/routing/doc.rs`) holds the stops, stays, avoid options, schedule, picked routes and file name as plain data, owned by `App`; `RouteUi` keeps only what was worked out on the open map. `same()` compares what the user sees, `show()` routes a trip put there whole, `take_over()` does so after a map change. Tests cover a map change, a map without the destination, and one without routing (it used to wait for ever).
+>
+> - Open: the ignored test `real_pack_result_and_point_route` fails on Ohio, and did before: it expects a right-clicked point to have no street. A map change was not tried in a real window.
 
 ### 7.4 Compass directions that match the signs
 
