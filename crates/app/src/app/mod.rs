@@ -271,6 +271,7 @@ impl App {
         notices.extend(why);
         style::set_overlay(style.overlay);
         let sys_theme = crate::systheme::Watch::start(&cc.egui_ctx);
+        sys_theme.follow(cfg.display.theme == crate::config::UiTheme::System, false);
         crate::theme::apply(
             &cc.egui_ctx,
             crate::theme::wants_dark(cfg.display.theme, sys_theme.get(&cc.egui_ctx)),
@@ -295,7 +296,7 @@ impl App {
         let pins = match s.bench {
             // The bench draws its own pins, or none, whatever is next to it.
             Some(_) => PinsUi::empty(s.exe_dir.join(pins::DIR)),
-            None => PinsUi::load(&s.exe_dir),
+            None => PinsUi::load(&s.exe_dir, &cfg.pin_sets),
         };
         let mut app = Self {
             trip: TripDoc::new(cfg.schedule.clone()),
@@ -1098,6 +1099,7 @@ impl eframe::App for App {
         self.error_windows(&ctx);
         self.notices_window(&ctx);
         self.trip_windows(&ctx);
+        self.print.closing_window(&ctx);
 
         let cpu = t0.elapsed();
         self.frames
@@ -1123,7 +1125,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        printui::EXITING.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.print.stop();
         self.pins.flush();
         self.save_config();
     }

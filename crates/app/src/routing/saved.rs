@@ -144,6 +144,7 @@ impl RouteUi {
             return;
         };
         doc.set_route(leg, None);
+        self.revised();
         let Some(LegAlts::Found(c)) = self.alts.get(leg) else {
             self.lost.push(leg);
             return;

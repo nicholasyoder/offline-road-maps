@@ -48,7 +48,7 @@ impl Window {
         cam.zoom = 10.0;
         let dir = tempfile::tempdir().unwrap();
         Self {
-            pins: PinsUi::load(dir.path()),
+            pins: PinsUi::load(dir.path(), &[]),
             trips: TripsUi::new(dir.path()),
             print: crate::printui::PrintUi::new(dir.path()),
             trips_out: Vec::new(),
@@ -496,7 +496,7 @@ fn real_pack_result_and_point_route() {
     // A pushpin at the start, saved in its set and read back.
     w.here.add_pin = Some((geo::to_unit(from.p), Some("Start".into())));
     w.frame(Vec::new());
-    let back = PinsUi::load(w.dir.path());
+    let back = PinsUi::load(w.dir.path(), &[]);
     assert_eq!(back.sets[0].pins[0].name, "Start");
     assert_eq!(back.sets[0].pins[0].p, w.trip.from.as_ref().unwrap().p);
 }

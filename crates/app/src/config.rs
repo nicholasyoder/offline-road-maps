@@ -39,6 +39,8 @@ pub struct Config {
     pub start: Start,
     /// The last few searches, newest first, offered when the search box is empty.
     pub recent_searches: Vec<String>,
+    /// The pushpin sets kept outside `pins/`, stored like `pack`.
+    pub pin_sets: Vec<PathBuf>,
     pub side_panel: SidePanel,
     /// The schedule's settings last used (phase 4 step 4.5), for the next trip.
     pub schedule: Schedule,
@@ -383,6 +385,9 @@ pub struct Location {
     pub path: PathBuf,
     /// `None` in portable mode; otherwise why the OS config folder is used.
     pub fallback: Option<String>,
+    /// The config next to the executable, on a locked stick: read while there is none at
+    /// `path` yet, so its map, view and settings are used.
+    pub seed: Option<PathBuf>,
 }
 
 impl Location {
@@ -394,6 +399,7 @@ impl Location {
                 return Self {
                     path,
                     fallback: None,
+                    seed: None,
                 };
             }
             Err(e) => e,
@@ -406,6 +412,7 @@ impl Location {
                     dir.display()
                 )),
                 path: dir.join(FILE),
+                seed: Some(path),
             },
             None => Self {
                 fallback: Some(format!(
@@ -413,6 +420,7 @@ impl Location {
                     exe_dir.display()
                 )),
                 path,
+                seed: None,
             },
         }
     }
@@ -421,13 +429,20 @@ impl Location {
     /// that does not read is dropped and the rest kept; a file that is not TOML at all is
     /// renamed `config.toml.bad`, not overwritten, and the app starts with the defaults.
     pub fn load(&self) -> (Config, Option<String>) {
+        match &self.seed {
+            Some(seed) if !self.path.exists() => Self::load_from(seed),
+            _ => Self::load_from(&self.path),
+        }
+    }
+
+    fn load_from(path: &Path) -> (Config, Option<String>) {
         // Bytes that are not text (a stick pulled out mid-write) read as damaged TOML, so the
         // file is kept like any other damaged one, not written over.
-        let text = match std::fs::read(&self.path) {
+        let text = match std::fs::read(path) {
             Ok(b) => String::from_utf8(b).unwrap_or_else(|_| "\u{0}".into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Config::default(), None),
             Err(e) => {
-                let note = format!("{}: {e}", self.path.display());
+                let note = format!("{}: {e}", path.display());
                 return (Config::default(), Some(note));
             }
         };
@@ -436,21 +451,21 @@ impl Location {
             Ok((cfg, dropped)) => {
                 let note = format!(
                     "{}: could not read {}; those settings are back to their defaults.",
-                    self.path.display(),
+                    path.display(),
                     dropped.join(", ")
                 );
                 (cfg, Some(note))
             }
             Err(e) => {
-                let mut bad = self.path.as_os_str().to_os_string();
+                let mut bad = path.as_os_str().to_os_string();
                 bad.push(".bad");
-                let kept = match std::fs::rename(&self.path, &bad) {
+                let kept = match std::fs::rename(path, &bad) {
                     Ok(()) => format!("kept as {}", PathBuf::from(bad).display()),
                     Err(e) => format!("could not be kept ({e})"),
                 };
                 let note = format!(
                     "{} could not be read ({}) and {kept}; starting with the default settings.",
-                    self.path.display(),
+                    path.display(),
                     e.message()
                 );
                 (Config::default(), Some(note))
@@ -553,6 +568,7 @@ mod tests {
                 food: false,
                 ..Layers::default()
             },
+            pin_sets: vec!["/media/other/Mine.toml".into()],
             recent_searches: vec!["123 Main St, Columbus".into(), "45201".into()],
             side_panel: SidePanel {
                 open: false,
@@ -685,5 +701,26 @@ mod tests {
         let c: Config = toml::from_str("[layers]\nrail = false\n").unwrap();
         assert!(!c.layers.rail && c.layers.labels && c.layers.fuel);
         assert_eq!(c.side_panel, SidePanel::default());
+    }
+
+    #[test]
+    fn a_locked_sticks_settings_are_where_a_new_config_starts() {
+        let (stick, os) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let loc = Location {
+            path: os.path().join(FILE),
+            fallback: Some("locked".into()),
+            seed: Some(stick.path().join(FILE)),
+        };
+        assert_eq!(loc.load(), (Config::default(), None));
+        let mut cfg = Config {
+            pack: Some("maps/ohio".into()),
+            ..Default::default()
+        };
+        crate::files::write(&stick.path().join(FILE), &cfg).unwrap();
+        assert_eq!(loc.load().0, cfg);
+        // Once this computer has its own, that is the one.
+        cfg.pack = None;
+        loc.save(&cfg).unwrap();
+        assert_eq!(loc.load().0, cfg);
     }
 }

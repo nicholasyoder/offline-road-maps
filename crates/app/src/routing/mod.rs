@@ -433,6 +433,9 @@ pub struct RouteUi {
     /// Per leg of a trip just shown ([`Self::show`]), the via point of its route, until its
     /// alternatives come and the one passing it is picked.
     wanted: Vec<Option<P>>,
+    /// Another number whenever what a printed page shows of the route changes
+    /// ([`Self::revision`]).
+    revision: u64,
     /// Legs whose saved route was not found again.
     lost: Vec<usize>,
 }
@@ -449,6 +452,13 @@ enum Times {
     Untimed {
         total_s: f64,
     },
+}
+
+/// A number no route page had before.
+fn next_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl RouteUi {
@@ -500,12 +510,24 @@ impl RouteUi {
             notes: Vec::new(),
             towns: Towns::new(PathBuf::new(), Arc::new(|| {})),
             wanted: Vec::new(),
+            revision: next_revision(),
             lost: Vec::new(),
         }
     }
 
     pub fn status(&self) -> Status {
         self.worker.status()
+    }
+
+    /// Changes with what [`Self::print_lines`] and [`Self::directions_doc`] give, so the
+    /// print page can tell without making them. No two pages share a number.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The route, its lines, times, notes or notices changed.
+    fn revised(&mut self) {
+        self.revision = next_revision();
     }
 
     pub fn menu_state(&self, doc: &TripDoc) -> MenuState {
@@ -674,6 +696,7 @@ impl RouteUi {
                 .collect();
             self.towns.ask(nights);
             self.rows = None;
+            self.revised();
         }
     }
 
@@ -871,6 +894,7 @@ impl RouteUi {
     /// Asks for the route through the stops, or drops it when there is no start or no
     /// destination.
     pub fn reroute(&mut self, doc: &mut TripDoc) {
+        self.revised();
         self.optimizing = None;
         self.reordered = None;
         self.wanted.clear();
@@ -955,6 +979,7 @@ impl RouteUi {
                 continue;
             }
             self.waiting = None;
+            self.revised();
             if let Some(order) = &a.order {
                 let Some((before, sent)) = self.optimizing.take() else {
                     continue;
@@ -1132,6 +1157,7 @@ impl RouteUi {
         if self.route.is_some() {
             self.overlays.push((Look::Alternative, grey));
         }
+        self.revised();
         self.bands[Look::Alternative as usize] = None;
     }
 

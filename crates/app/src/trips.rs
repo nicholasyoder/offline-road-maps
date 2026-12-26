@@ -721,7 +721,7 @@ impl TripsUi {
                 } else if let Some(i) = pins.deleting.take()
                     && let Err(e) = pins.delete_set(i)
                 {
-                    pins.errors.push(e);
+                    pins.fault = Some(e);
                 }
             }
             None => {}
@@ -843,6 +843,17 @@ impl TripsUi {
             }
             if set.expanded {
                 ui.indent(("set-pins", i), |ui| {
+                    if pins.is_elsewhere(i) {
+                        let r = ui.small_button("Close set").on_hover_text(format!(
+                            "Take this set off the list; its file stays: {}",
+                            set.path.display()
+                        ));
+                        self.targets
+                            .push((format!("close-set:{}", set.name), r.rect));
+                        if r.clicked() {
+                            act = Some(SetAct::Close(i));
+                        }
+                    }
                     if set.pins.is_empty() {
                         ui.label(egui::RichText::new("No pushpins in this set.").color(weak()));
                     }
@@ -863,10 +874,11 @@ impl TripsUi {
             Some(SetAct::Rename(i, name)) => {
                 pins.renaming = None;
                 if let Err(e) = pins.rename_set(i, &name) {
-                    pins.errors.push(e);
+                    pins.fault = Some(e);
                 }
             }
             Some(SetAct::Delete(i)) => pins.deleting = Some(i),
+            Some(SetAct::Close(i)) => pins.close_set(i),
             Some(SetAct::Elsewhere(i)) => {
                 let name = files::file_name(&pins.sets[i].name);
                 let b = Browser::new("Save pushpin set", Mode::Save, exe_dir, &name);
@@ -874,7 +886,24 @@ impl TripsUi {
             }
             None => {}
         }
-        for e in &pins.errors {
+        let mut forget = None;
+        for p in &pins.missing {
+            ui.horizontal_wrapped(|ui| {
+                let text = format!("The set {} is not there now.", p.display());
+                ui.label(egui::RichText::new(text).color(weak()));
+                if ui
+                    .small_button("Forget")
+                    .on_hover_text("Do not look for this set again")
+                    .clicked()
+                {
+                    forget = Some(p.clone());
+                }
+            });
+        }
+        if let Some(p) = forget {
+            pins.forget(&p);
+        }
+        for e in pins.errors.iter().chain(&pins.fault) {
             ui.add(egui::Label::new(egui::RichText::new(e).color(approx())).wrap());
         }
     }
@@ -944,6 +973,8 @@ enum SetAct {
     Rename(usize, String),
     Delete(usize),
     Elsewhere(usize),
+    /// Off the list, its file left.
+    Close(usize),
 }
 
 /// What the browser gave.

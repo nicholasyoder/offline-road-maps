@@ -71,7 +71,8 @@ impl App {
         // A pushpin picked in search or on the Trips page: open it and fly there.
         if let Some(r) = o.pin.or(o.trips.show_pin) {
             self.pins.show(r);
-            if let Some((c, z)) = self.pins.view_of(r, &m.camera) {
+            let r = self.pins.open;
+            if let Some((c, z)) = r.and_then(|r| self.pins.view_of(r, &m.camera)) {
                 m.motion.fly_to(&m.camera, c, z);
             }
         }
@@ -134,6 +135,9 @@ impl App {
             Some(Browsed::SavePins(set, path)) => self.pins.save_as(set, path),
             Some(Browsed::OpenPins(path)) => self.pins.open_file(path),
             None => {}
+        }
+        if let Some(kept) = self.pins.take_elsewhere(&self.exe_dir, &self.cfg.pin_sets) {
+            self.cfg.pin_sets = kept;
         }
     }
 

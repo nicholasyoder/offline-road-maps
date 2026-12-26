@@ -143,6 +143,24 @@ pub struct PrintUi {
     cancel: Arc<AtomicBool>,
     /// What the last printout did.
     status: Option<Result<String, String>>,
+    /// The window was asked to close while a printout was being made.
+    closing: Option<Closing>,
+    /// Where the window that asks about it drew its buttons, for the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    buttons: Vec<(&'static str, Rect)>,
+}
+
+/// What becomes of the printout in progress when the app closes.
+#[derive(Clone, Debug, PartialEq)]
+enum Closing {
+    /// The user is asked.
+    Asking,
+    /// The app closes once it is done.
+    Waiting,
+    /// It was cancelled: the app closes once its worker has cleaned up.
+    Cancelling,
+    /// It failed, for this reason: the app stays open until the user has seen it.
+    Failed(String),
 }
 
 /// Where a printout goes.
@@ -178,6 +196,8 @@ impl PrintUi {
             output: None,
             cancel: Arc::default(),
             status: None,
+            closing: None,
+            buttons: Vec::new(),
         }
     }
 
@@ -996,21 +1016,139 @@ impl PrintUi {
         }
     }
 
-    /// Print was clicked, the file browser answered, or a printout finished.
-    fn outputs(&mut self, ctx: &egui::Context, inputs: &Inputs) {
-        if let Some((worker, seq)) = &self.output
-            && let Some(reply) = worker.try_reply()
-            && reply.seq == *seq
-        {
-            self.status = Some(match reply.result {
-                Err(e) if e == CANCELLED => Ok("Cancelled; nothing was printed.".into()),
-                r => r.map(|d| d.note),
-            });
-            self.output = None;
-            ctx.request_repaint();
-        } else if self.output.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
+    /// Takes the answer of the printout in progress, if it is done.
+    fn poll_output(&mut self, ctx: &egui::Context) {
+        let Some((worker, seq)) = &self.output else {
+            return;
+        };
+        match worker.try_reply() {
+            Some(reply) if reply.seq == *seq => self.done(reply),
+            _ => return ctx.request_repaint_after(Duration::from_millis(200)),
         }
+        ctx.request_repaint();
+    }
+
+    /// The printout in progress ended with `reply`.
+    fn done(&mut self, reply: Reply) {
+        let cancelled = matches!(&reply.result, Err(e) if e == CANCELLED);
+        if self.closing.is_some() {
+            match &reply.result {
+                Err(e) if !cancelled && self.closing != Some(Closing::Cancelling) => {
+                    self.closing = Some(Closing::Failed(e.clone()));
+                }
+                // The app closes now: the worker, let go of below, must keep its GPU resources.
+                _ => EXITING.store(true, Ordering::Relaxed),
+            }
+        }
+        self.status = Some(match reply.result {
+            Err(_) if cancelled => Ok("Cancelled; nothing was printed.".into()),
+            r => r.map(|d| d.note),
+        });
+        self.output = None;
+    }
+
+    /// Closing the app's window while a printout is being made: holds the window open and
+    /// asks whether to wait for it or to cancel it, and closes once it has ended. Called
+    /// each frame, whatever page is shown.
+    pub fn closing_window(&mut self, ctx: &egui::Context) {
+        let asked = ctx.input(|i| i.viewport().close_requested());
+        if !asked && self.closing.is_none() {
+            return;
+        }
+        self.poll_output(ctx);
+        if asked {
+            // Asked again after *Cancel printing*, or with nothing left to wait for: it closes.
+            if self.output.is_none() || self.closing == Some(Closing::Cancelling) {
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = Some(Closing::Asking);
+        }
+        if self.output.is_none() && !matches!(self.closing, Some(Closing::Failed(_))) {
+            self.closing = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let Some(state) = self.closing.clone() else {
+            return;
+        };
+        let (title, text) = match &state {
+            Closing::Asking => (
+                "Still printing",
+                "The printout is not finished yet.".to_owned(),
+            ),
+            Closing::Waiting => (
+                "Still printing",
+                "The app closes when the printout is finished.".to_owned(),
+            ),
+            Closing::Cancelling => ("Still printing", "Cancelling the printout…".to_owned()),
+            Closing::Failed(e) => ("Not printed", format!("The printout failed: {e}")),
+        };
+        let choices: &[(&str, &'static str)] = match &state {
+            Closing::Asking => &[
+                ("Wait, then close", "wait"),
+                ("Cancel printing and close", "cancel"),
+                ("Keep the app open", "keep"),
+            ],
+            Closing::Waiting => &[
+                ("Cancel printing and close", "cancel"),
+                ("Keep the app open", "keep"),
+            ],
+            Closing::Cancelling => &[],
+            Closing::Failed(_) => &[("Close the app", "close"), ("Keep the app open", "keep")],
+        };
+        let mut picked = None;
+        let mut buttons = Vec::new();
+        let closed = dialog::show(ctx, "closing", title, Size::Fit(420.0), |ui| {
+            buttons.clear();
+            ui.add_space(6.0);
+            ui.label(&text);
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                for (label, id) in choices {
+                    let b = ui.button(*label);
+                    buttons.push((*id, b.rect));
+                    if b.clicked() {
+                        picked = Some(*id);
+                    }
+                }
+            });
+        });
+        self.buttons = buttons;
+        match picked {
+            Some("wait") => self.closing = Some(Closing::Waiting),
+            Some("cancel") => {
+                self.cancel();
+                self.closing = Some(Closing::Cancelling);
+            }
+            Some("close") => {
+                self.closing = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(_) => self.closing = None,
+            // Drawn inside the map's window, it sees that window's own request to close.
+            None if closed && !asked && state != Closing::Cancelling => self.closing = None,
+            None => {}
+        }
+        if picked.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The app is ending: a printout still in progress (the session ended, or the window was
+    /// closed twice) is cancelled, and given a moment to take its job or file back.
+    pub fn stop(&mut self) {
+        const WAIT: Duration = Duration::from_secs(3);
+        EXITING.store(true, Ordering::Relaxed);
+        self.cancel();
+        if let Some((worker, _)) = &self.output {
+            let _ = worker.rx.recv_timeout(WAIT);
+        }
+    }
+
+    /// Print was clicked, or the file browser answered; and the printout in progress.
+    fn outputs(&mut self, ctx: &egui::Context, inputs: &Inputs) {
+        self.poll_output(ctx);
         if let Some(b) = &mut self.browser {
             match b.ui(ctx) {
                 Some(Outcome::Chosen(path)) => {
@@ -1091,26 +1229,13 @@ impl PrintUi {
                 .map(f64::to_bits)
                 .hash(&mut h);
         }
-        for (look, line) in inputs.routing.print_lines() {
-            (look as u8, line.points).hash(&mut h);
-            line.bounds.map(f64::to_bits).hash(&mut h);
-        }
+        inputs.routing.revision().hash(&mut h);
         for m in inputs.routing.stop_marks(inputs.trip) {
             (m.p.map(f64::to_bits), &m.label).hash(&mut h);
         }
         inputs.pins.hash_shown(&mut h);
-        if self.kind == Kind::Directions
-            && let Some(d) = inputs.routing.directions_doc(inputs.trip, "", inputs.units)
-        {
-            (d.steps.len(), &d.totals, d.notes.len(), &d.notices).hash(&mut h);
-            for (_, name) in &d.stops {
-                name.hash(&mut h);
-            }
-            d.step_times
-                .iter()
-                .map(|t| t.as_ref().map(|t| t.text.clone()))
-                .collect::<Vec<_>>()
-                .hash(&mut h);
+        for (_, place) in inputs.trip.stops() {
+            place.name.hash(&mut h);
         }
         h.finish()
     }
@@ -1358,7 +1483,10 @@ impl WorkerState {
                 .map(drop)
             }
         };
-        let finished = drawn.and_then(|()| sink.finish());
+        let finished = drawn.and_then(|()| match cancel.load(Ordering::Relaxed) {
+            true => Err(CANCELLED.into()),
+            false => sink.finish(),
+        });
         if finished.is_err()
             && let Some(path) = pdf
         {
@@ -1603,5 +1731,120 @@ mod tests {
         let red = with_pin(crate::pins::Colour::Red);
         assert_ne!(red, c);
         assert_ne!(red, with_pin(crate::pins::Colour::Blue));
+    }
+
+    /// A printout in progress whose worker the test answers for, in a window that is asked to
+    /// close.
+    struct Shutting {
+        ctx: egui::Context,
+        print: PrintUi,
+        answer: Sender<Reply>,
+        /// Kept, or the worker's sender would fail.
+        _jobs: Receiver<Job>,
+    }
+
+    impl Shutting {
+        fn new() -> Self {
+            let (tx, jobs) = mpsc::channel();
+            let (answer, rx) = mpsc::channel();
+            let mut print = PrintUi::new(Path::new("."));
+            print.output = Some((Worker { tx, rx }, 1));
+            let ctx = egui::Context::default();
+            ctx.set_embed_viewports(true);
+            Self {
+                ctx,
+                print,
+                answer,
+                _jobs: jobs,
+            }
+        }
+
+        fn end(&self, result: Result<(), &str>) {
+            let result = result.map_err(str::to_owned).map(|()| Done {
+                pages: Vec::new(),
+                took: Duration::ZERO,
+                note: "Saved.".into(),
+            });
+            self.answer.send(Reply { seq: 1, result }).unwrap();
+        }
+
+        /// A frame, with the window's close button pressed or not and `events`. Returns
+        /// whether the window closes after it.
+        fn frame(&mut self, close: bool, events: Vec<Event>) -> bool {
+            let mut raw = egui::RawInput {
+                events,
+                screen_rect: Some(MAP),
+                focused: true,
+                ..Default::default()
+            };
+            let info = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            if close {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            let print = &mut self.print;
+            let mut out = self
+                .ctx
+                .run_ui(raw, |ui| print.closing_window(&ui.ctx().clone()));
+            out.textures_delta.clear();
+            let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            sent.contains(&egui::ViewportCommand::Close)
+                || close && !sent.contains(&egui::ViewportCommand::CancelClose)
+        }
+
+        fn click(&mut self, id: &str) -> bool {
+            // Laid out and settled first.
+            let mut closes = self.frame(false, Vec::new()) | self.frame(false, Vec::new());
+            let pos = self.print.buttons.iter().find(|b| b.0 == id);
+            let pos = pos.expect("the button is there").1.center();
+            closes |= self.frame(false, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let e = Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                closes |= self.frame(false, vec![e]);
+            }
+            closes
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_a_printout_or_cancels_it() {
+        // Nothing being printed: it closes.
+        let mut w = Shutting::new();
+        w.print.output = None;
+        assert!(w.frame(true, Vec::new()));
+        // Asked, then waited for.
+        let mut w = Shutting::new();
+        assert!(!w.frame(true, Vec::new()));
+        assert!(!w.click("wait"));
+        assert_eq!(w.print.closing, Some(Closing::Waiting));
+        assert!(!w.print.cancel.load(Ordering::Relaxed));
+        w.end(Ok(()));
+        assert!(w.frame(false, Vec::new()));
+        // Cancelled: it closes once the worker has cleaned up.
+        let mut w = Shutting::new();
+        w.frame(true, Vec::new());
+        assert!(!w.click("cancel"));
+        assert!(w.print.cancel.load(Ordering::Relaxed));
+        assert!(!w.frame(false, Vec::new()));
+        w.end(Err(CANCELLED));
+        assert!(w.frame(false, Vec::new()));
+        // Kept open: the printout goes on, and its end closes nothing.
+        let mut w = Shutting::new();
+        w.frame(true, Vec::new());
+        assert!(!w.click("keep"));
+        w.end(Ok(()));
+        assert!(!w.frame(false, Vec::new()));
+        // One that failed is said before the app closes.
+        let mut w = Shutting::new();
+        w.frame(true, Vec::new());
+        w.click("wait");
+        w.end(Err("no paper"));
+        assert!(!w.frame(false, Vec::new()));
+        assert!(matches!(w.print.closing, Some(Closing::Failed(_))));
+        assert!(w.click("close"));
     }
 }

@@ -308,7 +308,9 @@ fn alternatives_are_shown_and_picked() {
     assert_eq!(grey(&r), 8);
 
     // Picking the second leg's alternative swaps in its line and steps.
+    let before = r.ui.revision();
     r.choose(1, 1);
+    assert_ne!(before, r.ui.revision(), "the page to print changed");
     let shown = r.route.as_ref().unwrap();
     assert_eq!(shown.trip.time_s(), time + 240.0);
     assert_eq!(

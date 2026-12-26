@@ -38,6 +38,10 @@ impl App {
 
     /// Draws the UI in the theme the setting and the system call for.
     pub(super) fn sync_theme(&mut self, ctx: &egui::Context) {
+        // The app's other windows (Settings) count as the app.
+        let focused = ctx.input(|i| i.raw.viewports.values().any(|v| v.focused.unwrap_or(false)));
+        self.sys_theme
+            .follow(self.cfg.display.theme == UiTheme::System, focused);
         let dark = theme::wants_dark(self.cfg.display.theme, self.sys_theme.get(ctx));
         if dark != theme::is_dark() {
             theme::apply(ctx, dark);

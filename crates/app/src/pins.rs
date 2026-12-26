@@ -9,6 +9,7 @@
 //! opens it at the top of the Search page, with its note and the route buttons. Search finds
 //! them by name or note, in memory, above the pack's results.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use omp_core::geo::{self, P, Unit};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{self, Camera};
+use crate::config;
 use crate::dialog;
 use crate::files::{self, Saved};
 use crate::keys::{self, Command};
@@ -43,7 +45,7 @@ const CLICK_PT: f64 = HALF as f64 + 3.0;
 /// Pins listed above the search's results.
 const MAX_FOUND: usize = 6;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
     #[default]
@@ -57,7 +59,7 @@ impl Shape {
     pub const ALL: [Self; 4] = [Self::Circle, Self::Square, Self::Diamond, Self::Triangle];
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Colour {
     #[default]
@@ -97,7 +99,7 @@ impl Colour {
 }
 
 /// A pushpin, as the app holds it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Pin {
     pub name: String,
     pub note: String,
@@ -172,6 +174,40 @@ pub struct Set {
     pub error: Option<String>,
     /// Its pins are listed on the Trips page.
     pub expanded: bool,
+    /// What its file held when last read or written here, to tell what another copy of the
+    /// app changed since. `None` for a file not read, which a save replaces.
+    base: Option<Kept>,
+}
+
+/// What a set's file says of its pins.
+#[derive(Clone, Debug, PartialEq)]
+struct Kept {
+    shown: bool,
+    pins: Vec<Pin>,
+}
+
+/// The pins that are in `a` more often than in `b`, and how often more.
+fn extra<'a>(a: &'a [Pin], b: &'a [Pin]) -> HashMap<&'a Pin, usize> {
+    let mut n: HashMap<&Pin, isize> = HashMap::new();
+    for p in a {
+        *n.entry(p).or_default() += 1;
+    }
+    for p in b {
+        *n.entry(p).or_default() -= 1;
+    }
+    let more = n.into_iter().filter(|x| x.1 > 0);
+    more.map(|(p, k)| (p, k as usize)).collect()
+}
+
+/// Takes `p` from the pins counted in `n`, if it is there.
+fn take(n: &mut HashMap<&Pin, usize>, p: &Pin) -> bool {
+    match n.get_mut(p) {
+        Some(k) if *k > 0 => {
+            *k -= 1;
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Set {
@@ -184,22 +220,80 @@ impl Set {
     }
 
     fn read(s: &Saved) -> Result<Self, String> {
-        let f: SetFile = files::read(&s.path)?;
-        if f.version > VERSION {
-            return Err(format!(
-                "{}: saved by a newer version of the app (format {})",
-                s.path.display(),
-                f.version
-            ));
-        }
+        let kept = Self::read_file(&s.path)?;
         Ok(Self {
             name: s.name.clone(),
             path: s.path.clone(),
-            shown: f.shown,
-            pins: f.pins.iter().map(Pin::from).collect(),
+            shown: kept.shown,
+            pins: kept.pins.clone(),
             error: None,
             expanded: false,
+            base: Some(kept),
         })
+    }
+
+    fn read_file(path: &Path) -> Result<Kept, String> {
+        let f: SetFile = files::read(path)?;
+        if f.version > VERSION {
+            return Err(format!(
+                "{}: saved by a newer version of the app (format {})",
+                path.display(),
+                f.version
+            ));
+        }
+        Ok(Kept {
+            shown: f.shown,
+            pins: f.pins.iter().map(Pin::from).collect(),
+        })
+    }
+
+    fn kept(&self) -> Kept {
+        Kept {
+            shown: self.shown,
+            pins: self.pins.clone(),
+        }
+    }
+
+    /// Takes over what another copy of the app wrote to the file since it was read or
+    /// written here: the pins added there, and without those deleted there. A pin edited in
+    /// both is kept both ways, and one edited on one side and deleted on the other is kept.
+    /// Returns where each pin is now, when anything changed.
+    fn merge(&mut self) -> Result<Option<Vec<Option<usize>>>, String> {
+        let Some(base) = &self.base else {
+            return Ok(None);
+        };
+        // Deleted, or renamed there: this copy's set is written again.
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let theirs = Self::read_file(&self.path)?;
+        if theirs == *base {
+            return Ok(None);
+        }
+        let mut gone = extra(&base.pins, &theirs.pins);
+        let mut new = extra(&theirs.pins, &base.pins);
+        // The same change made in both is one.
+        let mut ours = extra(&self.pins, &base.pins);
+        let mut pins = Vec::with_capacity(self.pins.len() + new.len());
+        let mut places = Vec::with_capacity(self.pins.len());
+        for p in &self.pins {
+            let mine = take(&mut ours, p);
+            if mine {
+                take(&mut new, p);
+            }
+            let keep = mine || !take(&mut gone, p);
+            places.push(keep.then_some(pins.len()));
+            if keep {
+                pins.push(p.clone());
+            }
+        }
+        pins.extend(theirs.pins.iter().filter(|p| take(&mut new, p)).cloned());
+        if self.shown == base.shown {
+            self.shown = theirs.shown;
+        }
+        self.pins = pins;
+        self.base = Some(theirs);
+        Ok(Some(places))
     }
 }
 
@@ -336,8 +430,15 @@ pub struct PinsUi {
     version: u64,
     /// The search box's text, the version and the pins found then.
     found: Option<(String, u64, Vec<PinRef>)>,
-    /// Sets that could not be read, and other faults to show on the Trips page.
+    /// Sets that could not be read at the start, shown on the Trips page.
     pub errors: Vec<String>,
+    /// What went wrong last, shown there until something works.
+    pub fault: Option<String>,
+    /// Sets opened from elsewhere before whose files are not there now (a stick not plugged
+    /// in): remembered, until the user forgets them.
+    pub missing: Vec<PathBuf>,
+    /// The list of sets kept elsewhere may have changed since [`Self::take_elsewhere`].
+    moved: bool,
     /// The set being renamed, and the name typed.
     pub renaming: Option<(usize, String)>,
     /// The set whose Delete was clicked, asked about in a window.
@@ -365,6 +466,9 @@ impl PinsUi {
             version: 0,
             found: None,
             errors: Vec::new(),
+            fault: None,
+            missing: Vec::new(),
+            moved: false,
             renaming: None,
             deleting: None,
             delete_asked: None,
@@ -372,8 +476,9 @@ impl PinsUi {
         }
     }
 
-    /// The sets in `pins/` next to the executable.
-    pub fn load(exe_dir: &Path) -> Self {
+    /// The sets in `pins/` next to the executable, then those of `elsewhere`, opened from or
+    /// saved in other folders before ([`Self::take_elsewhere`]).
+    pub fn load(exe_dir: &Path, elsewhere: &[PathBuf]) -> Self {
         let mut ui = Self::empty(exe_dir.join(DIR));
         match files::list(&ui.dir) {
             Ok(list) => {
@@ -390,7 +495,72 @@ impl PinsUi {
                 files::io_text(&e)
             )),
         }
+        for stored in elsewhere {
+            let path = config::resolve_path(stored, exe_dir);
+            if !path.exists() {
+                ui.missing.push(path);
+            } else if ui.set_at(&path, None).is_none() {
+                let name = files::stem(&path);
+                match Set::read(&Saved { name, path }) {
+                    Ok(set) => ui.sets.push(set),
+                    // Still remembered: it may read again.
+                    Err(e) => ui.errors.push(e),
+                }
+            }
+        }
         ui
+    }
+
+    /// The files of the sets kept outside `pins/`, as the config remembers them, when they
+    /// may have changed. `before` is the list as it was: those that could not be read stay.
+    pub fn take_elsewhere(&mut self, exe_dir: &Path, before: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        if !std::mem::take(&mut self.moved) {
+            return None;
+        }
+        let open = self.sets.iter().map(|s| &s.path);
+        let mut out: Vec<PathBuf> = open
+            .filter(|p| p.parent() != Some(&self.dir))
+            .chain(&self.missing)
+            .map(|p| config::store_path(p, exe_dir))
+            .collect();
+        for p in before {
+            let path = config::resolve_path(p, exe_dir);
+            if !out.contains(p) && path.exists() && Set::read_file(&path).is_err() {
+                out.push(p.clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether set `i`'s file is outside `pins/`.
+    pub fn is_elsewhere(&self, i: usize) -> bool {
+        self.sets
+            .get(i)
+            .is_some_and(|s| s.path.parent() != Some(&self.dir))
+    }
+
+    /// The set whose file is `path`, but for set `not`.
+    fn set_at(&self, path: &Path, not: Option<usize>) -> Option<usize> {
+        let real = path.canonicalize().ok();
+        (0..self.sets.len()).filter(|i| Some(*i) != not).find(|&i| {
+            let p = &self.sets[i].path;
+            p == path || real.is_some() && p.canonicalize().ok() == real
+        })
+    }
+
+    /// Takes set `i`, kept elsewhere, off the list; its file stays.
+    pub fn close_set(&mut self, i: usize) {
+        self.flush();
+        if i < self.sets.len() {
+            self.drop_set(i);
+            self.fault = None;
+        }
+    }
+
+    /// No longer remembers `path`, one of [`Self::missing`].
+    pub fn forget(&mut self, path: &Path) {
+        self.missing.retain(|p| p != path);
+        self.moved = true;
     }
 
     /// The pins or sets changed: their buffer and search's answer are made again.
@@ -431,29 +601,84 @@ impl PinsUi {
         }
     }
 
-    /// Writes set `i`'s file; a fault is kept with the set and shown.
+    /// Writes set `i`'s file, with what another copy of the app changed in it since; a fault
+    /// is kept with the set and shown. The pins may move: [`Self::open`] follows its own.
     pub fn save(&mut self, i: usize) {
+        if let Err(e) = self.merge(i) {
+            // Not written over: it may hold what another copy, or a newer version, saved.
+            self.sets[i].error = Some(format!("Not saved, as its file cannot be read: {e}"));
+            return;
+        }
         let Some(s) = self.sets.get_mut(i) else {
             return;
         };
-        s.error = files::write(&s.path, &s.file())
-            .err()
-            .map(|e| files::save_error(s.path.parent().unwrap_or(Path::new(".")), &e));
+        match files::write(&s.path, &s.file()) {
+            Ok(()) => {
+                s.base = Some(s.kept());
+                s.error = None;
+            }
+            Err(e) => {
+                let dir = s.path.parent().unwrap_or(Path::new("."));
+                s.error = Some(files::save_error(dir, &e));
+            }
+        }
     }
 
-    /// Saves set `i` to `path` from now on (the file browser's choice).
+    /// Takes over what another copy of the app changed in set `i`'s file. Returns whether it
+    /// had.
+    fn merge(&mut self, i: usize) -> Result<bool, String> {
+        let Some(s) = self.sets.get_mut(i) else {
+            return Ok(false);
+        };
+        let Some(places) = s.merge()? else {
+            return Ok(false);
+        };
+        let shown = s.shown;
+        let follow = |r: &mut Option<PinRef>| {
+            if let Some((set, k)) = *r
+                && set == i
+            {
+                *r = places.get(k).copied().flatten().map(|k| (set, k));
+            }
+        };
+        follow(&mut self.open);
+        follow(&mut self.delete_asked);
+        if !shown && self.open.is_some_and(|o| o.0 == i) {
+            self.open = None;
+        }
+        self.changed();
+        Ok(true)
+    }
+
+    /// Saves set `i` to `path` from now on (the file browser's choice), unless that is
+    /// another set's file.
     pub fn save_as(&mut self, i: usize, path: PathBuf) {
+        if let Some(k) = self.set_at(&path, Some(i)) {
+            self.fault = Some(format!(
+                "“{}” is the file of a set already open; choose another name.",
+                self.sets[k].name
+            ));
+            return;
+        }
+        let own = self.set_at(&path, None) == Some(i);
         let Some(s) = self.sets.get_mut(i) else {
             return;
         };
         s.name = files::stem(&path);
         s.path = path;
+        if !own {
+            // Whatever is there, the user chose to replace it.
+            s.base = None;
+        }
+        self.moved = true;
+        self.fault = None;
         self.save(i);
     }
 
     /// Adds the set in `path` (from the file browser).
     pub fn open_file(&mut self, path: PathBuf) {
-        if self.sets.iter().any(|s| s.path == path) {
+        self.fault = None;
+        if self.set_at(&path, None).is_some() {
             return;
         }
         let saved = Saved {
@@ -462,10 +687,12 @@ impl PinsUi {
         };
         match Set::read(&saved) {
             Ok(s) => {
+                self.missing.retain(|p| *p != s.path);
                 self.sets.push(s);
+                self.moved = true;
                 self.changed();
             }
-            Err(e) => self.errors.push(e),
+            Err(e) => self.fault = Some(e),
         }
     }
 
@@ -489,9 +716,13 @@ impl PinsUi {
             pins: Vec::new(),
             error: None,
             expanded: false,
+            base: None,
         });
         let i = self.sets.len() - 1;
         self.save(i);
+        if self.sets[i].error.is_none() {
+            self.fault = None;
+        }
         i
     }
 
@@ -520,11 +751,12 @@ impl PinsUi {
             colour,
         });
         let r = (self.current, set.pins.len() - 1);
-        self.touched(self.current);
         self.open = Some(r);
         self.opened = true;
         self.focus_name = true;
-        r
+        self.touched(self.current);
+        // Its place, had another copy of the app changed the set.
+        self.open.unwrap_or(r)
     }
 
     /// The name a new pin at an unnamed point gets.
@@ -551,10 +783,13 @@ impl PinsUi {
         let pin = self.sets[s].pins.remove(i);
         self.sets[to].pins.push(pin);
         self.sets[to].shown = true;
-        self.touched(s);
-        self.touched(to);
+        let r = (to, self.sets[to].pins.len() - 1);
+        self.open = Some(r);
         self.current = to;
-        (to, self.sets[to].pins.len() - 1)
+        // Into the new set's file first: a crash between leaves the pin in both, not in none.
+        self.touched(to);
+        self.touched(s);
+        self.open.unwrap_or(r)
     }
 
     pub fn set_shown(&mut self, i: usize, shown: bool) {
@@ -571,12 +806,22 @@ impl PinsUi {
         let s = self.sets.get_mut(i).ok_or("no such set")?;
         s.path = files::rename(&s.path, name).map_err(|e| e.to_string())?;
         s.name = files::stem(&s.path);
+        self.moved = true;
+        self.fault = None;
         Ok(())
     }
 
     pub fn delete_set(&mut self, i: usize) -> Result<(), String> {
         // A name or note still being typed is known by its set's place, which will move.
         self.flush();
+        // Pins the user has not seen are not deleted with it. A file that cannot be read is.
+        if self.merge(i) == Ok(true) {
+            return Err(format!(
+                "The set {} was changed in another copy of the app, and now shows it. \
+                 Delete it again if you still want to.",
+                self.sets[i].name
+            ));
+        }
         let Some(s) = self.sets.get(i) else {
             return Ok(());
         };
@@ -591,13 +836,24 @@ impl PinsUi {
                 ));
             }
         }
+        self.drop_set(i);
+        self.fault = None;
+        Ok(())
+    }
+
+    /// Takes set `i` off the list.
+    fn drop_set(&mut self, i: usize) {
         self.sets.remove(i);
         self.open = None;
-        // A set being renamed is known by its place, which has moved.
+        // Sets are known by their places, which have moved.
         self.renaming = None;
+        self.deleting = None;
+        if self.current > i {
+            self.current -= 1;
+        }
         self.current = self.current.min(self.sets.len().saturating_sub(1));
+        self.moved = true;
         self.changed();
-        Ok(())
     }
 
     /// The shown pins, with where each is.
@@ -626,8 +882,9 @@ impl PinsUi {
 
     /// Opens pin `r` on the Search page.
     pub fn show(&mut self, r: PinRef) {
-        self.flush();
+        // Before the save, which can move it.
         self.open = Some(r);
+        self.flush();
         self.opened = true;
     }
 
@@ -850,7 +1107,10 @@ impl PinsUi {
             self.delete_asked = None;
             if yes {
                 self.flush();
-                self.remove(r);
+                // Where it is after the save.
+                if let Some(r) = self.open {
+                    self.remove(r);
+                }
             }
         }
     }
@@ -1020,6 +1280,7 @@ pub fn bench_set(n: usize, bounds: [f64; 4]) -> Set {
         pins,
         error: None,
         expanded: false,
+        base: None,
     }
 }
 
@@ -1052,7 +1313,7 @@ mod tests {
         assert_eq!(ui.pin(r2).unwrap().shape, Shape::Diamond);
         ui.set_shown(2, false);
 
-        let back = PinsUi::load(dir.path());
+        let back = PinsUi::load(dir.path(), &[]);
         assert!(back.errors.is_empty(), "{:?}", back.errors);
         let names: Vec<&str> = back.sets.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Food", "food 2", FIRST_SET]);
@@ -1088,7 +1349,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["food 2", FIRST_SET]);
         assert!(ui.pending.is_none());
-        let back = PinsUi::load(dir.path());
+        let back = PinsUi::load(dir.path(), &[]);
         assert_eq!(back.sets[1].pins[0].note, "Closed Mondays");
     }
 
@@ -1121,5 +1382,126 @@ mod tests {
         assert_eq!(ui.hit(&cam, [540.0, 350.0]), None);
         ui.sets[0].shown = false;
         assert_eq!(ui.hit(&cam, [503.0, 351.0]), None);
+    }
+
+    fn names(ui: &PinsUi, set: usize) -> Vec<&str> {
+        ui.sets[set].pins.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// Edits pin `i` of the first set, as the panel does.
+    fn edit(ui: &mut PinsUi, i: usize, change: impl Fn(&mut Pin)) {
+        change(ui.pin_mut((0, i)).unwrap());
+        ui.touched(0);
+    }
+
+    #[test]
+    fn two_copies_of_the_app_keep_each_others_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |i: i32| geo::project(40.0 + f64::from(i), -83.0);
+        let mut a = PinsUi::empty(dir.path().join(DIR));
+        for (i, n) in ["one", "two", "three", "four"].iter().enumerate() {
+            a.add(n, at(i as i32));
+        }
+        let mut b = PinsUi::load(dir.path(), &[]);
+        // Added in one, then in the other, which had not seen it.
+        a.add("from a", at(5));
+        a.remove((0, 0));
+        b.show((0, 1));
+        let new = b.add("from b", at(6));
+        assert_eq!(names(&b, 0), ["two", "three", "four", "from b", "from a"]);
+        assert_eq!(b.pin(new).unwrap().name, "from b", "it followed its pin");
+        assert_eq!(b.open, Some(new));
+        // The pin open in one was deleted in the other.
+        b.show((0, 0));
+        a.remove((0, 0));
+        b.set_shown(0, false);
+        assert_eq!(b.open, None);
+        assert_eq!(names(&b, 0), ["three", "four", "from b", "from a"]);
+        // One edited in both is kept both ways; one deleted here stays deleted.
+        let mut a = PinsUi::load(dir.path(), &[]);
+        assert!(!a.sets[0].shown);
+        edit(&mut a, 0, |p| p.note = "a's".into());
+        a.remove((0, 1));
+        edit(&mut b, 0, |p| p.note = "b's".into());
+        let back = PinsUi::load(dir.path(), &[]);
+        let notes: Vec<_> = back.sets[0]
+            .pins
+            .iter()
+            .map(|p| (p.name.as_str(), p.note.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("three", "b's"),
+                ("from b", ""),
+                ("from a", ""),
+                ("three", "a's")
+            ]
+        );
+        // Edited in one and deleted in the other: kept. The same edit in both is one.
+        let mut a = PinsUi::load(dir.path(), &[]);
+        a.remove((0, 0));
+        edit(&mut b, 0, |p| p.note = "again".into());
+        assert_eq!(b.sets[0].pins.len(), 4);
+        let mut a = PinsUi::load(dir.path(), &[]);
+        edit(&mut a, 1, |p| p.colour = Colour::Blue);
+        edit(&mut b, 1, |p| p.colour = Colour::Blue);
+        assert_eq!(b.sets[0].pins.len(), 4);
+        // A set changed elsewhere is not deleted unseen.
+        a.add("late", at(7));
+        assert!(b.delete_set(0).is_err());
+        assert!(names(&b, 0).contains(&"late"));
+        b.delete_set(0).unwrap();
+        assert!(b.sets.is_empty());
+        // A file that no longer reads is left as it is.
+        let path = a.sets[0].path.clone();
+        std::fs::write(&path, "version = 99").unwrap();
+        a.add("lost?", at(8));
+        assert!(a.sets[0].error.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "version = 99");
+    }
+
+    #[test]
+    fn sets_kept_elsewhere_are_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut ui = PinsUi::empty(dir.path().join(DIR));
+        ui.add("a", geo::project(40.0, -83.0));
+        ui.new_set("Food");
+        assert_eq!(ui.take_elsewhere(dir.path(), &[]), None);
+        let to = other.path().join("Mine.toml");
+        ui.save_as(1, to.clone());
+        let kept = ui.take_elsewhere(dir.path(), &[]).unwrap();
+        assert_eq!(kept, std::slice::from_ref(&to));
+        // Not onto the file of the other set.
+        let first = ui.sets[0].path.clone();
+        ui.save_as(1, first.clone());
+        assert!(ui.fault.is_some());
+        assert_eq!(ui.sets[1].path, to);
+        assert_eq!(Set::read_file(&first).unwrap().pins.len(), 1);
+        // The message goes once something works.
+        ui.new_set("More");
+        assert!(ui.fault.is_none());
+
+        let mut back = PinsUi::load(dir.path(), &kept);
+        assert!(back.sets.iter().any(|s| s.path == to));
+        // Its stick is not there: still remembered, until told not to.
+        let away = other.path().join("away.toml");
+        std::fs::rename(&to, &away).unwrap();
+        back.moved = true;
+        let mut gone = PinsUi::load(dir.path(), &kept);
+        assert_eq!(gone.missing, std::slice::from_ref(&to));
+        gone.moved = true;
+        assert_eq!(gone.take_elsewhere(dir.path(), &kept).unwrap(), kept);
+        gone.forget(&to);
+        assert!(gone.take_elsewhere(dir.path(), &kept).unwrap().is_empty());
+        // Closed: off the list, its file left.
+        std::fs::rename(&away, &to).unwrap();
+        let mut ui = PinsUi::load(dir.path(), &kept);
+        let i = ui.sets.iter().position(|s| s.path == to).unwrap();
+        assert!(ui.is_elsewhere(i));
+        ui.close_set(i);
+        assert!(ui.take_elsewhere(dir.path(), &kept).unwrap().is_empty());
+        assert!(to.exists());
     }
 }
