@@ -8,12 +8,13 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use zstd::bulk::Compressor;
 use zstd::zstd_safe::{DCtx, DDict};
 
+use crate::blocked::Cache;
 use crate::pack::{Pack, Section, Writer};
 use crate::tile::{
     self, Block, Dictionaries, DirEntry, IndexBuilder, Layer, MAX_ZOOM, TIDX_HEADER_LEN, TileLoc,
@@ -28,8 +29,8 @@ pub const TIDX: [u8; 4] = *b"TIDX";
 
 /// Level for tile frames (format.md).
 pub const LEVEL: i32 = 19;
-/// `TIDX` blocks kept decoded, about 7 KiB each.
-const BLOCK_CACHE: usize = 512;
+/// Bytes of `TIDX` blocks kept decoded: the last 480 to 640 full ones, about 10 KB each.
+const BLOCK_CACHE: usize = 6 << 20;
 
 /// Compresses layer payloads with the pack's dictionary for their (layer, band). One per
 /// thread; the frames it makes go to [`TileWriter::add`].
@@ -140,12 +141,6 @@ pub struct TileTiming {
     pub decode: Duration,
 }
 
-#[derive(Default)]
-struct BlockCache {
-    map: HashMap<(u8, u32), (std::sync::Arc<Block>, u64)>,
-    tick: u64,
-}
-
 /// Looks up and decodes tiles. `Sync`: the app's loader threads share one.
 pub struct TileReader {
     pack: Pack,
@@ -155,7 +150,7 @@ pub struct TileReader {
     /// End of each zoom's directory and blocks in `TIDX`.
     zoom_ends: [u32; ZOOMS],
     dirs: [OnceLock<Vec<DirEntry>>; ZOOMS],
-    blocks: Mutex<BlockCache>,
+    blocks: Cache<(u8, u32), Block>,
     dicts: HashMap<(u8, u8), DDict<'static>>,
     dctx: Mutex<Vec<DCtx<'static>>>,
     bytes_read: AtomicU64,
@@ -203,7 +198,7 @@ impl TileReader {
             zooms,
             zoom_ends,
             dirs: Default::default(),
-            blocks: Mutex::new(BlockCache::default()),
+            blocks: Cache::new(BLOCK_CACHE),
             dicts,
             dctx: Mutex::new(Vec::new()),
         })
@@ -280,27 +275,13 @@ impl TileReader {
         Block::decode(&bytes, d)
     }
 
-    fn block(&self, z: u8, i: usize, dir: &[DirEntry]) -> io::Result<std::sync::Arc<Block>> {
-        let key = (z, i as u32);
-        {
-            let mut c = self.blocks.lock().unwrap();
-            c.tick += 1;
-            let tick = c.tick;
-            if let Some((b, t)) = c.map.get_mut(&key) {
-                *t = tick;
-                return Ok(b.clone());
-            }
-        }
-        let block = std::sync::Arc::new(self.read_block(z, i, dir)?);
-        let mut c = self.blocks.lock().unwrap();
-        if c.map.len() >= BLOCK_CACHE
-            && let Some(old) = c.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
-        {
-            c.map.remove(&old);
-        }
-        let tick = c.tick;
-        c.map.insert(key, (block.clone(), tick));
-        Ok(block)
+    fn block(&self, z: u8, i: usize, dir: &[DirEntry]) -> io::Result<Arc<Block>> {
+        self.blocks.get((z, i as u32), || {
+            let block = self.read_block(z, i, dir)?;
+            // `read` has counted the bytes read.
+            let bytes = std::mem::size_of::<Block>() + block.heap_bytes();
+            Ok((block, bytes, 0))
+        })
     }
 
     /// Where tile `z/x/y` is in `TDAT`, or `None` if the pack has no such tile.
@@ -527,7 +508,6 @@ mod tests {
         sync::<TileReader>();
     }
 
-    #[cfg(unix)]
     #[test]
     fn damaged_tile_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -544,7 +524,7 @@ mod tests {
             .write(true)
             .open(&paths[0])
             .unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&f, &[0x55; 8], PAGE + tdat.offset + 20).unwrap();
+        pack::write_at(&f, &[0x55; 8], PAGE + tdat.offset + 20).unwrap();
         let r = TileReader::open(Pack::open(&paths[0]).unwrap()).unwrap();
         assert!(r.tile(0, 0, 0).is_err());
     }

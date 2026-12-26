@@ -175,6 +175,11 @@ impl Admin {
 
     /// The polygon of area `id`.
     pub fn polygon(&self, id: u32) -> io::Result<Polygon> {
+        self.with_polygon(id, Polygon::clone)
+    }
+
+    /// `f` of the polygon of area `id`, without copying it out of the cache.
+    fn with_polygon<T>(&self, id: u32, f: impl FnOnce(&Polygon) -> T) -> io::Result<T> {
         let block = self
             .sapl
             .find(id)
@@ -193,13 +198,13 @@ impl Admin {
         })?;
         polys
             .get((id - self.sapl.first(block)) as usize)
-            .cloned()
+            .map(f)
             .ok_or_else(|| invalid("SAPL block holds fewer areas"))
     }
 
     pub fn contains(&self, id: u32, p: P) -> io::Result<bool> {
         let a = self.area(id).ok_or_else(|| invalid("no such admin area"))?;
-        Ok(a.bbox_contains(p) && rings_contain(&self.polygon(id)?, p))
+        Ok(a.bbox_contains(p) && self.with_polygon(id, |poly| rings_contain(poly, p))?)
     }
 
     /// The areas containing `p`, from the lowest level (country) up, one per level. Levels

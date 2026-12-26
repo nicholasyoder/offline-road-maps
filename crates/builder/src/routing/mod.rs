@@ -30,7 +30,7 @@ use crate::geom::P;
 use crate::graph::{self, Graph};
 use crate::street::WayStreets;
 use crate::street::grid::segment_cells;
-/// zstd level of the compressed routing blocks, as the street sections'.
+
 /// `RCHE`'s dictionary, in KiB; its blocks are small, so a smaller one does as well.
 const RCHE_DICT_KIB: usize = 64;
 /// Uncompressed bytes per block of the zstd sections, about.

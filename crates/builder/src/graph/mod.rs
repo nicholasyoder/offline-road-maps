@@ -872,7 +872,7 @@ pub struct GraphArgs {
     restrictions_near: Option<String>,
 
     /// Seconds a U-turn at a junction of three or more roads adds to the weight (not to
-    /// the time shown); 0 for none (phase 4 step 4.4).
+    /// the time shown); 0 for none. For measuring only: `build` has no penalty (phase 4 step 4.4).
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=MAX_UTURN_S as i64))]
     uturn_penalty: u32,
 }

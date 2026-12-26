@@ -351,7 +351,7 @@ pub struct ChArgs {
     input: PathBuf,
 
     /// With an extract: the U-turn penalty to build the graph with, as `graph`'s.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=graph::MAX_UTURN_S as i64))]
     uturn_penalty: u32,
 
     /// Contract without the avoid flags, to measure what they cost.
