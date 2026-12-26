@@ -6,6 +6,7 @@
 pub mod addr;
 pub mod admin;
 mod blocked;
+pub mod coords;
 pub mod find;
 pub mod fuzzy;
 pub mod geo;

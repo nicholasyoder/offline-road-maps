@@ -14,6 +14,7 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
+pub use omp_core::coords::lonlat_text;
 use omp_core::find::Hit;
 use omp_core::geo::{self, P};
 use omp_core::here::{HereAddress, Shown};
@@ -305,7 +306,7 @@ impl HereUi {
                         ui.label(egui::RichText::new(icons.of(h)).color(weak()));
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&h.name)
+                                egui::RichText::new(h.title())
                                     .strong()
                                     .size(14.0)
                                     .color(ink()),
@@ -501,13 +502,6 @@ fn shown_ui(ui: &mut egui::Ui, s: &Shown, units: Units, icons: &Icons, hit_name:
         ui.add_space(3.0);
         ui.add(egui::Label::new(dim(format!("In {}", s.areas.join(", ")))).wrap());
     }
-}
-
-/// `40.12345° N, 83.12345° W`.
-pub fn lonlat_text(lon: f64, lat: f64) -> String {
-    let ns = if lat < 0.0 { 'S' } else { 'N' };
-    let ew = if lon < 0.0 { 'W' } else { 'E' };
-    format!("{:.5}° {ns}, {:.5}° {ew}", lat.abs(), lon.abs())
 }
 
 /// What the copy buttons copy: `40.123450, -83.123450`, as most tools paste it.

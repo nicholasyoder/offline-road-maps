@@ -96,8 +96,8 @@ pub(super) const LEVELS: [Bounds; 4] = [
     },
 ];
 
-/// Locality words, the state and the fuzzy pass.
-pub(super) type LocalityKey = (String, Option<u32>, bool);
+/// The locality's tokens ([`tokens_key`]) and the state.
+pub(super) type LocalityKey = (String, Option<u32>);
 
 /// A token's postings and whether it was left out of them (a common generic token).
 type Posted = (Rc<Vec<u32>>, bool);
@@ -168,6 +168,15 @@ fn grow(b: [u32; 4], m: f64) -> [u32; 4] {
 
 pub(super) fn half_diagonal_m(b: [u32; 4]) -> f64 {
     geo::dist_m([b[0], b[1]], [b[2], b[3]]) / 2.0
+}
+
+/// What the matches of `qs` depend on, as a cache key.
+fn tokens_key(qs: &[QTok], fuzzy: bool) -> String {
+    let mut key = String::from(if fuzzy { "~" } else { "" });
+    for q in qs {
+        key += &format!("{}/{:?}/{}/{}|", q.text, q.prefix, q.fuzzy, q.generic);
+    }
+    key
 }
 
 /// The admin area an entry stands for: an area's own, or the one a place node names.
@@ -242,6 +251,12 @@ impl Run<'_> {
                     lists.push(ids);
                 }
             }
+            for &g in &q.begins {
+                if let Some((ids, stopped)) = self.postings(g, self.b.expansion_ids)? {
+                    whole &= !stopped && ids.len() < self.b.expansion_ids;
+                    lists.push(ids);
+                }
+            }
             for t in found {
                 if let Some((ids, _)) = self.postings(&t, self.b.expansion_ids)? {
                     lists.push(ids);
@@ -260,15 +275,7 @@ impl Run<'_> {
 
     /// The entries holding every telling token of `qs` (all of them if none is telling).
     pub(super) fn name_ids(&mut self, qs: &[QTok]) -> io::Result<Rc<NameIds>> {
-        let key: String = qs
-            .iter()
-            .map(|q| {
-                format!(
-                    "{}/{:?}/{}/{}/{}/{}|",
-                    q.text, q.prefix, q.fuzzy, q.generic, self.fuzzy, self.b.expansions
-                )
-            })
-            .collect();
+        let key = format!("{}{}", tokens_key(qs, self.fuzzy), self.b.expansions);
         if let Some(v) = self.name_ids.get(&key) {
             return Ok(v.clone());
         }
@@ -362,7 +369,7 @@ impl Run<'_> {
         max_ids: usize,
         keep: usize,
     ) -> io::Result<Rc<Vec<Locality>>> {
-        let key = (r.loc_text.clone(), r.state, self.fuzzy);
+        let key = (tokens_key(&r.loc, self.fuzzy), r.state);
         // Most important first: a read of more entries, keeping more, holds this one.
         if let Some(f) = self.localities.get(&key)
             && f.ids >= max_ids
@@ -477,7 +484,7 @@ impl Run<'_> {
     }
 
     /// The candidate IDs of `ids` a reading reads, sorted: each region gives its most
-    /// important (lowest IDs): each locality, else the postal code's surroundings, else the
+    /// important (lowest IDs): the postal code's surroundings, each locality, else the
     /// state and the view (near first) or the most important anywhere.
     pub(super) fn regions(
         &self,
@@ -506,6 +513,10 @@ impl Run<'_> {
             }
             if let Some(st) = r.state.and_then(|s| self.s.admin.area(s)) {
                 take(self, st.bbox, self.b.per_region)?;
+            }
+            // The town written may not be the one the code's addresses are in.
+            if let Some(pc) = postcode {
+                take(self, pc.bbox, self.b.per_region)?;
             }
         } else {
             match (postcode, r.state.and_then(|s| self.s.admin.area(s))) {

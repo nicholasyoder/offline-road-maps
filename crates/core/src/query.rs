@@ -131,8 +131,40 @@ pub fn split_routes(text: &str) -> Option<String> {
     split.then_some(out)
 }
 
-/// How many of the last words name a country ("USA", "United States").
-fn country_words(w: &[Word]) -> usize {
+/// Abbreviations with a second meaning the search tokens do not know, tried beside the
+/// first: "Pt Clinton" is Port Clinton, though "pt" is mostly Point.
+const OTHER_MEANINGS: &[(&str, &str)] = &[("pt", "Port"), ("cd", "Ciudad")];
+
+/// The query with [`OTHER_MEANINGS`] written out; `None` if it has none. Only before
+/// another word: alone or last, "pt" says too little.
+pub fn other_meaning(text: &str) -> Option<String> {
+    let mut found = false;
+    let words: Vec<&str> = text.split(' ').collect();
+    let last = words.iter().rposition(|w| !w.is_empty())?;
+    let out: Vec<&str> = words
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let plain = w.strip_suffix('.').unwrap_or(w);
+            match OTHER_MEANINGS
+                .iter()
+                .find(|(a, _)| i < last && a.eq_ignore_ascii_case(plain))
+            {
+                Some((_, full)) => {
+                    found = true;
+                    *full
+                }
+                None => w,
+            }
+        })
+        .collect();
+    found.then(|| out.join(" "))
+}
+
+/// How many of the last words name a country ("USA", "United States"), or begin to while
+/// it is `typed`.
+fn country_words(w: &[Word], typed: bool) -> usize {
+    const COUNTRIES: &[&str] = &["usa", "united states", "canada", "mexico", "méxico"];
     let last = |k: usize| -> String {
         w[w.len() - k..]
             .iter()
@@ -140,7 +172,10 @@ fn country_words(w: &[Word]) -> usize {
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let begins = |k: usize| typed && COUNTRIES.iter().any(|c| c.starts_with(&last(k)));
     match w.len() {
+        3.. if begins(2) => 2,
+        2.. if begins(1) => 1,
         2.. if matches!(
             last(1).as_str(),
             "usa" | "us" | "canada" | "mexico" | "méxico"
@@ -172,6 +207,26 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
         prefix: prefix && !text.ends_with(char::is_whitespace) && !w.is_empty(),
         ..Parsed::default()
     };
+
+    // A unit before the house number: "Apt 3, 100 E Broad St", "#3, 100 E Broad St".
+    let leading = match &w[..] {
+        [a, b, c, _, ..]
+            if (a.text == "#" || UNIT_MARKERS.contains(&bare(&a.text).as_str()))
+                && (is_number_like(b.text.trim_start_matches('#')) || b.text.len() == 1)
+                && is_number_like(&c.text) =>
+        {
+            2
+        }
+        [a, b, _, ..] if a.text.starts_with('#') && a.text.len() > 1 && is_number_like(&b.text) => {
+            1
+        }
+        _ => 0,
+    };
+    if leading > 0 {
+        let unit = w[leading - 1].text.trim_start_matches('#').to_owned();
+        p.unit = Some(unit);
+        w.drain(..leading);
+    }
 
     // A unit marker and its value, anywhere after the first word.
     let mut i = 1;
@@ -212,7 +267,7 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
     }
 
     // A country after the postal code, as map sites write addresses, says nothing more.
-    let k = country_words(&w);
+    let k = country_words(&w, p.prefix);
     if k > 0 && ends_in_postcode(&w[..w.len() - k]) {
         w.truncate(w.len() - k);
     }
@@ -417,6 +472,45 @@ mod tests {
         let p = parse("5 Main St Floor 3, Columbus", false);
         assert_eq!(p.unit.as_deref(), Some("3"));
         assert_eq!(texts(&p), ["Main", "St", "Columbus"]);
+    }
+
+    #[test]
+    fn reads_a_leading_unit() {
+        for (q, unit) in [
+            ("Apt 3, 100 E Broad St, Columbus", "3"),
+            ("Suite B 100 E Broad St, Columbus", "B"),
+            ("#3 100 E Broad St, Columbus", "3"),
+            ("Unit #3, 100 E Broad St, Columbus", "3"),
+        ] {
+            let p = parse(q, true);
+            assert_eq!(p.unit.as_deref(), Some(unit), "{q}");
+            assert_eq!(number(&p), Some((100, "", None)), "{q}");
+            assert_eq!(texts(&p), ["E", "Broad", "St", "Columbus"], "{q}");
+        }
+        for q in ["Lot 5 Road", "Unit 5 Main St", "Ste Anne 4 Road", "Local 5"] {
+            assert_eq!(parse(q, true).unit, None, "{q}");
+        }
+    }
+
+    #[test]
+    fn a_country_being_typed_after_a_postal_code_says_nothing() {
+        for end in ["U", "US", "Uni", "United", "United Sta", "USA"] {
+            let p = parse(&format!("123 Main St, Columbus, OH 43215, {end}"), true);
+            assert_eq!(p.postcode.as_deref(), Some("43215"), "{end}");
+            assert_eq!(texts(&p), ["Main", "St", "Columbus", "OH"], "{end}");
+        }
+    }
+
+    #[test]
+    fn writes_out_other_meanings() {
+        assert_eq!(other_meaning("Pt Clinton").as_deref(), Some("Port Clinton"));
+        assert_eq!(
+            other_meaning("cd. Juarez").as_deref(),
+            Some("Ciudad Juarez")
+        );
+        for q in ["Pt", "West Pt ", "Point Clinton", "", " "] {
+            assert_eq!(other_meaning(q), None, "{q}");
+        }
     }
 
     #[test]

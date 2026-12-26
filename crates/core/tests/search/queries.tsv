@@ -276,3 +276,30 @@ north america	rebuild	Elm Court	-	5	street	Elm Court	-	-
 north america	rebuild	Oak Lane	-	5	street	Oak Lane	-	-
 north america	rebuild	Autoroute 40	-	5	street	Autoroute	46.0,-73.0	250000
 north america	rebuild	Route 1, Delaware	-	5	street	-	39.0,-75.5	90000
+# Postal codes against towns, coordinates, a unit first (roadmap step 7.7).
+ohio	zip	2525 E Main St, Columbus, 43209	-	5	address	2525 East Main	39.957,-82.931	300
+ohio	zip	2525 E Main St, Columbus, OH 43209	-	5	address	2525 East Main	39.957,-82.931	300
+ohio	zip	2525 E Main St 43209	-	5	address	2525 East Main	39.957,-82.931	300
+ohio	zip	1 Main St 43215	-	5	street	Main Street	40.0,-82.99	8000
+ohio	zip	100 E Broad St, Columbus, OH 43216	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+ohio	units	Apt 3, 100 E Broad St, Columbus	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+ohio	coords	39.960000, -83.000000	-	5	point	39.96	39.96,-83.0	10
+ohio	coords	39.96000° N, 83.00000° W	-	5	point	39.96	39.96,-83.0	10
+ohio	coords	40.7128 -83.0060	-	5	point	40.7128	40.7128,-83.006	10
+ohio	abbrev	Pt Clinton	-	5	place|admin	Port Clinton	41.51,-82.94	4000
+north america	zip	2525 E Main St, Columbus, 43209	-	5	address	2525 East Main	39.957,-82.931	300
+north america	zip	2525 E Main St, Columbus, OH 43209	-	5	address	2525 East Main	39.957,-82.931	300
+north america	zip	2525 E Main St 43209	-	5	address	2525 East Main	39.957,-82.931	300
+north america	zip	1 Main St 43215	-	5	street	Main Street	40.0,-82.99	8000
+north america	zip	100 E Broad St, Columbus, OH 43216	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+north america	units	Apt 3, 100 E Broad St, Columbus	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+north america	coords	39.960000, -83.000000	-	5	point	39.96	39.96,-83.0	10
+north america	coords	39.96000° N, 83.00000° W	-	5	point	39.96	39.96,-83.0	10
+north america	coords	40.7128 -83.0060	-	5	point	40.7128	40.7128,-83.006	10
+north america	abbrev	Pt Clinton	-	5	place|admin	Port Clinton	41.51,-82.94	4000
+north america	places	Quebec City	-	5	place|admin	Québec	46.81,-71.21	15000
+north america	places	Cd Juarez	-	5	place	Ciudad Juárez	31.74,-106.48	10000
+north america	places	Kansas City	-	5	place	Kansas City	39.1,-94.6	10000
+north america	zip	100 E Broad St, Columbus, OH 43215, U	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+north america	view	E 9t	41.50,-81.69	13	street	East 9th Street	41.50,-81.69	3000
+north america	view	Wilshire Blv	34.05,-118.25	12	street	Wilshire Boulevard	34.06,-118.30	20000

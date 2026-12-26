@@ -4,7 +4,8 @@
 use std::io;
 
 use super::hits::{shown_name, titlecase};
-use super::{Hit, HitKind, Run, Scored};
+use super::score::in_code;
+use super::{Hit, HitKind, Locality, Run, Scored};
 use crate::addr::Loose;
 use crate::geo::P;
 use crate::normalize::{loose_key, street_key, tokens};
@@ -13,6 +14,12 @@ use crate::search::{self, Found, Kind};
 
 /// How far below the best a candidate for a house number may score.
 const LOCATE_WITHIN: f64 = 15.0;
+
+/// Points off an address whose postal code is not the one given.
+const WRONG_CODE: f64 = 15.0;
+/// More off it when nothing else in the query says it is there: it is outside the code's
+/// surroundings and no town was given. Below a street in the code without the number.
+const ELSEWHERE: f64 = 35.0;
 
 /// A house number as shown: "123A", "123 1/2", "123-125", "12 bis".
 pub fn number_text(number: u32, suffix: &str) -> String {
@@ -49,11 +56,14 @@ impl Run<'_> {
     }
 
     /// The address hits of a reading with a house number, from its street candidates.
+    /// `postcode` is the code given and its surroundings if the pack has it; `town`, that
+    /// the reading names a town.
     pub(super) fn addresses(
         &mut self,
         number: &Number,
         unit: Option<&str>,
-        postcode: Option<&str>,
+        postcode: Option<(&str, Option<&Locality>)>,
+        town: bool,
         cands: &[Scored],
     ) -> io::Result<Vec<Hit>> {
         let n = &number.number;
@@ -117,11 +127,18 @@ impl Run<'_> {
                     if let (Some(code), Some(a)) = (code, &self.s.addresses) {
                         hit.postcode = Some(a.postcode(code)?);
                     }
-                    if let Some(q) = postcode {
+                    if let Some((q, around)) = postcode {
+                        let outside = around.is_some_and(|pc| !in_code(pc, p));
                         if hit.postcode.as_deref() == Some(q) {
                             hit.score += 5.0;
-                        } else if hit.postcode.is_some() {
-                            hit.score -= 5.0;
+                        } else {
+                            if hit.postcode.is_some() || outside {
+                                hit.score -= WRONG_CODE;
+                                hit.exact = false;
+                            }
+                            if outside && !town {
+                                hit.score -= ELSEWHERE;
+                            }
                         }
                     }
                     if let Some(u) = &unit_tok

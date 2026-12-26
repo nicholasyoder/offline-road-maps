@@ -133,6 +133,7 @@ pub(crate) fn parse_point(s: &str) -> Result<P> {
 fn kind_name(k: HitKind) -> &'static str {
     match k {
         HitKind::Address => "address",
+        HitKind::Point => "point",
         HitKind::Entry(Kind::Admin) => "admin",
         HitKind::Entry(Kind::Place) => "place",
         HitKind::Entry(Kind::Street) => "street",
@@ -149,6 +150,7 @@ fn hit_json(h: &Hit) -> serde_json::Value {
         "kind": kind_name(h.kind),
         "class": h.class,
         "name": h.name,
+        "also": h.also,
         "context": h.context,
         "lat": lat,
         "lon": lon,
@@ -165,7 +167,7 @@ fn hit_json(h: &Hit) -> serde_json::Value {
 
 fn hit_line(h: &Hit) -> String {
     let (lat, lon) = geo::unproject(h.p);
-    let mut s = format!("{:<10} {}", kind_name(h.kind), h.name);
+    let mut s = format!("{:<10} {}", kind_name(h.kind), h.title());
     if !h.context.is_empty() {
         write!(s, ", {}", h.context).unwrap();
     }

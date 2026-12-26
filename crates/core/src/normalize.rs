@@ -311,6 +311,34 @@ pub fn typed_token(text: &str) -> Option<String> {
     tokens(&without_apostrophes(text)).pop()
 }
 
+/// The street type words whose abbreviation begins with `typed` ("blv" gives "boulevard"),
+/// at least two letters.
+pub fn abbreviated_types(typed: &str) -> Vec<&'static str> {
+    let mut out: Vec<&str> = ABBREVIATIONS
+        .iter()
+        .filter(|(a, _)| typed.len() >= 2 && a.starts_with(typed))
+        .map(|&(_, t)| t)
+        .filter(|t| TYPES.contains(t) && !t.starts_with(typed))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The number of an ordinal not yet typed in full: "9t" gives "9", "42n" "42".
+pub fn begun_ordinal(typed: &str) -> Option<&str> {
+    let digits = typed.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, rest) = typed.split_at(digits);
+    let teen = n.len() >= 2 && n.as_bytes()[n.len() - 2] == b'1';
+    let ending = match n.bytes().last()? {
+        b'1' if !teen => "s",
+        b'2' if !teen => "n",
+        b'3' if !teen => "r",
+        _ => "t",
+    };
+    (rest == ending).then_some(n)
+}
+
 /// Whether a search token names a kind of street, a direction or an article rather than
 /// saying which one: such tokens may be left out of postings when they are very common.
 pub fn is_generic(token: &str) -> bool {

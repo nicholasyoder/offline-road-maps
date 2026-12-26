@@ -6,6 +6,7 @@ use std::io;
 use super::candidates::half_diagonal_m;
 use super::score::place_radius_m;
 use super::{Hit, HitKind, Run, Scored};
+use crate::coords::lonlat_text;
 use crate::geo;
 use crate::search::{Entry, Kind};
 
@@ -55,27 +56,60 @@ pub(super) fn same(
 }
 
 impl Run<'_> {
+    /// The hit for coordinates: the point itself, and the town and state it is in.
+    pub(super) fn point_hit(&self, lat: f64, lon: f64) -> io::Result<Hit> {
+        let p = geo::project(lat, lon);
+        let [w, s, e, n] = self.s.bbox.map(|v| f64::from(v) / 1e7);
+        let inside = (w..=e).contains(&lon) && (s..=n).contains(&lat);
+        Ok(Hit {
+            kind: HitKind::Point,
+            class: 0,
+            name: lonlat_text(lon, lat),
+            also: None,
+            context: if inside {
+                self.place("", None, &self.s.admin.chain(p)?)
+            } else {
+                "Outside this map".into()
+            },
+            p,
+            radius_m: 50.0,
+            approx: false,
+            number_missing: false,
+            postcode: None,
+            units: Vec::new(),
+            entry: None,
+            street: None,
+            score: 100.0,
+            exact: true,
+        })
+    }
+
     fn context(&self, e: &Entry, chain: &[u32]) -> String {
+        self.place(&e.name, e.town, chain)
+    }
+
+    /// The town and state of something called `name`: town `town` of the index if it has
+    /// one, else the one of its areas `chain`.
+    fn place(&self, name: &str, town: Option<u32>, chain: &[u32]) -> String {
         let areas = self.s.admin.areas();
         let mut parts: Vec<&str> = Vec::new();
-        let town = e
-            .town
+        let town = town
             .and_then(|t| self.s.index.town(t))
             .filter(|t| !t.is_empty())
             .or_else(|| {
                 chain
                     .iter()
                     .map(|&a| &areas[a as usize])
-                    .find(|a| (7..=10).contains(&a.level) && a.name != e.name)
+                    .find(|a| (7..=10).contains(&a.level) && a.name != name)
                     .map(|a| a.name.as_str())
             });
-        if let Some(t) = town.filter(|t| *t != e.name) {
+        if let Some(t) = town.filter(|t| *t != name) {
             parts.push(t);
         }
         let mut state = None;
         for &a in chain {
             let area = &areas[a as usize];
-            if area.level == 4 && area.name != e.name {
+            if area.level == 4 && area.name != name {
                 state = Some(area.name.as_str());
             }
         }
@@ -85,7 +119,7 @@ impl Run<'_> {
                 if let Some(c) = chain
                     .iter()
                     .map(|&a| &areas[a as usize])
-                    .find(|a| a.level == 2 && a.name != e.name)
+                    .find(|a| a.level == 2 && a.name != name)
                 {
                     parts.push(&c.name);
                 }
@@ -118,6 +152,7 @@ impl Run<'_> {
             kind: HitKind::Entry(e.kind),
             class: e.class,
             name: shown_name(e),
+            also: c.also.and_then(|i| e.alts.get(i)).cloned(),
             context: self.context(e, &c.chain),
             p: e.p,
             // A street's needs its record: left to the hits shown (`Search::find`).

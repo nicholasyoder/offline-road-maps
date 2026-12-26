@@ -1046,6 +1046,7 @@ fn query_set_on_the_test_pack() {
             .unwrap();
         let kind = |h: &crate::find::Hit| match h.kind {
             HitKind::Address => "address".to_owned(),
+            HitKind::Point => "point".to_owned(),
             HitKind::Entry(k) => format!("{k:?}").to_lowercase(),
         };
         let set = include_str!("../tests/search/fixture.tsv");
@@ -1096,6 +1097,22 @@ fn query_set_on_the_test_pack() {
                 "{q}, not typing"
             );
         }
+        // Coordinates are the place itself, at every level.
+        let mut session = s.start(&Request::new("39.96000° N, 83.00000° W"));
+        for d in 0..crate::find::Session::LEVELS {
+            let hits = session.level(d).unwrap().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].kind, HitKind::Point);
+            assert_eq!(hits[0].name, "39.96000° N, 83.00000° W");
+            assert_eq!(hits[0].p, crate::geo::project(39.96, -83.0));
+        }
+        // A hit found by another name says so; one found by its own does not.
+        assert_eq!(first("OH 3").title(), "Main Street (OH 3)");
+        assert_eq!(first("Main Street").also, None);
+        // The postal code outweighs the town, and its addresses come first.
+        let right = first("103 Main St, Far Town 43215");
+        assert_eq!(right.name, "103 Main Street");
+        assert_eq!(right.postcode.as_deref(), Some("43215"));
         // Near the view: a street in Columbus with the view there, the limit kept.
         let near = Request {
             near: Some(at(2_900.0, 1_100.0)),

@@ -59,6 +59,7 @@ impl Icons {
     pub fn of(&self, hit: &Hit) -> &'static str {
         match hit.kind {
             HitKind::Address => "🏠",
+            HitKind::Point => "📍",
             HitKind::Entry(k) => self.of_entry(k, hit.class),
         }
     }
@@ -73,6 +74,18 @@ impl Icons {
             Kind::Poi => class(&self.pois, "📍"),
             Kind::Feature => class(&self.labels, "🌲"),
         }
+    }
+}
+
+/// The most units of an address listed on its row.
+const MAX_UNITS: usize = 5;
+
+/// "unit 4", "units 1, 2, 3", or "62 units: 100, 101, …" for a building with many.
+fn units_text(units: &[String]) -> String {
+    match units.len() {
+        1 => format!("unit {}", units[0]),
+        n if n <= MAX_UNITS => format!("units {}", units.join(", ")),
+        n => format!("{n} units: {}, …", units[..MAX_UNITS].join(", ")),
     }
 }
 
@@ -112,10 +125,10 @@ pub(super) fn row(
                 };
             }
             if !h.units.is_empty() {
-                context += &format!(" · units {}", h.units.join(", "));
+                context += &format!(" · {}", units_text(&h.units));
             }
             let d = distance_text(geo::distance_m(cam.center, geo::to_unit(h.p)), units);
-            (icons.of(h), h.name.clone(), tag, context, d)
+            (icons.of(h), h.title(), tag, context, d)
         }
     };
     let height = if context.is_empty() { 26.0 } else { 38.0 };
@@ -233,7 +246,7 @@ pub fn draw_marker(painter: &egui::Painter, origin: Pos2, cam: &Camera, hit: &Hi
     }
     let (head, r) = draw_pin(painter, tip, PIN, None);
 
-    let mut lines = vec![(hit.name.clone(), FontId::proportional(13.5), ink())];
+    let mut lines = vec![(hit.title(), FontId::proportional(13.5), ink())];
     let mut context = hit.context.clone();
     if let Some(pc) = &hit.postcode {
         context = if context.is_empty() {
@@ -275,5 +288,18 @@ pub fn draw_marker(painter: &egui::Painter, origin: Pos2, cam: &Camera, hit: &Hi
         let gh = g.size().y;
         painter.galley(Pos2::new(rect.left() + pad.x, y), g, c);
         y += gh;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_building_lists_a_few_units() {
+        let units = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(units_text(&units(1)), "unit 1");
+        assert_eq!(units_text(&units(5)), "units 1, 2, 3, 4, 5");
+        assert_eq!(units_text(&units(62)), "62 units: 1, 2, 3, 4, 5, …");
     }
 }

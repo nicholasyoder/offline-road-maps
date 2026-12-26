@@ -4,6 +4,7 @@
 use std::io;
 use std::rc::Rc;
 
+use super::readings::SOFT_WORDS;
 use super::{Locality, QTok, Reading, Run, Scored};
 use crate::fuzzy;
 use crate::geo::{self, P};
@@ -30,6 +31,9 @@ fn quality(q: &QTok, t: &str, fuzzy: bool) -> f64 {
     {
         // A longer completion is a little less likely.
         return PREFIX - 0.002 * (t.len() - p.len()).min(20) as f64;
+    }
+    if q.begins.contains(&t) {
+        return PREFIX;
     }
     if fuzzy || q.fuzzy {
         let max = fuzzy::allowed(q.text.len().min(t.len()));
@@ -86,6 +90,26 @@ pub(super) fn match_name<N: AsRef<[String]>>(
     Some((if total > 0.0 { got / total } else { 1.0 }, extras))
 }
 
+/// Which of the entry's other names (`names[1..]`) to show with its own: when words of the
+/// query are not in its own name, the one with the most of them.
+fn also_named(qs: &[QTok], names: &[Vec<String>], fuzzy: bool) -> Option<usize> {
+    let (own, others) = names.split_first()?;
+    let best = |q: &QTok, n: &[String]| n.iter().map(|t| quality(q, t, fuzzy)).fold(0.0, f64::max);
+    // Soft words ("city", "and") may be missing from any name.
+    let missing: Vec<&QTok> = qs
+        .iter()
+        .filter(|q| !SOFT_WORDS.contains(&q.text.as_str()) && best(q, own) == 0.0)
+        .collect();
+    let mut found: Option<(usize, f64)> = None;
+    for (i, n) in others.iter().enumerate() {
+        let got: f64 = missing.iter().map(|q| q.weight * best(q, n)).sum();
+        if got > found.map_or(0.0, |f| f.1) {
+            found = Some((i, got));
+        }
+    }
+    found.map(|f| f.0)
+}
+
 fn bbox_inside(b: &[u32; 4], p: P) -> bool {
     b[0] <= p[0] && p[0] <= b[2] && b[1] <= p[1] && p[1] <= b[3]
 }
@@ -98,6 +122,11 @@ pub(super) fn place_radius_m(importance: u8) -> f64 {
         100.. => 4_000.0,
         _ => 2_000.0,
     }
+}
+
+/// Whether `p` is in the surroundings of the postal code of locality `pc`.
+pub(super) fn in_code(pc: &Locality, p: P) -> bool {
+    geo::dist_m(pc.p, p) <= pc.radius_m
 }
 
 /// Among names that match the query whole, places and areas first: "Mount Vernon" is the
@@ -227,7 +256,9 @@ impl Run<'_> {
                 });
                 if named >= 0.89 {
                     loc_q = named;
-                } else if inside {
+                } else if inside || postcode.is_some_and(|pc| in_code(pc, e.p)) {
+                    // The code says where as well as the town does: the post office takes
+                    // "Columbus" for Bexley 43209.
                     loc_q = 0.8;
                 } else {
                     continue;
@@ -255,12 +286,13 @@ impl Run<'_> {
                 .fold(0.0, f64::max);
             score += 10.0 * to_town;
             if let Some(pc) = postcode
-                && geo::dist_m(pc.p, e.p) > pc.radius_m
+                && !in_code(pc, e.p)
             {
                 score -= 10.0;
             }
             out.push(Scored {
                 id,
+                also: also_named(&r.name, &names, self.fuzzy),
                 entry: e,
                 chain,
                 score,
@@ -281,10 +313,23 @@ mod tests {
         QTok {
             text: t.into(),
             prefix: None,
+            begins: Vec::new(),
             generic: is_generic(t),
             weight: if is_generic(t) { GENERIC_WEIGHT } else { 1.0 },
             fuzzy: false,
         }
+    }
+
+    #[test]
+    fn says_which_other_name_was_found() {
+        let names = ["Kelly Road", "CR 12", "Old Mill Road"].map(search_tokens);
+        let also = |qs: &[QTok]| also_named(qs, &names, false);
+        assert_eq!(also(&[q("kelly"), q("road")]), None);
+        assert_eq!(also(&[q("cr"), q("12")]), Some(0));
+        assert_eq!(also(&[q("kelly"), q("12")]), Some(0));
+        assert_eq!(also(&[q("mill"), q("road")]), Some(1));
+        assert_eq!(also(&[q("elm")]), None);
+        assert_eq!(also_named(&[q("elm")], &names[..1], false), None);
     }
 
     #[test]

@@ -273,6 +273,7 @@ fn hit(name: &str, w: [f64; 2], street: Option<u32>) -> Hit {
         kind: HitKind::Address,
         class: 0,
         name: name.into(),
+        also: None,
         context: "Columbus, Ohio".into(),
         p: geo::from_unit(w),
         radius_m: 50.0,

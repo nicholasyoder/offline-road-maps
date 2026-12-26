@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::io;
 use std::rc::Rc;
 
+use crate::coords;
 use crate::geo::P;
 use crate::normalize::search_tokens;
 use crate::query::{self, Number, Parsed, Word};
@@ -69,6 +70,8 @@ impl<'a> Request<'a> {
 pub enum HitKind {
     /// A house number on a street, or an unattached address point.
     Address,
+    /// Coordinates typed or pasted.
+    Point,
     Entry(Kind),
 }
 
@@ -80,6 +83,9 @@ pub struct Hit {
     pub class: u16,
     /// As shown: "123 Main Street", "Springfield".
     pub name: String,
+    /// The other name or route number the query found it by, when `name` lacks words of the
+    /// query: "County Road 12" finds Kelly Road.
+    pub also: Option<String>,
     /// Where it is: "Springfield, Illinois".
     pub context: String,
     pub p: P,
@@ -99,6 +105,16 @@ pub struct Hit {
     pub exact: bool,
 }
 
+impl Hit {
+    /// The name with the one it was found by: "Kelly Road (CR 12)".
+    pub fn title(&self) -> String {
+        match &self.also {
+            Some(a) => format!("{} ({a})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 /// A token of the query.
 #[derive(Clone, Debug)]
 struct QTok {
@@ -108,6 +124,9 @@ struct QTok {
     /// It may be missing from a name: a street type, direction or article, or a word
     /// like "and", "city" or "Jr".
     generic: bool,
+    /// Street types it may be the beginning of an abbreviation of, when it is being typed
+    /// ("blv" is "boulevard").
+    begins: Vec<&'static str>,
     /// What it weighs in the name match: 1, or less for a word that may be missing.
     weight: f64,
     /// Match it within edits: it is in no entry or in very few, so likely a typo.
@@ -130,8 +149,6 @@ struct Reading {
     number: Option<Number>,
     name: Vec<QTok>,
     loc: Vec<QTok>,
-    /// The words of `loc`, joined, as a cache key.
-    loc_text: String,
     state: Option<u32>,
     /// The words read as the state.
     state_words: Vec<Word>,
@@ -141,6 +158,8 @@ struct Reading {
 struct Scored {
     id: u32,
     entry: Rc<Entry>,
+    /// Which of the entry's other names to show ([`Hit::also`]).
+    also: Option<usize>,
     chain: Vec<u32>,
     score: f64,
     exact: bool,
@@ -233,7 +252,15 @@ impl Search {
     pub fn start(&self, req: &Request) -> Session<'_> {
         Session {
             parsed: query::parse(req.text, req.prefix),
-            split: query::split_routes(req.text).map(|t| query::parse(&t, req.prefix)),
+            others: [
+                query::split_routes(req.text),
+                query::other_meaning(req.text),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|t| query::parse(&t, req.prefix))
+            .collect(),
+            point: coords::parse(req.text),
             prefix: req.prefix,
             run: Run {
                 s: self,
@@ -268,8 +295,10 @@ impl Search {
 /// read. A session holds `Rc`s, so it stays on the thread that started it.
 pub struct Session<'a> {
     parsed: Parsed,
-    /// The query with "US23" read as "US 23", searched beside it.
-    split: Option<Parsed>,
+    /// The query read other ways, searched beside it: "US23" as "US 23", "Pt" as "Port".
+    others: Vec<Parsed>,
+    /// The query is this latitude and longitude, and nothing is searched.
+    point: Option<(f64, f64)>,
     prefix: bool,
     run: Run<'a>,
     /// Every hit found so far, before duplicates are removed.
@@ -307,6 +336,11 @@ impl Session<'_> {
     /// Runs level `d` (below [`Self::LEVELS`]) and gives the best hits of every level run
     /// so far, or `None` if it was stopped.
     pub fn level(&mut self, d: usize) -> io::Result<Option<Vec<Hit>>> {
+        if let Some((lat, lon)) = self.point {
+            self.hits = vec![self.run.point_hit(lat, lon)?];
+            self.done = Some(d.max(self.done.unwrap_or(0)));
+            return self.best().map(Some);
+        }
         if self.parsed.words.is_empty() && self.parsed.lead.is_empty() {
             self.done = Some(d.max(self.done.unwrap_or(0)));
             return Ok(Some(Vec::new()));
@@ -324,10 +358,10 @@ impl Session<'_> {
     /// The hits of one level: the exact pass, then within edits and without the words
     /// being typed when it calls for them.
     fn passes(&mut self) -> io::Result<Vec<Hit>> {
-        let (run, parsed, split) = (&mut self.run, &self.parsed, &self.split);
+        let (run, parsed, others) = (&mut self.run, &self.parsed, &self.others);
         let all = |run: &mut Run| -> io::Result<Vec<Hit>> {
             let mut hits = run.all(parsed)?;
-            if let Some(p) = split {
+            for p in others {
                 hits.extend(run.all(p)?);
             }
             Ok(hits)

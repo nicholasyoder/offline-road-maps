@@ -465,6 +465,8 @@ pub struct Search {
     pub streets: Streets,
     pub addresses: Option<Addresses>,
     pub grid: Grid,
+    /// The pack's box: west, south, east, north, in units of 1e-7 degree.
+    pub bbox: [i32; 4],
     /// The names and codes of states, provinces and countries, folded, with their area:
     /// made on the first query (`find`).
     pub(crate) states: std::sync::OnceLock<Vec<(String, u32)>>,
@@ -485,6 +487,7 @@ impl Search {
         ) else {
             return Ok(None);
         };
+        let bbox = pack.info.bbox;
         let addresses = Addresses::open(pack)?;
         Ok(Some(Self {
             index,
@@ -492,6 +495,7 @@ impl Search {
             streets,
             addresses,
             grid,
+            bbox,
             states: std::sync::OnceLock::new(),
         }))
     }

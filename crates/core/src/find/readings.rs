@@ -4,7 +4,9 @@ use std::io;
 
 use super::candidates::MAX_LOCALITIES;
 use super::{Hit, HitKind, QTok, Reading, Run, Scored};
-use crate::normalize::{is_generic, search_tokens, tokens, typed_token};
+use crate::normalize::{
+    abbreviated_types, begun_ordinal, is_generic, search_tokens, tokens, typed_token,
+};
 use crate::query::{Number, Parsed, Word};
 use crate::search::Search;
 
@@ -36,7 +38,7 @@ const TOWN_WORDS: &[&str] = &[
 ];
 /// Words any name may leave out: "Quebec City", "Rock and Roll Boulevard" ("Rock & Roll"),
 /// "Dr Martin Luther King Jr Drive".
-const SOFT_WORDS: &[&str] = &["and", "et", "city", "dr", "doctor", "junior"];
+pub(super) const SOFT_WORDS: &[&str] = &["and", "et", "city", "dr", "doctor", "junior"];
 /// The weights of a street type, direction or article, and of a soft word, against 1.
 pub(super) const GENERIC_WEIGHT: f64 = 0.5;
 const SOFT_WEIGHT: f64 = 0.15;
@@ -124,7 +126,6 @@ impl Run<'_> {
                         number: number.cloned(),
                         name,
                         loc,
-                        loc_text: join(loc_words),
                         state,
                         state_words: all[all.len() - used..].to_vec(),
                     });
@@ -212,7 +213,6 @@ impl Run<'_> {
                     number: None,
                     name: Vec::new(),
                     loc: qtoks(&r.state_words, false),
-                    loc_text: join(&r.state_words),
                     state: None,
                     state_words: Vec::new(),
                 };
@@ -244,12 +244,13 @@ impl Run<'_> {
             match &r.number {
                 Some(n) => {
                     let unit = parsed.unit.as_deref();
-                    let code = parsed.postcode.as_deref();
-                    let mut found = self.addresses(n, unit, code, &cands)?;
+                    let code = parsed.postcode.as_deref().map(|c| (c, postcode.as_ref()));
+                    let town = !r.loc.is_empty();
+                    let mut found = self.addresses(n, unit, code, town, &cands)?;
                     let none = !found.iter().any(|h| h.kind == HitKind::Address);
                     if full && (none || self.b.always) {
                         let cands = wider(self)?;
-                        let more = self.addresses(n, unit, code, &cands)?;
+                        let more = self.addresses(n, unit, code, town, &cands)?;
                         if self.b.always {
                             found.extend(more);
                         } else {
@@ -333,6 +334,7 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
                 },
                 text: t,
                 prefix: None,
+                begins: Vec::new(),
                 fuzzy: false,
             }
         })
@@ -349,10 +351,18 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
         }
     {
         let last = &mut out[i];
+        // "9t" is most likely 9th, whose token is "9".
+        if let Some(n) = begun_ordinal(&raw) {
+            last.text = n.to_owned();
+        }
+        last.begins = abbreviated_types(&raw);
         last.prefix = Some(raw);
         // Being typed, it may become anything: a type word is not yet known to be one.
-        last.generic = false;
-        last.weight = 1.0;
+        // One of the longer soft words in full is it, though ("Quebec City").
+        if last.text.len() < 4 || !SOFT_WORDS.contains(&last.text.as_str()) {
+            last.generic = false;
+            last.weight = 1.0;
+        }
     }
     out
 }
@@ -375,6 +385,9 @@ mod tests {
         assert_eq!(prefix("High S"), one("south", "s"));
         assert_eq!(prefix("McDonald's"), one("mcdonalds", "mcdonalds"));
         assert_eq!(prefix("Twenty First"), one("21", "first"));
+        assert_eq!(prefix("E 9t"), one("9", "9t"));
+        assert_eq!(prefix("W 42n"), one("42", "42n"));
+        assert_eq!(prefix("FR 9N"), one("9n", "9n"));
         assert!(prefix("'").is_empty());
     }
 }

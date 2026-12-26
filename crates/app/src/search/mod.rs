@@ -31,7 +31,7 @@ const FIT_ZOOM: [f64; 2] = [4.0, 17.0];
 /// else zoomed so its radius takes 40% of the shorter side of the window.
 pub fn view_for(hit: &Hit, cam: &camera::Camera) -> (camera::Vec2, f64) {
     let w = geo::to_unit(hit.p);
-    if hit.kind == HitKind::Address {
+    if matches!(hit.kind, HitKind::Address | HitKind::Point) {
         return cam.point_view(w);
     }
     let size = cam.size;
@@ -75,6 +75,7 @@ mod testing {
             kind,
             class: 0,
             name: "x".into(),
+            also: None,
             context: String::new(),
             p: omp_core::geo::project(lat, lon),
             radius_m,
