@@ -21,7 +21,7 @@ use crate::search::{self, SearchUi, Status};
 use crate::side::{self, Action, Page};
 use crate::styles::Entry;
 use crate::theme::{Glyph, glyph_button};
-use crate::trips::{self, Browsed, Named, TripFile, TripsUi};
+use crate::trips::{self, Browsed, Named, SaveAsk, TripFile, TripsUi};
 
 impl App {
     /// The side panel ([`side_panel`]), and what was picked in it.
@@ -99,8 +99,19 @@ impl App {
         self.act(&ctx, o.action);
     }
 
-    /// Opens the trip in `path` in the route page.
+    /// Opens the trip in `path` in the route page, after asking when the one there has
+    /// changes that are not saved.
     fn open_trip(&mut self, path: &Path) {
+        // One that cannot be read is said so before anything is asked.
+        if self.trip.has_unsaved_work() && TripFile::read(path).is_ok() {
+            self.trips.replacing = Some(trips::Replacing::new(path));
+            return;
+        }
+        self.replace_trip(path);
+    }
+
+    /// Opens the trip in `path` in place of the one shown.
+    fn replace_trip(&mut self, path: &Path) {
         let Some(m) = &mut self.map else { return };
         match TripFile::read(path) {
             Ok(file) => {
@@ -118,8 +129,12 @@ impl App {
 
     /// The save window and the file browser, for trips and pushpin sets.
     pub(super) fn trip_windows(&mut self, ctx: &egui::Context) {
+        if let Some(answer) = self.trips.replace_window(ctx, self.trip.named.as_ref()) {
+            self.answer_replace(answer);
+        }
         if let Some(n) = self.trips.save_window(ctx, &self.exe_dir) {
             self.trip.named = Some(n);
+            self.replace_saved();
         }
         if let Some(gone) = self.trips.delete_window(ctx, &mut self.pins)
             && self.trip.named.as_ref().is_some_and(|n| n.path == gone)
@@ -130,6 +145,7 @@ impl App {
         match self.trips.browser_window(ctx) {
             Some(Browsed::Saved(n)) => {
                 self.trip.named = Some(*n);
+                self.replace_saved();
             }
             Some(Browsed::OpenTrip(path)) => self.open_trip(&path),
             Some(Browsed::SavePins(set, path)) => self.pins.save_as(set, path),
@@ -138,6 +154,39 @@ impl App {
         }
         if let Some(kept) = self.pins.take_elsewhere(&self.exe_dir, &self.cfg.pin_sets) {
             self.cfg.pin_sets = kept;
+        }
+        self.trips.forget_replacing();
+    }
+
+    /// What was answered about the unsaved changes, before opening another trip.
+    fn answer_replace(&mut self, answer: trips::Answer) {
+        let Some(r) = &mut self.trips.replacing else {
+            return;
+        };
+        match answer {
+            trips::Answer::Save => {
+                r.saving = true;
+                let pack = self.map.as_ref().map(|m| pack_label(&m.opened));
+                let file = self.trip.to_file(&pack.unwrap_or_default());
+                // Saved at once, or once the save window it opens has done so.
+                if let Some(n) = (self.trips).save(SaveAsk::Save, file, self.trip.named.as_ref()) {
+                    self.trip.named = Some(n);
+                    self.replace_saved();
+                }
+            }
+            trips::Answer::Discard => {
+                if let Some(r) = self.trips.replacing.take() {
+                    self.replace_trip(&r.path);
+                }
+            }
+            trips::Answer::Cancel => self.trips.replacing = None,
+        }
+    }
+
+    /// The trip shown was saved: opens the one that waited for it.
+    fn replace_saved(&mut self) {
+        if let Some(r) = self.trips.replacing.take_if(|r| r.saving) {
+            self.replace_trip(&r.path);
         }
     }
 
@@ -175,7 +224,7 @@ impl App {
 }
 
 /// "Ohio, built 2026-10-28": the pack a trip is saved on, for its file.
-fn pack_label(opened: &Opened) -> String {
+pub(super) fn pack_label(opened: &Opened) -> String {
     let info = &opened.reader.pack().info;
     format!("{}, built {}", info.name, packs::date(info.build_time))
 }

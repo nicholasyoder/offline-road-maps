@@ -38,8 +38,10 @@ use crate::pool::Pool;
 use crate::printui::{self, PrintUi};
 use crate::render::{self, Frame, MapCallback, Renderer};
 use crate::routing::{Bands, Place, RouteDraw, RouteUi, StopAction, TripDoc};
+use crate::saver::Saver;
 use crate::scale::Units;
 use crate::search::{self, SearchUi};
+use crate::session::Session;
 use crate::side::Page;
 use crate::style::{self, Style, StyleFile};
 use crate::styles::{self, Entry};
@@ -179,6 +181,10 @@ pub struct App {
     /// The config as last saved.
     saved: Config,
     last_save: Instant,
+    /// Writes the config and the session, off the UI thread.
+    saver: Saver,
+    /// Keeps the trip for the next start; not in the bench.
+    session: Option<Session>,
     cursor: Option<[f64; 2]>,
     adapter: String,
     device: Option<wgpu::Device>,
@@ -261,6 +267,7 @@ impl App {
         if s.bench.is_some() {
             eprintln!("adapter: {adapter}");
         }
+        crate::crash::set_gpu(&adapter);
         if let Some(rs) = rs {
             let r = Renderer::new(&rs.device, rs.target_format, s.msaa);
             rs.renderer.write().callback_resources.insert(r);
@@ -270,8 +277,20 @@ impl App {
             Some(_) => PinsUi::empty(s.exe_dir.join(pins::DIR)),
             None => PinsUi::load(&s.exe_dir, &cfg.pin_sets),
         };
+        let mut trip = TripDoc::new(cfg.schedule.clone());
+        let session = s.bench.is_none().then(|| {
+            let dir = s.config.path.parent().unwrap_or(Path::new("."));
+            let seed = s.config.seed.as_deref().and_then(Path::parent);
+            let (mut session, note) = Session::start(dir, seed, &s.exe_dir, &mut trip);
+            notices.extend(note);
+            session.watch();
+            session
+        });
+        let ctx = cc.egui_ctx.clone();
         let mut app = Self {
-            trip: TripDoc::new(cfg.schedule.clone()),
+            trip,
+            session,
+            saver: Saver::start(move || ctx.request_repaint()),
             trips: TripsUi::new(&s.exe_dir),
             pins,
             print: PrintUi::new(&s.exe_dir),
@@ -479,15 +498,30 @@ impl App {
             return;
         }
         self.update_view();
-        if let Err(e) = self.cfg_loc.save(&self.cfg) {
-            let note = format!("Could not save {}: {e}", self.cfg_loc.path.display());
+        match crate::files::to_bytes(&self.cfg) {
+            Ok(b) => self.saver.save(self.cfg_loc.path.clone(), b),
+            Err(e) => eprintln!("config: {e}"),
+        }
+        self.saved = self.cfg.clone();
+        self.last_save = Instant::now();
+    }
+
+    /// Says which files could not be saved, and has the trip kept for the next start.
+    fn keep_session(&mut self, ctx: &egui::Context) {
+        for (path, e) in self.saver.failed() {
+            let note = format!("Could not save {}: {e}", path.display());
             // Tried again at each change: said once, not in a window that grows.
             if !self.notices.contains(&note) {
                 self.notices.push(note);
             }
         }
-        self.saved = self.cfg.clone();
-        self.last_save = Instant::now();
+        if let Some(s) = &mut self.session {
+            let pack = self.map.as_ref().map(|m| panel::pack_label(&m.opened));
+            let wait = s.keep(&self.trip, &pack.unwrap_or_default(), &self.saver);
+            if let Some(wait) = wait {
+                ctx.request_repaint_after(wait);
+            }
+        }
     }
 
     /// Saves a changed config (view, pack, toggles, units) once the map has been still for
@@ -1018,12 +1052,22 @@ impl eframe::App for App {
             p.end_frame();
         }
         self.maybe_save(&ctx);
+        self.keep_session(&ctx);
     }
 
     fn on_exit(&mut self) {
-        self.print.stop();
         self.pins.flush();
         self.save_config();
+        if let Some(s) = &mut self.session {
+            let pack = self.map.as_ref().map(|m| panel::pack_label(&m.opened));
+            s.write(&self.trip, &pack.unwrap_or_default(), &self.saver);
+            s.settle();
+        }
+        self.print.stop();
+        self.saver.finish();
+        for (path, e) in self.saver.failed() {
+            eprintln!("could not save {}: {e}", path.display());
+        }
     }
 }
 

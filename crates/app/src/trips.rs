@@ -123,7 +123,13 @@ pub enum StopKind {
 impl TripFile {
     /// Reads a trip file, refusing one from a newer version of the app.
     pub fn read(path: &Path) -> Result<Self, String> {
-        let mut t: Self = files::read(path)?;
+        files::read::<Self>(path)?.checked(path)
+    }
+
+    /// The trip as read from `path`, its values brought into range; refused when it is from a
+    /// newer version of the app.
+    pub fn checked(self, path: &Path) -> Result<Self, String> {
+        let mut t = self;
         if t.version > VERSION {
             return Err(format!(
                 "{}: saved by a newer version of the app (trip format {})",
@@ -203,6 +209,30 @@ struct SaveWindow {
     elsewhere: bool,
 }
 
+/// A trip whose *Open* waits for what becomes of the unsaved changes of the one shown.
+pub struct Replacing {
+    pub path: PathBuf,
+    /// *Save* was chosen: it opens once the trip shown is saved.
+    pub saving: bool,
+}
+
+impl Replacing {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            saving: false,
+        }
+    }
+}
+
+/// What to do with the unsaved changes of the trip shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Save,
+    Discard,
+    Cancel,
+}
+
 /// What the browser was opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Browsing {
@@ -224,6 +254,8 @@ pub struct TripsUi {
     pub renaming: Option<(PathBuf, String)>,
     /// The trip (file and name) whose Delete was clicked, asked about in a window.
     pub deleting: Option<(PathBuf, String)>,
+    /// A trip to open once the unsaved changes of the one shown are dealt with.
+    pub replacing: Option<Replacing>,
     /// What went wrong last, shown on the Trips page.
     pub error: Option<String>,
     /// What the page drew last frame, for the tests to click on.
@@ -266,6 +298,7 @@ impl TripsUi {
             browser: None,
             renaming: None,
             deleting: None,
+            replacing: None,
             error: None,
             targets: Vec::new(),
         }
@@ -673,6 +706,48 @@ impl TripsUi {
                 self.deleting = Some((t.path.clone(), t.name.clone()));
             }
         });
+    }
+
+    /// The window that asks about the unsaved changes of the trip shown (`named`, if it is a
+    /// saved one) before another is opened over it. Returns the answer.
+    pub fn replace_window(&mut self, ctx: &egui::Context, named: Option<&Named>) -> Option<Answer> {
+        let r = self.replacing.as_ref().filter(|r| !r.saving)?;
+        let now = match named {
+            Some(n) => format!("“{}” has unsaved changes.", n.name),
+            None => "The route shown is not saved as a trip.".into(),
+        };
+        let text = format!("{now} Save it before opening “{}”?", files::stem(&r.path));
+        let mut rects = [egui::Rect::NOTHING; 3];
+        let labels = ["Save", "Don't save", "Cancel"];
+        let answer = dialog::ask(
+            ctx,
+            "replace-trip",
+            "Save the trip?",
+            &text,
+            &labels,
+            &mut rects,
+        );
+        for (id, r) in ["replace-save", "replace-discard", "replace-cancel"]
+            .into_iter()
+            .zip(rects)
+        {
+            self.targets.retain(|t| t.0 != id);
+            self.targets.push((id.into(), r));
+        }
+        Some(match answer? {
+            0 => Answer::Save,
+            1 => Answer::Discard,
+            _ => Answer::Cancel,
+        })
+    }
+
+    /// Lets go of a trip that waited for one to be saved whose saving was given up.
+    pub fn forget_replacing(&mut self) {
+        let saving = self.save.is_some()
+            || (self.browser.as_ref()).is_some_and(|b| b.1 == Browsing::SaveTrip);
+        if !saving {
+            self.replacing.take_if(|r| r.saving);
+        }
     }
 
     /// The window that asks before a trip, or a pushpin set, is deleted, and does it on
@@ -1095,5 +1170,55 @@ pub(crate) mod tests {
         let n2 = ui.save(SaveAsk::Save, t2.clone(), Some(&n)).expect("saved");
         assert_eq!(n2.path, n.path);
         assert_eq!(TripFile::read(&n.path).unwrap(), t2);
+    }
+
+    #[test]
+    fn unsaved_changes_are_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = TripsUi::new(dir.path());
+        ui.replacing = Some(Replacing::new(Path::new("trips/Other.toml")));
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        let frame = |ui: &mut TripsUi, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut answer = None;
+            let mut out = ctx.run_ui(raw, |u| answer = ui.replace_window(u.ctx(), None));
+            out.textures_delta.clear();
+            answer
+        };
+        for (id, want) in [
+            ("replace-save", Answer::Save),
+            ("replace-discard", Answer::Discard),
+            ("replace-cancel", Answer::Cancel),
+        ] {
+            for _ in 0..3 {
+                assert_eq!(frame(&mut ui, Vec::new()), None);
+            }
+            let at = ui.targets.iter().find(|t| t.0 == id).unwrap().1.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut ui, vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(frame(&mut ui, vec![button(true)]), None);
+            assert_eq!(frame(&mut ui, vec![button(false)]), Some(want));
+        }
+        // Save was chosen, and the save window it opened is given up: nothing waits any more.
+        ui.replacing.as_mut().unwrap().saving = true;
+        assert!(ui.save(SaveAsk::Save, sample(), None).is_none());
+        ui.forget_replacing();
+        assert!(ui.replacing.is_some());
+        ui.save = None;
+        ui.forget_replacing();
+        assert!(ui.replacing.is_none());
     }
 }

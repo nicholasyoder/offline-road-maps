@@ -19,6 +19,7 @@ mod bench;
 mod cache;
 mod camera;
 mod config;
+mod crash;
 mod dialog;
 mod files;
 mod here;
@@ -40,8 +41,10 @@ mod printer;
 mod printui;
 mod render;
 mod routing;
+mod saver;
 mod scale;
 mod search;
+mod session;
 mod shapes;
 mod side;
 mod snapshot;
@@ -232,6 +235,7 @@ fn main() -> ExitCode {
         };
     }
     let config = config::Location::find(&exe_dir);
+    crash::install(config.path.with_file_name(crash::NAME));
     let (cfg, cfg_note) = config.load();
 
     // --pack, else maps/ next to the executable, else the pack used last.
@@ -390,6 +394,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
+            crash::note(&e.to_string(), "the window", "main");
             ExitCode::FAILURE
         }
     }

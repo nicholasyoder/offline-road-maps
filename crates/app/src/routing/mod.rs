@@ -438,6 +438,8 @@ pub struct RouteUi {
     revision: u64,
     /// Legs whose saved route was not found again.
     lost: Vec<usize>,
+    /// The next route shown leaves the view as it is: the view kept from last time.
+    pub keep_view: bool,
 }
 
 /// What is known of the route's schedule.
@@ -512,6 +514,7 @@ impl RouteUi {
             wanted: Vec::new(),
             revision: next_revision(),
             lost: Vec::new(),
+            keep_view: false,
         }
     }
 
@@ -895,6 +898,7 @@ impl RouteUi {
     /// destination.
     pub fn reroute(&mut self, doc: &mut TripDoc) {
         self.revised();
+        self.keep_view = false;
         self.optimizing = None;
         self.reordered = None;
         self.wanted.clear();
@@ -1030,7 +1034,8 @@ impl RouteUi {
                     // The stops off the road too, at the ends of their connectors.
                     let bounds =
                         fit_bounds(std::iter::once(line).chain(self.overlays.iter().map(|o| &o.1)));
-                    fit = (!line.is_empty() && !in_view(cam, bounds))
+                    let keep = std::mem::take(&mut self.keep_view);
+                    fit = (!keep && !line.is_empty() && !in_view(cam, bounds))
                         .then(|| view_for(bounds, cam.size));
                     self.route = Some(routed);
                     self.error = None;

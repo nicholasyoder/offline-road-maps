@@ -67,6 +67,8 @@ impl App {
             true => Page::Route,
             false => Page::default(),
         };
+        // The view kept from last time stays where it is.
+        routing.keep_view = !fit;
         self.map = Some(MapState {
             opened,
             style,

@@ -269,7 +269,7 @@ README.txt                 for the person who gets the stick
 linux/                     the Linux program, and an example menu entry
 maps/north-america/        the map and its SHA256SUMS
 licenses/                  this program's and every dependency's licences
-config.toml, trips/, pins/ made by the program on first use, on the stick
+config.toml, session.toml, session.lock, trips/, pins/ made by the program on first use, on the stick
 ```
 
 The version in `README.txt` is the one in `Cargo.toml` (`workspace.package.version`).

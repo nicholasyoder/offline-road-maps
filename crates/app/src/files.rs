@@ -83,8 +83,24 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
 /// Writes `value` as TOML through a temporary file, so a crash mid-write leaves the old file,
 /// making the folder if need be.
 pub fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    write_bytes(path, &to_bytes(value)?)
+}
+
+/// `value` as a TOML file holds it.
+pub fn to_bytes<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let text = toml::to_string(value).map_err(io::Error::other)?;
-    write_bytes(path, text.as_bytes())
+    Ok(text.into_bytes())
+}
+
+/// Renames a file that could not be read to `<name>.bad`, so it is not written over. Returns
+/// what became of it, for the user: "It was kept as …".
+pub fn set_aside(path: &Path) -> String {
+    let mut bad = path.as_os_str().to_os_string();
+    bad.push(".bad");
+    match std::fs::rename(path, &bad) {
+        Ok(()) => format!("(it is kept as {})", PathBuf::from(bad).display()),
+        Err(e) => format!("(it could not be kept: {e})"),
+    }
 }
 
 /// Writes `bytes` to `path` through a temporary file next to it, flushed to the disk before

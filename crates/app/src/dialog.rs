@@ -103,17 +103,32 @@ pub fn confirm(
     yes: &str,
     buttons: &mut [Rect; 2],
 ) -> Option<bool> {
+    let mut at = [Rect::NOTHING; 2];
+    let answer = ask(ctx, "confirm", title, text, &[yes, "Cancel"], &mut at);
+    *buttons = [at[1], at[0]];
+    answer.map(|i| i == 0)
+}
+
+/// [`confirm`] with any number of answers, side by side, in the window `id`: returns the one clicked. Enter is the
+/// first; the last is *Cancel*, and closing the window or Escape. `rects` gets where each was
+/// drawn.
+pub fn ask(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    text: &str,
+    answers: &[&str],
+    rects: &mut [Rect],
+) -> Option<usize> {
     let mut answer = None;
     // Enter on the button that asked is still down in the first pass (and in the unseen one
     // that finds the size): it is not the answer.
-    let key = egui::ViewportId::from_hash_of("confirm")
-        .0
-        .with("dialog-size");
+    let key = egui::ViewportId::from_hash_of(id).0.with("dialog-size");
     let pass = ctx.cumulative_pass_nr();
     let asked = ctx
         .data(|d| d.get_temp::<Seen>(key))
         .is_some_and(|s| s.pass < pass && s.pass + 1 >= pass);
-    let closed = show(ctx, "confirm", title, Size::Fit(340.0), |ui| {
+    let closed = show(ctx, id, title, Size::Fit(340.0), |ui| {
         // Room round the text, so a window made taller than its content keeps it centred.
         ui.add_space(10.0);
         ui.vertical_centered(|ui| ui.label(text));
@@ -124,20 +139,23 @@ pub fn confirm(
             let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE));
             galley.size().x + 2.0 * ui.spacing().button_padding.x
         };
-        let both = width(ui, yes) + width(ui, "Cancel") + ui.spacing().item_spacing.x;
+        let gaps = answers.len().saturating_sub(1) as f32 * ui.spacing().item_spacing.x;
+        let all = answers.iter().map(|a| width(ui, a)).sum::<f32>() + gaps;
         ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - both) / 2.0).max(0.0));
-            let ok = ui.button(yes);
-            let cancel = ui.button("Cancel");
-            *buttons = [cancel.rect, ok.rect];
-            if cancel.clicked() {
-                answer = Some(false);
-            } else if ok.clicked() || (asked && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                answer = Some(true);
+            ui.add_space(((ui.available_width() - all) / 2.0).max(0.0));
+            let mut clicked = None;
+            for (i, (label, rect)) in answers.iter().zip(rects.iter_mut()).enumerate() {
+                let r = ui.button(*label);
+                *rect = r.rect;
+                if r.clicked() {
+                    clicked = Some(i);
+                }
             }
+            let enter = asked && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            answer = answer.or(clicked).or(enter.then_some(0));
         });
     });
-    answer.or(closed.then_some(false))
+    answer.or(closed.then(|| answers.len().saturating_sub(1)))
 }
 
 /// The margins round the content, both sides, as a size.

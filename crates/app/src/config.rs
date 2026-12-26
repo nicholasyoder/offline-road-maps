@@ -457,16 +457,11 @@ impl Location {
                 (cfg, Some(note))
             }
             Err(e) => {
-                let mut bad = path.as_os_str().to_os_string();
-                bad.push(".bad");
-                let kept = match std::fs::rename(path, &bad) {
-                    Ok(()) => format!("kept as {}", PathBuf::from(bad).display()),
-                    Err(e) => format!("could not be kept ({e})"),
-                };
                 let note = format!(
-                    "{} could not be read ({}) and {kept}; starting with the default settings.",
+                    "{} could not be read: {} {}. Starting with the default settings.",
                     path.display(),
-                    e.message()
+                    e.message(),
+                    crate::files::set_aside(path)
                 );
                 (Config::default(), Some(note))
             }
@@ -474,6 +469,7 @@ impl Location {
     }
 
     /// Writes through a temporary file, so a crash mid-write leaves the old config.
+    #[cfg(test)]
     pub fn save(&self, cfg: &Config) -> io::Result<()> {
         crate::files::write(&self.path, cfg)
     }

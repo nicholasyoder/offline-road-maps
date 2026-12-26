@@ -53,7 +53,7 @@ impl TripDoc {
 
     /// The same trip to the user: all but its file, and the streets that routing fills in by
     /// itself. (`==` compares those too.)
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn same(&self, other: &Self) -> bool {
         let stop = |(a, x): &(StopAction, &Place), (b, y): &(StopAction, &Place)| {
             a == b && x.p == y.p && x.name == y.name && x.stay == y.stay

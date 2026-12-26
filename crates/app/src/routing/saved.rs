@@ -73,8 +73,22 @@ impl TripDoc {
         }
     }
 
+    /// Becomes the trip of `file` as the last session left it: with the `start` and the
+    /// `destination` it had, and the saved trip it belongs to.
+    pub fn restore(
+        &mut self,
+        file: &TripFile,
+        named: Option<Named>,
+        start: bool,
+        destination: bool,
+    ) {
+        self.set_file(file, named);
+        let places = self.places();
+        self.put_stops(places, start, destination);
+    }
+
     /// Becomes the trip of `file`; `named` is its file.
-    pub(super) fn set_file(&mut self, file: &TripFile, named: Named) {
+    pub(super) fn set_file(&mut self, file: &TripFile, named: Option<Named>) {
         let mut places = Vec::new();
         let mut wanted = Vec::new();
         let mut via = None;
@@ -118,7 +132,7 @@ impl TripDoc {
         let n = places.len();
         self.put_stops(places, n >= 1, n >= 2);
         self.set_routes(wanted);
-        self.named = Some(named);
+        self.named = named;
     }
 
     /// The trip has changes since it was saved or opened, or was never saved.
@@ -129,10 +143,18 @@ impl TripDoc {
     }
 }
 
+impl TripDoc {
+    /// Opening another trip would lose something: a trip that could be saved and is not. (A
+    /// lone stop cannot be saved, and is soon set again.)
+    pub fn has_unsaved_work(&self) -> bool {
+        self.from.is_some() && self.to.is_some() && self.unsaved()
+    }
+}
+
 impl RouteUi {
     /// Puts the trip of `file` in the page and asks for its route; `named` is its file.
     pub fn open_file(&mut self, doc: &mut TripDoc, file: &TripFile, named: Named) {
-        doc.set_file(file, named);
+        doc.set_file(file, Some(named));
         self.show(doc);
         self.opened = true;
     }
