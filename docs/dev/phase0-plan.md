@@ -30,7 +30,7 @@ If the measured North America total is over **15 GB**, stop and revisit scope (z
 
 Current dev machine: 16 cores, 62 GB RAM, Rust 1.98. Only about 25 GB is free on `/`, so all builder data goes on the data disk. GNU `time` is installed (`/usr/bin/time -v`); `measure` also records its own peak RSS from `/proc/self/status`.
 
-**Work directory:** `$OMP_WORK=/media/nicholas/Data/maps-testing` on `sda1` (about 586 GB free). Stay inside that folder; the rest of the disk holds unrelated data.
+**Work directory:** `$OMP_WORK=/run/media/nicholas/Data/maps-testing` on `sda1` (about 586 GB free). Stay inside that folder; the rest of the disk holds unrelated data.
 - The disk is mounted by udisks, not `/etc/fstab`. If it is missing, run `udisksctl mount -b /dev/sda1`.
 - **It is exFAT.** That has three consequences:
   - **No sparse files.** A dense node-location index (0.3, strategy 1) is about 8 bytes × max node ID. Node IDs are global, so that is roughly 100 GB of real disk even for Ohio, and it must be zero-filled. Run the dense variant for Ohio on ext4 (`/`), where holes stay free. For North America, either accept about 100 GB of physical writes on exFAT (record the time) or skip the variant if the needed-nodes-only strategy has already won.

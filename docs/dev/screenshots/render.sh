@@ -9,7 +9,7 @@
 set -eu
 cd "$(dirname "$0")"
 app=../../../target/release/OfflineRoadMaps
-pack=${1:-${OMP_WORK:-/media/nicholas/Data/maps-testing}/packs/north-america}
+pack=${1:-${OMP_WORK:-/run/media/nicholas/Data/maps-testing}/packs/north-america}
 
 shot() { # name lat,lon zoom
     "$app" --render --pack "$pack" --center "$2" --zoom "$3" --size 1000x700 "$1.png"
