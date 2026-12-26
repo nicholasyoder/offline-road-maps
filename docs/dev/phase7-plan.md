@@ -11,7 +11,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | 7.3 Undo | In progress |
 | 7.4 Compass directions that match the signs | **Done** 2026-12-26, `9c932cd` |
 | 7.5 One way to load tiles | In progress |
-| 7.6 Files, printing and idle use | In progress |
+| 7.6 Files, printing and idle use | **Done** 2026-12-26, `f50f691` (saving off the UI thread comes with 7.2) |
 | 7.7 Search tests, then search | In progress |
 | 7.8 Tests and CI | **Done** 2026-12-26, `ab2bd15..4fb3653` |
 
@@ -28,6 +28,19 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 - [ ] Plan a trip along US 33 northwest of Columbus, and one on the I-270 ring. A direction shown with a road ("US 33 West") matches the "toward" text of the same step.
 - [ ] US routes and three-digit Interstates show a direction only where the step's sign gives one; otherwise the bare number. State and provincial routes now show one when signed ("SR 315 South").
 - [ ] The same wording is in the printed directions and the schedule.
+
+### Two copies, printing, pushpin sets, theme (7.6)
+
+- [ ] Open the app twice on the same folder. Add a pushpin in A, then one in the same set in B: both are kept. B shows A's pin once B saves; A shows B's after its next change to that set or a restart.
+- [ ] Edit the same pin differently in both: it is there twice, once each way. Delete a pin in one: it stays deleted.
+- [ ] Delete a set that the other copy has changed: the app says so and shows the changes first. Deleting again works.
+- [ ] Close the window while printing or saving a PDF: it offers *Wait, then close*, *Cancel printing and close* and *Keep the app open*. After cancelling there is no print job and no `.part` file. Try a real printer, and Windows.
+- [ ] Trips page, Pushpins: *Open…* a set from another folder and restart: it is still listed. Expanded, it has a new *Close set* button, which takes it off the list and leaves the file.
+- [ ] Remove that set's file or stick and restart: "The set … is not there now", with a *Forget* button.
+- [ ] *Save elsewhere…* onto another open set's file is refused with a message, which goes after the next action that works.
+- [ ] With the theme "As the system", change the desktop's theme: the app follows within about 3 s when it has the keyboard, else as soon as you return to it.
+- [ ] Start from a locked stick on a computer without settings of its own: the stick's map, view and settings are used.
+- [ ] Print page with a route: change the stops, times or alternative, and the preview still updates.
 
 ### Labels and styles (7.8)
 
@@ -48,6 +61,13 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 >
 > - The rule holds for every route number. A sign with both ways gives none, except a one- or two-digit Interstate whose odd/even direction is one of them. "N" and "Northbound" become "North"; French stays as signed.
 > - Left: with no sign on the step, the odd/even rule can still be wrong; where a sign was there to compare, it would have differed 27 times in 1,630. A complete answer needs directions from the OSM route relations (a format change).
+
+### 7.6 Files, printing and idle use
+
+> **Done 2026-12-26** (`f50f691`). Before a pin set is written, its file is read again and what another copy changed is merged in (added pins kept, deleted ones gone, a pin edited in both kept twice, as pins have no IDs). A file that cannot be read any more is not overwritten. Closing while printing asks; tried under Xvfb with a fake `lp`: waiting sent the whole job, cancelling closed the app in about 2 s with nothing queued. `gdbus` never ran with a fixed theme, and only while the window had the keyboard with "As the system". The print page compares a revision number instead of copying the route.
+>
+> - Not tested: GL, Windows, a real printer.
+> - Open: `config.toml` is last writer wins, so a set opened in one copy can drop off the remembered list. Two saves within a few milliseconds can still overwrite each other. After *Save elsewhere…* from a locked stick, the next start lists both sets. Cancelling after the last page went to `lp` is too late.
 
 ### 7.8 Tests and CI
 
