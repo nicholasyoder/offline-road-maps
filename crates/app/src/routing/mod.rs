@@ -998,7 +998,11 @@ impl RouteUi {
                     continue;
                 };
                 match order {
-                    Ok(order) => self.put_order(before, &sent, order, &a.routed),
+                    Ok(order) => {
+                        // As asked: the boxes may have been changed since.
+                        let round = a.request.optimize.is_some_and(|e| e.round_trip);
+                        self.put_order(before, &sent, order, round, &a.routed);
+                    }
                     // The route shown stays, and what its legs were looking for.
                     Err(e) => {
                         self.reordered = Some(Reordered::Failed(e.clone()));
@@ -1268,10 +1272,11 @@ impl RouteUi {
         before: Before,
         sent: &[Place],
         order: &[usize],
+        round_trip: bool,
         routed: &Result<Routed, String>,
     ) {
         let mut places: Vec<Place> = order.iter().map(|&i| sent[i].clone()).collect();
-        if self.ends.round_trip {
+        if round_trip {
             places.push(places[0].clone());
         }
         let same = places.len() == before.places.len()

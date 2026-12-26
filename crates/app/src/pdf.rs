@@ -119,10 +119,10 @@ impl<W: Write> Pdf<W> {
             )
             .as_bytes(),
         )?;
-        let title = escape(&self.title);
+        let title = text_string(&self.title);
         self.begin(3)?;
         self.put(
-            format!("<< /Title ({title}) /Producer (Offline Road Maps) >>\nendobj\n").as_bytes(),
+            format!("<< /Title {title} /Producer (Offline Road Maps) >>\nendobj\n").as_bytes(),
         )?;
         let xref_at = self.written;
         let total = self.offsets.len() + 1;
@@ -145,17 +145,22 @@ fn num(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// A PDF string's text with its parentheses and backslashes escaped; characters beyond
-/// ASCII are left out, as the info dictionary is plain.
-fn escape(s: &str) -> String {
-    s.chars()
-        .filter(char::is_ascii)
+/// `s` as a PDF text string: in parentheses, with those and backslashes escaped, or with
+/// characters beyond ASCII ("Montréal"), as UTF-16 in hexadecimal.
+fn text_string(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).collect();
+    if !s.is_ascii() {
+        let hex: String = s.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        return format!("<FEFF{hex}>");
+    }
+    let escaped: String = s
+        .chars()
         .flat_map(|c| match c {
             '(' | ')' | '\\' => vec!['\\', c],
-            c if c.is_ascii_control() => Vec::new(),
             c => vec![c],
         })
-        .collect()
+        .collect();
+    format!("({escaped})")
 }
 
 /// A zlib stream built up from pieces, as `compress_to_vec_zlib` makes it from one.
@@ -359,6 +364,12 @@ mod tests {
         assert!(text.contains("/MediaBox [0 0 595.276 841.89]"));
         assert!(text.contains("/Count 2"));
         assert!(text.contains("/Title (Route \\(to\\) X)"));
+    }
+
+    #[test]
+    fn titles_keep_their_accents() {
+        assert_eq!(text_string("a (b) \\"), "(a \\(b\\) \\\\)");
+        assert_eq!(text_string("Qué"), "<FEFF0051007500E9>");
     }
 
     #[test]

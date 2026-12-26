@@ -1101,7 +1101,10 @@ impl PrintUi {
         if self.kind == Kind::Directions
             && let Some(d) = inputs.routing.directions_doc("", inputs.units)
         {
-            (d.steps.len(), &d.totals, d.notes.len()).hash(&mut h);
+            (d.steps.len(), &d.totals, d.notes.len(), &d.notices).hash(&mut h);
+            for (_, name) in &d.stops {
+                name.hash(&mut h);
+            }
             d.step_times
                 .iter()
                 .map(|t| t.as_ref().map(|t| t.text.clone()))
@@ -1127,12 +1130,20 @@ enum Sink {
     Spool(printer::Spool),
 }
 
+/// Where the PDF for `path` is written until it is whole: a file already there is replaced only
+/// then, so cancelling leaves it.
+fn part_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    path.with_file_name(name)
+}
+
 impl Sink {
     fn new(output: Output, title: &str, ctx: &egui::Context) -> Result<Self, String> {
         Ok(match output {
             Output::Preview => Self::Collect(ctx.clone(), Vec::new()),
             Output::Pdf(path) => {
-                let file = std::fs::File::create(&path)
+                let file = std::fs::File::create(part_of(&path))
                     .map_err(|e| files::save_error(path.parent().unwrap_or(Path::new(".")), &e))?;
                 let title = if title.is_empty() {
                     "Offline Road Maps"
@@ -1176,6 +1187,7 @@ impl Sink {
                 w.into_inner()
                     .map_err(|e| format!("{}: {e}", path.display()))?
                     .sync_all()
+                    .and_then(|()| std::fs::rename(part_of(&path), &path))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 Ok((Vec::new(), format!("Saved {}.", path.display())))
             }
@@ -1349,7 +1361,7 @@ impl WorkerState {
         if finished.is_err()
             && let Some(path) = pdf
         {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(part_of(&path));
         }
         let (pages, said) = finished?;
         if !said.is_empty() {
@@ -1367,6 +1379,28 @@ impl WorkerState {
 mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton};
+
+    #[test]
+    fn a_pdf_replaces_the_old_file_only_when_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Trip.pdf");
+        std::fs::write(&path, "old").unwrap();
+        let ctx = egui::Context::default();
+        let sink = || Sink::new(Output::Pdf(path.clone()), "Trip", &ctx).unwrap();
+        drop(sink());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let mut whole = sink();
+        whole
+            .add(Printed {
+                rgb: vec![255; 12],
+                size: [2, 2],
+                size_pt: [612.0, 792.0],
+            })
+            .unwrap();
+        whole.finish().unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+        assert!(!part_of(&path).exists());
+    }
 
     /// The print page's rectangle on a 1000 x 800 map at (0, 0), driven by pointer events.
     struct Rig {

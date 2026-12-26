@@ -448,6 +448,23 @@ pub struct Upload {
     pub sdf: Arc<GlyphSdf>,
 }
 
+/// The uploads still to be made, in order, shared by the [`Atlas`] and the frames laid out
+/// with it: whichever frame is drawn next makes them all. A frame that is never drawn (egui
+/// lays a frame out twice when a widget asks for it, and draws the second) loses none.
+#[derive(Clone, Default)]
+pub struct Uploads(Arc<Mutex<Vec<Upload>>>);
+
+impl Uploads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Upload>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes them, to copy into the texture.
+    pub fn take(&self) -> Vec<Upload> {
+        std::mem::take(&mut *self.lock())
+    }
+}
+
 /// The glyphs on the GPU: shelves of glyph fields, packed as labels first use them. When it
 /// is full it starts over on the next frame, and the glyphs that frame needs are added again.
 pub struct Atlas {
@@ -458,7 +475,7 @@ pub struct Atlas {
     /// Shelves: top, height, and the x where the next glyph goes.
     shelves: Vec<[u32; 3]>,
     full: bool,
-    uploads: Vec<Upload>,
+    uploads: Uploads,
 }
 
 /// Pixels between glyphs, so filtering never mixes in a neighbour.
@@ -472,13 +489,36 @@ impl Default for Atlas {
 
 impl Atlas {
     pub fn new(size: u32) -> Self {
-        Self {
+        let a = Self {
             size,
             slots: foldhash::HashMap::default(),
             shelves: Vec::new(),
             full: false,
-            uploads: Vec::new(),
-        }
+            uploads: Uploads::default(),
+        };
+        a.blank();
+        a
+    }
+
+    /// Clears the texture before anything else is copied into it: it may hold an earlier
+    /// atlas's glyphs (one that filled up, or the last style's), and what is left of them
+    /// between the new ones would show as specks at the new glyphs' edges.
+    fn blank(&self) {
+        let side = self.size as u16;
+        let mut up = self.uploads.lock();
+        up.clear();
+        up.push(Upload {
+            x: 0,
+            y: 0,
+            sdf: Arc::new(GlyphSdf {
+                w: side,
+                h: side,
+                left: 0.0,
+                top: 0.0,
+                em: SDF_EM,
+                data: vec![0; self.size as usize * self.size as usize],
+            }),
+        });
     }
 
     /// Starts over if the atlas filled up in the last frame.
@@ -487,6 +527,7 @@ impl Atlas {
             self.slots.clear();
             self.shelves.clear();
             self.full = false;
+            self.blank();
         }
     }
 
@@ -559,7 +600,7 @@ impl Atlas {
             em: sdf.em,
         };
         s[2] += w;
-        self.uploads.push(Upload {
+        self.uploads.lock().push(Upload {
             x: u32::from(slot.x),
             y: u32::from(slot.y),
             sdf,
@@ -567,9 +608,9 @@ impl Atlas {
         Some(slot)
     }
 
-    /// The glyphs packed since the last call, for the GPU.
-    pub fn take_uploads(&mut self) -> Vec<Upload> {
-        std::mem::take(&mut self.uploads)
+    /// The glyphs still to be copied to the GPU, for the frame that uses them.
+    pub fn take_uploads(&self) -> Uploads {
+        self.uploads.clone()
     }
 }
 
@@ -628,9 +669,13 @@ mod tests {
         let s1 = a.glyph(Font::Regular, ids[1]).unwrap().unwrap();
         let apart = |a: Slot, b: Slot| a.x + a.w <= b.x || a.y + a.h <= b.y;
         assert!(apart(s0, s1), "{s0:?} {s1:?}");
-        assert_eq!(a.take_uploads().len(), 2);
+        // The blank texture, then the two glyphs. A frame that is not drawn loses none.
+        drop(a.take_uploads());
+        let up = a.take_uploads().take();
+        assert_eq!(up.len(), 3);
+        assert_eq!((up[0].sdf.w, up[0].sdf.h), (256, 256));
         assert_eq!(a.glyph(Font::Regular, ids[0]), Some(Some(s0)));
-        assert!(a.take_uploads().is_empty());
+        assert!(a.take_uploads().take().is_empty());
         // Fill it: some glyph does not fit, then the next frame starts over.
         let mut n = 0;
         while a.glyph(Font::Bold, n).is_some() {
@@ -640,5 +685,8 @@ mod tests {
         a.begin_frame();
         assert_eq!(a.len(), 0);
         assert!(a.glyph(Font::Regular, ids[0]).unwrap().is_some());
+        // The old glyphs are cleared from the texture first.
+        let up = a.take_uploads().take();
+        assert_eq!((up.len(), up[0].sdf.w, up[1].sdf.w), (2, 256, s0.w));
     }
 }

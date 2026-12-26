@@ -25,6 +25,8 @@ use crate::theme::{Glyph, accent, approx, icon_button, ink, row, weak};
 pub const DIR: &str = "trips";
 /// The file format's version: a newer one is refused.
 pub const VERSION: u32 = 1;
+/// The most minutes a stop can be given, as on the route page.
+const MAX_STAY_MIN: f64 = 24.0 * 60.0;
 
 /// A trip as its file holds it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -121,13 +123,22 @@ pub enum StopKind {
 impl TripFile {
     /// Reads a trip file, refusing one from a newer version of the app.
     pub fn read(path: &Path) -> Result<Self, String> {
-        let t: Self = files::read(path)?;
+        let mut t: Self = files::read(path)?;
         if t.version > VERSION {
             return Err(format!(
                 "{}: saved by a newer version of the app (trip format {})",
                 path.display(),
                 t.version
             ));
+        }
+        // As config.toml's: a file edited by hand cannot hang the schedule (audit R6).
+        t.schedule.settings.clamp();
+        for s in &mut t.stops {
+            s.minutes = if s.minutes.is_finite() {
+                s.minutes.clamp(0.0, MAX_STAY_MIN)
+            } else {
+                0.0
+            };
         }
         Ok(t)
     }
@@ -1020,6 +1031,15 @@ pub(crate) mod tests {
         assert_eq!(t.optimize, Optimize::default());
         assert_eq!(t.schedule.mode, TimesMode::Off);
         assert_eq!(t.stops[0].kind, StopKind::Stop);
+        // Values no control allows are brought into range.
+        let bad = "version = 1\n[schedule]\nmax_drive_h = 0.0\nbreak_min = -5.0\n\
+                   [[stop]]\nlat = 40.0\nlon = -83.0\nminutes = 1e300\n\
+                   [[stop]]\nlat = 40.0\nlon = -83.0\nminutes = nan\n";
+        std::fs::write(&path, bad).unwrap();
+        let t = TripFile::read(&path).unwrap();
+        let s = &t.schedule.settings;
+        assert_eq!((s.max_drive_h, s.break_min), (1.0, 5.0));
+        assert_eq!((t.stops[0].minutes, t.stops[1].minutes), (1440.0, 0.0));
         // A newer format is refused.
         std::fs::write(&path, "version = 2\n").unwrap();
         assert!(TripFile::read(&path).unwrap_err().contains("newer"));

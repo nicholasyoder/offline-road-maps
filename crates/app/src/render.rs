@@ -35,18 +35,20 @@ use crate::pins::{self, PinDraw, PinInstance};
 use crate::pool::{Alloc, Kind, Pool};
 use crate::routing::{Look, RouteDraw, RouteSegment};
 use crate::style::{FILL_PASSES, LINE_PASSES, MAX_PAINTS, PASSES, Pass, ROUTE_PAINTS, Rgba, Style};
-use crate::text::{ATLAS, Upload};
+use crate::text::{ATLAS, Uploads};
 use crate::tiles::TileId;
 
 /// MSAA sample count, for the window (eframe's `multisampling`) and `--render`, unless
 /// `config.toml` or `--msaa` turn it off.
 pub const MSAA: u32 = 4;
 
-/// The sample count to use for a requested one: 1, 2 or [`MSAA`]. (2 needs the GPU to
-/// support it; the Settings window says so.)
+/// The sample count to use for a requested one: 1 or [`MSAA`]. wgpu takes 2 only on a device
+/// made with `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`, which neither the window's nor
+/// [`headless_device`]'s is: making a pipeline with 2 ends the app, whatever the GPU, and with
+/// 2 kept in the config it would never start again.
 pub fn samples(requested: Option<u32>) -> u32 {
     match requested {
-        Some(n @ (1 | 2)) => n,
+        Some(1) => 1,
         _ => MSAA,
     }
 }
@@ -120,8 +122,8 @@ pub struct Frame {
     pub glyphs: Vec<GlyphInstance>,
     /// The pushpins, drawn over the labels.
     pub pins: Option<PinDraw>,
-    /// Glyphs new to the atlas.
-    pub atlas: Vec<Upload>,
+    /// Glyphs new to the atlas since a frame was last drawn.
+    pub atlas: Uploads,
 }
 
 /// One label glyph, as `text.wgsl` draws it.
@@ -319,7 +321,7 @@ pub fn layout(
         route: None,
         glyphs: Vec::new(),
         pins: None,
-        atlas: Vec::new(),
+        atlas: Uploads::default(),
     }
 }
 
@@ -725,7 +727,7 @@ impl Renderer {
             self.written_paints.clear();
             self.written_paints.extend_from_slice(paints);
         }
-        for u in &frame.atlas {
+        for u in frame.atlas.take() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.atlas,
@@ -1111,11 +1113,11 @@ pub fn draw_offscreen_rows(
     Ok(())
 }
 
-/// Reads back `texture` (`size` pixels, [`OFFSCREEN_FORMAT`]) after the commands in `enc`
-/// the mapped buffer, so a page-sized copy of the image is never made (step 4.11). With
-/// `band` rows or more at a time, the copy-out is in bands too, so the buffer is a band's
-/// (step 5.11); `0` reads it whole.
-/// the mapped buffer, so a page-sized copy of the image is never made (step 4.11).
+/// Reads back `texture` (`[w, h]` pixels, [`OFFSCREEN_FORMAT`]) after the commands in `enc`
+/// and `extra`, handing each row (`y` and its RGBA bytes) to `rows` straight from the mapped
+/// buffer, so a page-sized copy of the image is never made (step 4.11). With `band` above 0
+/// the copy-out is in bands of that many rows, so the buffer is a band's (step 5.11); `0`
+/// reads it whole.
 pub fn read_texture_rows(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     enc: wgpu::CommandEncoder,
@@ -1196,4 +1198,15 @@ pub fn read_texture_rows(
         y0 += n;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the counts every wgpu device takes, whatever an older config asks for.
+    #[test]
+    fn samples_are_ones_every_device_takes() {
+        assert_eq!([None, Some(1), Some(2), Some(4)].map(samples), [4, 1, 4, 4]);
+    }
 }

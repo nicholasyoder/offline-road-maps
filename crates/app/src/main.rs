@@ -354,9 +354,12 @@ fn main() -> ExitCode {
 
     if bench.is_none() {
         let w = &cfg.window;
-        options.viewport = options.viewport.with_inner_size(w.size);
+        // Kept in points of the UI size chosen, which egui is only given once the window is
+        // there (App::new): until then a point is the system's.
+        let zoom = cfg.display.ui_size as f32;
+        options.viewport = options.viewport.with_inner_size(w.size.map(|v| v * zoom));
         if let Some(p) = w.pos {
-            options.viewport = options.viewport.with_position(p);
+            options.viewport = options.viewport.with_position(p.map(|v| v * zoom));
         }
         if w.maximized {
             options.viewport = options.viewport.with_maximized(true);

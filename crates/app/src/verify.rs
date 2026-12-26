@@ -30,7 +30,7 @@ pub fn section_name(id: &str) -> &'static str {
         "TIDX" | "TDIC" | "TDAT" => "the map drawing",
         "SCHM" => "the layer names",
         "META" => "the map's details",
-        "SGRD" | "SSTR" | "SGEO" | "SADM" | "SAPL" => "the search by name",
+        id if id.starts_with('S') => "the search by name",
         id if id.starts_with('A') => "the addresses",
         id if id.starts_with('R') => "the routing",
         "TZON" => "the time zones",
@@ -169,6 +169,10 @@ mod tests {
             "the routing and the map drawing"
         );
         assert_eq!(super::damaged_parts(&["XXXX".into()]), "a part of the map");
+        for id in ["SENT", "STWN", "SFST", "SPST", "SGRD"] {
+            assert_eq!(super::section_name(id), "the search by name");
+        }
+        assert_eq!(super::section_name("SCHM"), "the layer names");
     }
 
     use super::*;

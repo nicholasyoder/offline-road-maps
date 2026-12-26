@@ -223,6 +223,8 @@ impl Drop for Worker {
     /// slow stick, may take a while, and the thread holds its own handle on the pack.
     fn drop(&mut self) {
         self.shared.slot.lock().unwrap().quit = true;
+        // Stops a level running: it may go on for seconds on a slow stick.
+        self.shared.generation.fetch_add(1, Ordering::Relaxed);
         self.shared.ready.notify_all();
     }
 }
@@ -496,6 +498,7 @@ fn serve<E: Engine>(
             }
         };
         let level = last;
+        let failed = hits.is_err();
         if hits.is_ok() {
             *next = (*next).max(last + 1);
         }
@@ -515,6 +518,10 @@ fn serve<E: Engine>(
             level,
             more,
         };
+        // Enter on the same text tries again, with a new session.
+        if failed {
+            current = None;
+        }
         if tx.send(answer).is_err() {
             return;
         }

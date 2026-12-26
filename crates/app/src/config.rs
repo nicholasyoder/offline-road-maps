@@ -208,7 +208,6 @@ impl Config {
     /// written by another version, cannot hang or break the app (audit R6).
     pub fn clamp(&mut self) {
         let (d, m) = (Display::default(), Movement::default());
-        let s = Schedule::default();
         self.display.ui_size = within(self.display.ui_size, &Display::UI_SIZE, d.ui_size);
         self.display.label_size =
             within(self.display.label_size, &Display::LABEL_SIZE, d.label_size);
@@ -220,10 +219,7 @@ impl Config {
         if !matches!(self.msaa, None | Some(1 | 2 | 4)) {
             self.msaa = None;
         }
-        let sc = &mut self.schedule;
-        sc.max_drive_h = within(sc.max_drive_h, &(1.0..=24.0), s.max_drive_h);
-        sc.break_every_h = within(sc.break_every_h, &(0.5..=12.0), s.break_every_h);
-        sc.break_min = within(sc.break_min, &(5.0..=240.0), s.break_min);
+        self.schedule.clamp();
         self.print.copies = self.print.copies.clamp(1, 99);
         let w = &mut self.window;
         let ok = |v: f32| v.is_finite();
@@ -347,6 +343,17 @@ impl Default for Schedule {
     }
 }
 
+impl Schedule {
+    /// The numbers brought into the ranges the route page allows, from `config.toml` and from
+    /// a trip's file.
+    pub fn clamp(&mut self) {
+        let d = Self::default();
+        self.max_drive_h = within(self.max_drive_h, &(1.0..=24.0), d.max_drive_h);
+        self.break_every_h = within(self.break_every_h, &(0.5..=12.0), d.break_every_h);
+        self.break_min = within(self.break_min, &(5.0..=240.0), d.break_min);
+    }
+}
+
 /// The side panel (phase 3 step 3.8): open or closed, and its width in points.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -414,8 +421,10 @@ impl Location {
     /// that does not read is dropped and the rest kept; a file that is not TOML at all is
     /// renamed `config.toml.bad`, not overwritten, and the app starts with the defaults.
     pub fn load(&self) -> (Config, Option<String>) {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(s) => s,
+        // Bytes that are not text (a stick pulled out mid-write) read as damaged TOML, so the
+        // file is kept like any other damaged one, not written over.
+        let text = match std::fs::read(&self.path) {
+            Ok(b) => String::from_utf8(b).unwrap_or_else(|_| "\u{0}".into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Config::default(), None),
             Err(e) => {
                 let note = format!("{}: {e}", self.path.display());
@@ -483,10 +492,14 @@ fn os_config_dir() -> Option<PathBuf> {
     base.map(|b| b.join(APP_DIR))
 }
 
-/// `pack` as stored: relative to `exe_dir` when it is inside it.
+/// `pack` as stored: relative to `exe_dir` when it is inside it, and then with `/` between its
+/// parts, which Windows reads too, so a stick used on both finds it on either.
 pub fn store_path(pack: &Path, exe_dir: &Path) -> PathBuf {
-    pack.strip_prefix(exe_dir)
-        .map_or_else(|_| pack.to_path_buf(), Path::to_path_buf)
+    let Ok(inside) = pack.strip_prefix(exe_dir) else {
+        return pack.to_path_buf();
+    };
+    let parts: Option<Vec<&str>> = inside.iter().map(|p| p.to_str()).collect();
+    parts.map_or_else(|| inside.to_path_buf(), |p| p.join("/").into())
 }
 
 /// A stored pack path made usable again.
@@ -581,6 +594,15 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("config.toml.bad")).unwrap(),
             "view = ["
+        );
+        // Not even text.
+        std::fs::write(&path, b"view\xff\xfe").unwrap();
+        let (cfg, note) = Location::find(dir.path()).load();
+        assert_eq!(cfg, Config::default());
+        assert!(note.unwrap().contains("config.toml.bad"));
+        assert_eq!(
+            std::fs::read(dir.path().join("config.toml.bad")).unwrap(),
+            b"view\xff\xfe"
         );
     }
 

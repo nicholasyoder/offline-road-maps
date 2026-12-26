@@ -450,6 +450,12 @@ impl App {
         if self.bench.is_some() {
             return;
         }
+        // The first frame's sizes were taken before egui was given the UI size: they are in
+        // other points than the saved ones.
+        if self.frames.is_empty() && self.cfg.display.ui_size != 1.0 {
+            ctx.request_repaint();
+            return;
+        }
         let (inner, outer, monitor, maximized, minimized) = ctx.input(|i| {
             let v = i.viewport();
             (
@@ -497,10 +503,11 @@ impl App {
         }
         self.update_view();
         if let Err(e) = self.cfg_loc.save(&self.cfg) {
-            self.notices.push(format!(
-                "Could not save {}: {e}",
-                self.cfg_loc.path.display()
-            ));
+            let note = format!("Could not save {}: {e}", self.cfg_loc.path.display());
+            // Tried again at each change: said once, not in a window that grows.
+            if !self.notices.contains(&note) {
+                self.notices.push(note);
+            }
         }
         self.saved = self.cfg.clone();
         self.last_save = Instant::now();
@@ -1044,6 +1051,13 @@ impl eframe::App for App {
 
         self.bench_open_print(&ctx);
         let mut close_print = false;
+        // The route page keeps the schedule up to date only while it is shown: a route picked
+        // on the map since would print without its times.
+        if let Some(m) = &mut self.map
+            && m.page == Page::Print
+        {
+            m.routing.refresh_times();
+        }
         if let Some(m) = &self.map
             && m.page == Page::Print
         {

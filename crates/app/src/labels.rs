@@ -316,7 +316,8 @@ pub struct Placed {
     pub labels: usize,
     pub shields: usize,
     pub candidates: usize,
-    /// Some labels are still fading in: draw another frame.
+    /// Some labels are still fading in, or were left out as the atlas filled up: draw
+    /// another frame.
     pub fading: bool,
 }
 
@@ -415,6 +416,7 @@ impl Placer {
         now: Option<Instant>,
     ) -> Placed {
         self.atlas.begin_frame();
+        let started_over = self.atlas.len() == 0;
         let fade = match (now, self.last) {
             (Some(n), Some(l)) => n.saturating_duration_since(l).as_secs_f32() / FADE,
             (Some(_), None) => 0.0,
@@ -645,6 +647,9 @@ impl Placer {
                 &mut out.glyphs,
             ) {
                 out.glyphs.truncate(start);
+                // The atlas is full: the next frame starts it over and draws what this one
+                // left out, unless one frame needs more than a whole atlas.
+                out.fading |= !started_over;
                 continue;
             }
             for b in &self.boxes {

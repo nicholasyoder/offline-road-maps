@@ -322,7 +322,10 @@ fn optimize_stop_order() {
     assert!(u.r.ends.round_trip);
     u.frame(Vec::new());
     u.click(Target::Optimize);
+    // The box cleared while it runs changes the next one, not this one.
+    u.r.ends.round_trip = false;
     let req = u.optimized(Ok(&[0, 3, 1, 2]));
+    u.r.ends.round_trip = true;
     assert!(req.optimize.unwrap().round_trip);
     assert_eq!(u.names(), "dacbd");
     assert_eq!(u.r.route.as_ref().unwrap().trip.snaps.len(), 5);

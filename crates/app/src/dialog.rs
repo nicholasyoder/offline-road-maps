@@ -104,6 +104,15 @@ pub fn confirm(
     buttons: &mut [Rect; 2],
 ) -> Option<bool> {
     let mut answer = None;
+    // Enter on the button that asked is still down in the first pass (and in the unseen one
+    // that finds the size): it is not the answer.
+    let key = egui::ViewportId::from_hash_of("confirm")
+        .0
+        .with("dialog-size");
+    let pass = ctx.cumulative_pass_nr();
+    let asked = ctx
+        .data(|d| d.get_temp::<Seen>(key))
+        .is_some_and(|s| s.pass < pass && s.pass + 1 >= pass);
     let closed = show(ctx, "confirm", title, Size::Fit(340.0), |ui| {
         // Room round the text, so a window made taller than its content keeps it centred.
         ui.add_space(10.0);
@@ -123,7 +132,7 @@ pub fn confirm(
             *buttons = [cancel.rect, ok.rect];
             if cancel.clicked() {
                 answer = Some(false);
-            } else if ok.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            } else if ok.clicked() || (asked && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                 answer = Some(true);
             }
         });
@@ -167,5 +176,39 @@ fn follow(ctx: &egui::Context, key: egui::Id, want: Vec2) {
         ctx.data_mut(|d| d.insert_temp(key, seen));
         // The builder is made in the parent's frame, which draws this window's too.
         ctx.request_repaint_of(ctx.parent_viewport_id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_that_asked_does_not_answer() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(true);
+        let frame = |enter: bool| {
+            let events = enter.then_some(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let input = egui::RawInput {
+                events: events.into_iter().collect(),
+                ..Default::default()
+            };
+            let mut answer = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut at = [Rect::NOTHING; 2];
+                answer = confirm(ui.ctx(), "Delete", "Delete it?", "Delete", &mut at);
+            });
+            out.textures_delta.clear();
+            answer
+        };
+        assert_eq!(frame(true), None);
+        assert_eq!(frame(false), None);
+        assert_eq!(frame(true), Some(true));
     }
 }

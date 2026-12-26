@@ -176,7 +176,7 @@ fn contents(
         ui.horizontal(|ui| {
             ui.label("Anti-aliasing");
             let mut n = render::samples(cfg.msaa);
-            for s in [1, 2, 4] {
+            for s in [1, render::MSAA] {
                 ui.radio_value(
                     &mut n,
                     s,
@@ -191,7 +191,7 @@ fn contents(
         });
         note(
             ui,
-            "Smooths the jagged, stair-stepped edges of roads, outlines and text on the map. Higher looks smoother but takes more of the graphics card's work: choose Off if the map is slow or looks wrong. Not every graphics card can do 2×.",
+            "Smooths the jagged, stair-stepped edges of roads, outlines and text on the map. Takes more of the graphics card's work: choose Off if the map is slow or looks wrong.",
         );
         if render::samples(cfg.msaa) != running_msaa {
             ui.label(

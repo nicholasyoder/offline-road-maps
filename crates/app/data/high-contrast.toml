@@ -1,6 +1,6 @@
 # High contrast: white land, no tints, black and dark grey roads with the widths kept,
 # black labels with white halos. For a plainer, sharper map on screen, and the one to pick
-# before printing in black and white. Compiled into the app; see default.toml for the format.
+# before printing in black and white. Compiled into the app; see style.toml for the format.
 
 version = 1
 name = "High contrast"

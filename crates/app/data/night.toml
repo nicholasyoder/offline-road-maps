@@ -1,5 +1,5 @@
 # Night: dark land and water, roads in muted warm colours with the road hierarchy kept,
-# light labels with dark halos. Compiled into the app; see default.toml for the format.
+# light labels with dark halos. Compiled into the app; see style.toml for the format.
 
 version = 1
 name = "Night"

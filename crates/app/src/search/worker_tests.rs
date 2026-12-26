@@ -235,6 +235,10 @@ fn a_panic_in_the_engine_is_an_error_and_the_worker_goes_on() {
         w.ask(s.ask(text, false, NEAR, 8.0));
         let a = next(&w);
         assert!(a.hits.unwrap_err().contains("crashed"), "{text}");
+        // Enter tries it again, rather than finding nothing.
+        w.ask(s.ask(text, true, NEAR, 8.0));
+        let a = next(&w);
+        assert!(a.hits.unwrap_err().contains("crashed"), "{text}, Enter");
     }
     let here = |id, x| HereQuery {
         id,
@@ -251,4 +255,21 @@ fn a_panic_in_the_engine_is_an_error_and_the_worker_goes_on() {
     assert!(w.here_rx.recv_timeout(WAIT).unwrap().shown.is_ok());
     w.ask(s.ask("Col", false, NEAR, 8.0));
     assert_eq!(names(&next(&w)), ["Col 0"]);
+}
+
+#[test]
+fn dropping_the_worker_stops_a_level() {
+    let (w, log) = serving(Fake {
+        slow: Some(("Col", 1)),
+        ..Fake::default()
+    });
+    w.ask(Session::default().ask("Col", false, NEAR, 8.0));
+    until_run(&log, "Col 1");
+    drop(w);
+    // The thread drops its engine, and with it the log, once the level has stopped.
+    let t = Instant::now();
+    while Arc::strong_count(&log) > 1 {
+        assert!(t.elapsed() < WAIT / 2, "the level never stopped");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }

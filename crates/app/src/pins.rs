@@ -575,6 +575,8 @@ impl PinsUi {
     }
 
     pub fn delete_set(&mut self, i: usize) -> Result<(), String> {
+        // A name or note still being typed is known by its set's place, which will move.
+        self.flush();
         let Some(s) = self.sets.get(i) else {
             return Ok(());
         };
@@ -1074,6 +1076,9 @@ mod tests {
         assert_eq!(ui.sets[0].pins.len(), 1);
         ui.remove(moved);
         ui.rename_set(1, "Lunch").unwrap();
+        // A note typed and not yet saved is, before the set is deleted.
+        ui.pin_mut((0, 0)).unwrap().note = "Closed Mondays".into();
+        ui.pending = Some(0);
         assert_eq!(files::stem(&ui.sets[1].path), "Lunch");
         ui.delete_set(1).unwrap();
         let names: Vec<String> = files::list(&ui.dir)
@@ -1082,6 +1087,9 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["food 2", FIRST_SET]);
+        assert!(ui.pending.is_none());
+        let back = PinsUi::load(dir.path());
+        assert_eq!(back.sets[1].pins[0].note, "Closed Mondays");
     }
 
     #[test]

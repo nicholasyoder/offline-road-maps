@@ -449,8 +449,10 @@ fn serve(
             Job::Route(request) => route(reader, table, request.clone(), &stop, kept, tx),
             Job::Alternatives { id, legs } => match kept.as_ref().filter(|k| k.id == *id) {
                 Some(k) => alternatives(reader, streets, k, legs, &stop, tx, wake),
-                // Not the last route: the UI has a newer one coming.
-                None => Ok(()),
+                // Not the last route. Either the UI has a newer one coming and drops these
+                // answers, or it cancelled an order just as it was sent, and still shows
+                // the route before: without an answer its legs would look for good.
+                None => failed_legs(*id, legs, NOT_KEPT, tx),
             },
         });
         if sent.is_err() {
@@ -494,20 +496,26 @@ fn guarded(
             )
             .map_err(drop)
         }
-        Job::Alternatives { id, legs } => {
-            for &leg in legs {
-                let alts = Alternatives {
-                    id: *id,
-                    leg,
-                    choices: Err(CRASHED.to_string()),
-                    search: Duration::ZERO,
-                    directions: Duration::ZERO,
-                };
-                tx.send(Reply::Alternatives(alts)).map_err(drop)?;
-            }
-            Ok(())
-        }
+        Job::Alternatives { id, legs } => failed_legs(*id, legs, CRASHED, tx),
     }
+}
+
+/// What the UI is told when it asks for alternatives to a route no longer kept.
+const NOT_KEPT: &str = "the route is no longer in memory; change a stop to work it out again";
+
+/// Answers each of `legs` of route `id` with the error `why`. `Err` once the UI is gone.
+fn failed_legs(id: u64, legs: &[usize], why: &str, tx: &Sender<Reply>) -> Result<(), ()> {
+    for &leg in legs {
+        let alts = Alternatives {
+            id,
+            leg,
+            choices: Err(why.to_string()),
+            search: Duration::ZERO,
+            directions: Duration::ZERO,
+        };
+        tx.send(Reply::Alternatives(alts)).map_err(drop)?;
+    }
+    Ok(())
 }
 
 /// Gives each stop of `request` that has a street name but no ID the nearest street of

@@ -106,7 +106,20 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
-        })
+        })?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Flushes the folder of `path`, which holds the names: without it a rename may still be only
+/// in memory when a stick is pulled out. Windows writes removable disks through.
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Renames the file at `path` to `name` in the same folder; refuses to replace another.
@@ -117,7 +130,15 @@ pub fn rename(path: &Path, name: &str) -> io::Result<PathBuf> {
     }
     // A change of case only: the same file on Windows.
     let same = to.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase();
-    if to.exists() && !same {
+    // Where case counts (ext4), both names may be there: the folder lists each as it is.
+    let both = || {
+        let dir = to.parent().and_then(|d| std::fs::read_dir(d).ok());
+        dir.is_some_and(|d| {
+            d.flatten()
+                .any(|e| Some(e.file_name().as_os_str()) == to.file_name())
+        })
+    };
+    if to.exists() && (!same || both()) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("“{}” already exists", stem(&to)),
@@ -461,6 +482,14 @@ mod tests {
         let d = rename(&b, "Lake trip").unwrap();
         assert_eq!(stem(&d), "Lake trip");
         assert!(!b.exists() && d.exists());
+        // A change of case only is a rename, but not onto another file (where case counts).
+        let e = rename(&d, "lake Trip").unwrap();
+        assert_eq!(stem(&e), "lake Trip");
+        std::fs::write(&d, "other").unwrap();
+        if list(dir.path()).unwrap().len() == 4 {
+            assert!(rename(&e, "Lake trip").is_err());
+            assert_eq!(std::fs::read_to_string(&d).unwrap(), "other");
+        }
         assert!(list(&dir.path().join("none")).unwrap().is_empty());
     }
 }
