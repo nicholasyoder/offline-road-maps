@@ -10,7 +10,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | 7.2 Never lose a trip | In progress |
 | 7.3 Undo | In progress |
 | 7.4 Compass directions that match the signs | **Done** 2026-12-26, `9c932cd` |
-| 7.5 One way to load tiles | In progress |
+| 7.5 One way to load tiles | **Done** 2026-12-26, `8a08d48` |
 | 7.6 Files, printing and idle use | **Done** 2026-12-26, `f50f691` (saving off the UI thread comes with 7.2) |
 | 7.7 Search tests, then search | In progress |
 | 7.8 Tests and CI | **Done** 2026-12-26, `ab2bd15..4fb3653` |
@@ -28,6 +28,12 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 - [ ] Plan a trip along US 33 northwest of Columbus, and one on the I-270 ring. A direction shown with a road ("US 33 West") matches the "toward" text of the same step.
 - [ ] US routes and three-digit Interstates show a direction only where the step's sign gives one; otherwise the bare number. State and provincial routes now show one when signed ("SR 315 South").
 - [ ] The same wording is in the printed directions and the schedule.
+
+### Map tiles that fail to read (7.5)
+
+- [ ] With a flaky stick (pull it out and put it back while panning) or a damaged copy of a pack: a tile that cannot be read shows the coarser map, not a grey hole, and sharpens by itself once it reads. It is tried again 3, 10 and 30 s after each failure while in view, then given up.
+- [ ] "Part of the map could not be read" now comes only when the same tile fails twice, about 3 s in. F3 with the outlines marks failed tiles red.
+- [ ] The map should otherwise look and move as before, on the old laptops too.
 
 ### Two copies, printing, pushpin sets, theme (7.6)
 
@@ -61,6 +67,13 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 >
 > - The rule holds for every route number. A sign with both ways gives none, except a one- or two-digit Interstate whose odd/even direction is one of them. "N" and "Northbound" become "North"; French stays as signed.
 > - Left: with no sign on the step, the odd/even rule can still be wrong; where a sign was there to compare, it would have differed 27 times in 1,630. A complete answer needs directions from the OSM route relations (a format change).
+
+### 7.5 One way to load tiles
+
+> **Done 2026-12-26** (`8a08d48`). `crates/app/src/maptiles.rs` holds the loader, cache, plan, fallback, retries and frame layout for the window, `--render`, print and preview. 13 renders and a printed page are byte-identical to before. With read errors injected into the Ohio pack, the old window went grey and stayed grey; the new one shows the coarser map and heals. Idle CPU as before, also with a retry pending. A print tries a failed tile again after 0.2 s and 1 s.
+>
+> - Open: a tile given up stays coarse until it leaves the cache, the style changes or the map is opened again. A print that used a coarser tile does not say so. The ignored GPU test `banded_equals_whole` fails on Ohio, and did before (1,126 of 4,915,200 bytes differ).
+> - Not tested: Windows, the old laptops, a real stick.
 
 ### 7.6 Files, printing and idle use
 
