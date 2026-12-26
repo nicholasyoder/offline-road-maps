@@ -432,8 +432,11 @@ impl Placer {
             let p = cam.world_to_screen(w);
             [(p[0] * ppp64) as f32, (p[1] * ppp64) as f32]
         };
-        let on_screen =
-            |p: [f32; 2]| (0.0..view[0]).contains(&p[0]) && (0.0..view[1]).contains(&p[1]);
+        let on_screen = |b: &[f32; 4]| overlaps(b, &[0.0, 0.0, view[0], view[1]]);
+        // Whether a label at `p` that reaches at most `r` pixels from it can be on screen.
+        let near_screen =
+            |p: [f32; 2], r: f32| on_screen(&[p[0] - r, p[1] - r, p[0] + r, p[1] + r]);
+        let pad = PAD * ppp;
         let round_zoom = (cam.zoom + 0.5).floor();
 
         self.points.clear();
@@ -487,6 +490,14 @@ impl Placer {
                     continue;
                 }
                 let size = size * ppp * self.label_scale.0;
+                // A point label's text may start beside its icon.
+                let reach = match (&l.content, &l.geom) {
+                    (Content::Text(t), Geom::Point(_)) => {
+                        t.width.max(f32::from(t.lines) * LINE_HEIGHT) + ICON
+                    }
+                    _ => half,
+                } * size
+                    + pad;
                 let mut push = |at: [f32; 2], world: [f64; 2], line| {
                     self.candidates.push(Candidate {
                         source: si as u32,
@@ -504,7 +515,7 @@ impl Placer {
                     Geom::Point(p) => {
                         let w = to_world([f32::from(p[0]), f32::from(p[1])]);
                         let at = to_px(w);
-                        if in_square(w) && on_screen(at) {
+                        if in_square(w) && near_screen(at, reach) {
                             push(at, w, None);
                         }
                     }
@@ -549,7 +560,7 @@ impl Placer {
                                 (at[0] - origin[0]) / unit_px,
                                 (at[1] - origin[1]) / unit_px,
                             ]);
-                            if in_square(w) && on_screen(at) {
+                            if in_square(w) && near_screen(at, reach) {
                                 push(at, w, Some((start as u32, end as u32, a)));
                             }
                         }
@@ -558,18 +569,26 @@ impl Placer {
             }
         }
 
-        // Order: priority, a bonus for being shown last frame, then rank; ties broken by
-        // text and place, so the order does not depend on the order of the tiles.
+        // A label whose anchor has left the screen stays while any of it is seen, but none
+        // appears there: a sliver would take the place of a whole label, and a printed page
+        // would have cut names along its edges.
         let same = SAME * ppp64 / world_px;
-        for c in &mut self.candidates {
-            let l = &sources[c.source as usize].labels.labels[c.label as usize];
+        self.candidates.retain_mut(|c| {
+            let key = sources[c.source as usize].labels.labels[c.label as usize].key;
             c.shown = self
                 .shown
-                .get(l.key)
+                .get(key)
                 .find(|s| {
                     (s.at[0] - c.world[0]).abs() < same && (s.at[1] - c.world[1]).abs() < same
                 })
                 .map(|s| s.opacity);
+            c.shown.is_some() || near_screen(c.at, 0.0)
+        });
+
+        // Order: priority, a bonus for being shown last frame, then rank; ties broken by
+        // text and place, so the order does not depend on the order of the tiles.
+        for c in &mut self.candidates {
+            let l = &sources[c.source as usize].labels.labels[c.label as usize];
             let keep = if c.shown.is_some() { KEEP } else { 0.0 };
             c.order = (c.priority as f32 + keep) * 16.0 + l.rank;
         }
@@ -589,7 +608,6 @@ impl Placer {
         };
         self.showing.clear();
         self.lines.clear();
-        let pad = PAD * ppp;
         for c in &self.candidates {
             let l = &sources[c.source as usize].labels.labels[c.label as usize];
             let sym = style.symbols(l.layer, l.class).expect("checked above");
@@ -628,7 +646,7 @@ impl Placer {
                     }
                 }
             };
-            if !placed {
+            if !placed || !self.boxes.iter().any(on_screen) {
                 continue;
             }
             let opacity = match c.shown {
@@ -1220,6 +1238,37 @@ mod tests {
             shown(&fresh).iter().map(|s| s.0).collect::<Vec<_>>(),
             vec![labels.labels[0].key]
         );
+    }
+
+    /// A name is shown until all of it has left the screen, not only its point; a new one
+    /// waits for its point.
+    #[test]
+    fn a_label_stays_until_all_of_it_has_left_the_screen() {
+        let (style, schema) = style();
+        let mut labels = TileLabels::default();
+        labels.labels.push(label(
+            &schema,
+            "places",
+            "town",
+            "Mechanicsburg",
+            0.0,
+            Geom::Point([2048, 2048]),
+        ));
+        for dir in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]] {
+            let mut p = Placer::default();
+            let mut cam = camera();
+            let at = |cam: &mut Camera, p: &mut Placer, d: f64| {
+                cam.pan(dir.map(|v| v * d));
+                place(p, cam, &style, &labels, TILE)
+            };
+            // The point is in the middle, 512 points from every edge.
+            let whole = at(&mut cam, &mut p, 0.0).glyphs.len();
+            assert_eq!(whole, "Mechanicsburg".len());
+            assert_eq!(at(&mut cam, &mut p, 515.0).glyphs.len(), whole, "{dir:?}");
+            let fresh = place(&mut Placer::default(), &cam, &style, &labels, TILE);
+            assert_eq!(fresh.labels, 0, "{dir:?}");
+            assert_eq!(at(&mut cam, &mut p, 100.0).labels, 0, "{dir:?}");
+        }
     }
 
     #[test]

@@ -499,7 +499,7 @@ impl Style {
                 }
             }
         }
-        let pass_cap = pass_caps(schema, &classes);
+        let pass_cap = pass_caps(schema, &classes, &mut warnings);
         let roads = schema.layer("roads").map(|(id, l)| RoadProps {
             layer: id,
             bridge: l.prop("bridge"),
@@ -566,8 +566,12 @@ fn empty<T: Clone>(schema: &Schema) -> Vec<Vec<Option<T>>> {
 
 /// A pass is capped when every layer drawn in it has the same `maxzoom`. A pass that mixes
 /// capped and uncapped layers (no style does yet) is drawn from each tile's own data, so the
-/// capped layers are missing above their cap; it is reported once.
-fn pass_caps(schema: &Schema, classes: &[Vec<Option<ClassStyle>>]) -> [Option<u8>; PASSES] {
+/// capped layers are missing above their cap; a warning says so.
+fn pass_caps(
+    schema: &Schema,
+    classes: &[Vec<Option<ClassStyle>>],
+    warnings: &mut Vec<String>,
+) -> [Option<u8>; PASSES] {
     let mut layers: [Vec<u8>; PASSES] = Default::default();
     for (l, cs) in classes.iter().enumerate() {
         for c in cs.iter().flatten() {
@@ -577,19 +581,20 @@ fn pass_caps(schema: &Schema, classes: &[Vec<Option<ClassStyle>>]) -> [Option<u8
             }
         }
     }
-    layers.map(|ls| {
-        let caps: Vec<Option<u8>> = ls
-            .iter()
-            .map(|&l| schema.layers[l as usize].maxzoom)
-            .collect();
-        match caps.first() {
-            Some(&first) if caps.iter().all(|&c| c == first) => first,
-            Some(_) => {
-                eprintln!("style: a pass mixes layers with different maxzoom; drawing it uncapped");
-                None
-            }
-            None => None,
+    std::array::from_fn(|pass| {
+        let layers = || layers[pass].iter().map(|&l| &schema.layers[l as usize]);
+        let first = layers().next()?.maxzoom;
+        if layers().all(|l| l.maxzoom == first) {
+            return first;
         }
+        let names: Vec<&str> = layers().map(|l| l.name.as_str()).collect();
+        warnings.push(format!(
+            "style: \"{}\" draws layers stored to different zooms ({}); some go missing when \
+             zoomed in",
+            PASS_NAMES[pass],
+            names.join(", ")
+        ));
+        None
     })
 }
 
@@ -1210,6 +1215,19 @@ mod tests {
         assert!(style.class(rl, layer.class("primary").unwrap()).is_none());
         // Land, the rule's paint, its tunnel and its bridge.
         assert_eq!(style.paints.len(), 4);
+    }
+
+    /// Water ends at a lower zoom than the roads, so one pass cannot hold both.
+    #[test]
+    fn a_pass_of_layers_with_different_maxzoom_is_a_warning() {
+        let text = format!(
+            "{SMALL}\n[[rule]]\nlayer = \"water\"\nclass = \"lake\"\npass = \"roads\"\ncolor = \"red\"\nwidth = \"main\"\n"
+        );
+        let f = StyleFile::parse(&text).unwrap();
+        let (style, warnings) = Style::compile(&f, &schema());
+        let w = warnings.last().unwrap();
+        assert!(w.contains("\"roads\" draws") && w.contains("water"), "{w}");
+        assert_eq!(style.pass_cap[Pass::Roads as usize], None);
     }
 
     #[test]
