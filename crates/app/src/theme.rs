@@ -199,11 +199,31 @@ pub enum Glyph {
     Delete,
 }
 
+impl Glyph {
+    /// What a button with it does, for screen readers; tooltips say more.
+    fn name(self) -> &'static str {
+        match self {
+            Glyph::Close => "Close",
+            Glyph::Hide => "Hide the panel",
+            Glyph::Show => "Show the panel",
+            Glyph::Rename => "Rename",
+            Glyph::Copy => "Duplicate",
+            Glyph::Delete => "Delete",
+        }
+    }
+}
+
+/// Names a button that is drawn, not written, for screen readers.
+pub fn name_button(r: &egui::Response, name: &str) {
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), name));
+}
+
 /// A square button `side` points wide with `glyph` on it.
 pub fn glyph_button(ui: &mut egui::Ui, glyph: Glyph, side: f32) -> egui::Response {
     let r = ui.add(egui::Button::new("").min_size(Vec2::splat(side)));
     let color = ui.style().interact(&r).fg_stroke.color;
     draw_glyph(ui.painter(), glyph, r.rect, color);
+    name_button(&r, glyph.name());
     r
 }
 
@@ -225,6 +245,10 @@ pub fn icon_button(ui: &mut egui::Ui, glyph: Glyph, side: f32) -> egui::Response
         weak()
     };
     draw_glyph(ui.painter(), glyph, rect, color);
+    if r.has_focus() {
+        focus_ring(ui, rect);
+    }
+    name_button(&r, glyph.name());
     r
 }
 
@@ -344,7 +368,17 @@ pub fn row<R>(
             egui::Shape::rect_filled(out.response.rect, WIDGET_RADIUS, fill_color),
         );
     }
+    if out.response.has_focus() {
+        focus_ring(ui, out.response.rect);
+    }
     out
+}
+
+/// Marks what the keys go to, reached with Tab.
+fn focus_ring(ui: &egui::Ui, rect: egui::Rect) {
+    let stroke = Stroke::new(1.5, accent());
+    ui.painter()
+        .rect_stroke(rect, WIDGET_RADIUS, stroke, egui::StrokeKind::Inside);
 }
 
 #[cfg(test)]

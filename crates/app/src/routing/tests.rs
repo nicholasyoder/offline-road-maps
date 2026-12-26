@@ -52,7 +52,7 @@ impl Page {
         self.ui.move_stop(&mut self.doc, from, to);
     }
 
-    fn remove_stop(&mut self, i: usize) {
+    pub fn remove_stop(&mut self, i: usize) {
         self.ui.remove_stop(&mut self.doc, i);
     }
 

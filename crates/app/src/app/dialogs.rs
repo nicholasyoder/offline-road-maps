@@ -274,6 +274,22 @@ impl App {
         }
     }
 
+    /// Escape closes the errors and the notices, before anything under them. The notices do
+    /// not cover the page: a field being typed in goes first.
+    pub(super) fn escape_errors(&mut self, ctx: &egui::Context) {
+        if self.pack_error.is_some() || self.tile_error.is_some() {
+            if keys::take(ctx, Command::Close) {
+                // The one opened last is on top; both go together.
+                (self.pack_error, self.tile_error) = (None, None);
+            }
+        } else if !self.notices.is_empty()
+            && !ctx.egui_wants_keyboard_input()
+            && keys::take(ctx, Command::Close)
+        {
+            self.notices.clear();
+        }
+    }
+
     pub(super) fn error_windows(&mut self, ctx: &egui::Context) {
         if let Some(e) = &self.pack_error {
             let mut close = false;

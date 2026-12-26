@@ -55,7 +55,7 @@ use crate::pool::Pool;
 use crate::scale::Units;
 use crate::search::{self, distance_text};
 
-pub use doc::TripDoc;
+pub use doc::{Change, Field, TripDoc};
 pub use line::{Bands, GpuBand, Line, LineDraw, Look, RouteDraw, RouteSegment, band_for};
 pub use panel::{DirectionsDoc, PrintRows};
 pub use times::Note;
@@ -366,6 +366,16 @@ pub struct Before {
     metres: f64,
 }
 
+/// Gives `places`, `doc`'s stops in another order, the times spent there that `doc` has now.
+fn keep_stays(places: &mut [Place], doc: &TripDoc) {
+    let mut now: Vec<(P, Stay)> = doc.stops().iter().map(|(_, s)| (s.p, s.stay)).collect();
+    for s in places {
+        if let Some(i) = now.iter().position(|n| n.0 == s.p) {
+            s.stay = now.remove(i).1;
+        }
+    }
+}
+
 /// What the last *Optimize stop order* did, shown under it.
 #[derive(Clone, Debug)]
 pub enum Reordered {
@@ -440,6 +450,13 @@ pub struct RouteUi {
     lost: Vec<usize>,
     /// The next route shown leaves the view as it is: the view kept from last time.
     pub keep_view: bool,
+    /// A stop was named while an optimize request ran: the route is asked for again after it,
+    /// from the street found.
+    renamed: bool,
+    /// The stop row to give the keys to: a stop moved with them.
+    focus_row: Option<usize>,
+    /// The stop row last clicked, and how many there were: it moves with the keys too.
+    clicked_row: Option<(usize, usize)>,
 }
 
 /// What is known of the route's schedule.
@@ -515,6 +532,9 @@ impl RouteUi {
             revision: next_revision(),
             lost: Vec::new(),
             keep_view: false,
+            renamed: false,
+            focus_row: None,
+            clicked_row: None,
         }
     }
 
@@ -555,11 +575,48 @@ impl RouteUi {
     }
 
     /// Names the unnamed stops at `p` by the address found near them, and snaps them to its
-    /// street.
+    /// street. An *Optimize* running goes on, and one done can still be undone.
     pub fn name_stops_at(&mut self, doc: &mut TripDoc, p: P, a: &HereAddress) {
-        if doc.name_stops_at(p, a) {
-            self.reroute(doc);
+        if !doc.name_stops_at(p, a) {
+            return;
         }
+        if let Some((before, sent)) = &mut self.optimizing {
+            for s in before.places.iter_mut().chain(sent) {
+                doc::name_place(s, p, a);
+            }
+            self.renamed = true;
+            self.revised();
+            return;
+        }
+        if let Some(Reordered::Saved { before, .. }) = &mut self.reordered {
+            for s in &mut before.places {
+                doc::name_place(s, p, a);
+            }
+        }
+        self.route_again(doc);
+    }
+
+    /// Asks for the route of the same trip again, keeping the routes picked, what *Optimize*
+    /// did, and the view if there is a route already.
+    fn route_again(&mut self, doc: &mut TripDoc) {
+        let keep = self.route.is_some() && self.waiting.is_none();
+        let reordered = self.reordered.take();
+        self.show(doc);
+        self.reordered = reordered;
+        self.keep_view = keep;
+    }
+
+    /// Shows `doc`, put back in place of `old` by undo or redo: with only its times changed,
+    /// the route stays.
+    pub fn restore(&mut self, doc: &mut TripDoc, old: &TripDoc) {
+        let route = doc.same_stops(old) && doc.avoid == old.avoid && doc.routes == old.routes;
+        if route {
+            self.retime();
+            self.revised();
+        } else {
+            self.show(doc);
+        }
+        self.opened = true;
     }
 
     /// Puts `places` back as the stops, the first as the start if `from` and the last as
@@ -663,17 +720,22 @@ impl RouteUi {
     }
 
     /// Stops an optimize request; the route shown stays.
-    pub fn cancel_optimize(&mut self) {
+    pub fn cancel_optimize(&mut self, doc: &mut TripDoc) {
         if self.optimizing.take().is_some() {
             self.worker.cancel();
             self.waiting = None;
-            self.ask_alternatives();
+            match self.renamed {
+                true => self.route_again(doc),
+                false => self.ask_alternatives(),
+            }
         }
     }
 
-    /// Puts the stops back as they were before the last *Optimize stop order*.
+    /// Puts the stops back in their order before the last *Optimize stop order*, with the
+    /// times set at them since.
     pub fn undo_optimize(&mut self, doc: &mut TripDoc) {
-        if let Some(Reordered::Saved { before, .. }) = self.reordered.take() {
+        if let Some(Reordered::Saved { mut before, .. }) = self.reordered.take() {
+            keep_stays(&mut before.places, doc);
             self.set_stops(doc, before.places, true, true);
         }
     }
@@ -899,6 +961,7 @@ impl RouteUi {
     pub fn reroute(&mut self, doc: &mut TripDoc) {
         self.revised();
         self.keep_view = false;
+        self.renamed = false;
         self.optimizing = None;
         self.reordered = None;
         self.wanted.clear();
@@ -997,7 +1060,10 @@ impl RouteUi {
                     // The route shown stays, and what its legs were looking for.
                     Err(e) => {
                         self.reordered = Some(Reordered::Failed(e.clone()));
-                        self.ask_alternatives();
+                        match self.renamed {
+                            true => self.route_again(doc),
+                            false => self.ask_alternatives(),
+                        }
                         continue;
                     }
                 }
@@ -1054,6 +1120,9 @@ impl RouteUi {
                 }
             }
             self.ask_alternatives();
+            if self.renamed {
+                self.route_again(doc);
+            }
         }
         fit
     }
@@ -1252,6 +1321,7 @@ impl RouteUi {
         routed: &Result<Routed, String>,
     ) {
         let mut places: Vec<Place> = order.iter().map(|&i| sent[i].clone()).collect();
+        keep_stays(&mut places, doc);
         if round_trip {
             places.push(places[0].clone());
         }

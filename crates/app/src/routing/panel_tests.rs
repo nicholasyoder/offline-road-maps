@@ -663,3 +663,128 @@ fn total_time_with_breaks() {
     assert!((with_time - total).abs() < 2.0, "{with_time} {total}");
     assert!(u.r.timed().is_some());
 }
+
+#[test]
+fn a_stop_moves_with_the_keys() {
+    let mut u = Ui::new();
+    u.r.apply(StopAction::From, named("a", 40.0));
+    u.r.apply(StopAction::Add, named("b", 40.2));
+    u.r.apply(StopAction::To, named("c", 40.4));
+    u.frame(Vec::new());
+    u.answer();
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let (alt, none) = (egui::Modifiers::ALT, egui::Modifiers::NONE);
+    // Nothing has the keys: nothing moves.
+    u.frame(vec![key(Key::ArrowDown, alt)]);
+    assert_eq!(u.names(), "abc");
+    // The first row is the first thing Tab comes to.
+    u.frame(vec![key(Key::Tab, none)]);
+    u.frame(Vec::new());
+    u.frame(vec![key(Key::ArrowDown, alt)]);
+    assert_eq!(u.names(), "bac");
+    // The keys go with the stop, and it stops at the end.
+    u.frame(Vec::new());
+    u.frame(vec![key(Key::ArrowDown, alt)]);
+    assert_eq!(u.names(), "bca");
+    u.frame(Vec::new());
+    u.frame(vec![key(Key::ArrowDown, alt)]);
+    assert_eq!(u.names(), "bca");
+    u.frame(Vec::new());
+    u.frame(vec![key(Key::ArrowUp, alt)]);
+    assert_eq!(u.names(), "bac");
+    // A row clicked moves too, step after step, without holding the map's keys.
+    u.frame(vec![key(Key::Escape, none)]);
+    u.click(Target::Row(2));
+    assert!(!u.ctx.egui_wants_keyboard_input());
+    u.frame(vec![key(Key::ArrowUp, alt)]);
+    u.frame(vec![key(Key::ArrowUp, alt)]);
+    assert_eq!(u.names(), "cba");
+    // Not once the stops are others.
+    u.r.remove_stop(1);
+    u.frame(vec![key(Key::ArrowDown, alt)]);
+    assert_eq!(u.names(), "ca");
+}
+
+/// An address found late for a stop, and times set at the stops, while *Optimize* runs or
+/// after it: nothing of either is lost.
+#[test]
+fn optimize_keeps_late_names_and_new_times() {
+    let stay = |min: f64| Stay {
+        s: min * 60.0,
+        overnight: false,
+    };
+    let address = |p, label: &str| omp_core::here::HereAddress {
+        label: label.into(),
+        p,
+        dist_m: 5.0,
+        approx: false,
+        street: Some(3),
+        postcode: None,
+        units: Vec::new(),
+    };
+    let mut u = Ui::new();
+    let unnamed = |lat| Place {
+        name: None,
+        ..named("", lat)
+    };
+    u.r.apply(StopAction::From, named("a", 40.0));
+    u.r.apply(StopAction::Add, unnamed(40.4));
+    u.r.apply(StopAction::Add, unnamed(40.2));
+    u.r.apply(StopAction::To, named("d", 40.6));
+    let (b, c) = (u.r.doc.via[0].p, u.r.doc.via[1].p);
+    u.frame(Vec::new());
+    u.answer();
+    u.click(Target::OptimizeWindow);
+    u.frame(Vec::new());
+    u.click(Target::Optimize);
+    // While it runs.
+    let r = &mut u.r;
+    r.ui.name_stops_at(&mut r.doc, b, &address(b, "b"));
+    r.ui.set_stay(&mut r.doc, 1, stay(30.0));
+    assert!(r.waiting.is_some() && r.optimizing.is_some());
+    u.optimized(Ok(&[0, 2, 1, 3]));
+    assert_eq!(u.r.doc.via[1].name.as_deref(), Some("b"));
+    assert_eq!(u.r.doc.via[1].stay, stay(30.0));
+    // Asked for again from the street found; what it saved is still there to undo.
+    assert_eq!(u.answer(), 4);
+    assert!(matches!(u.r.reordered, Some(Reordered::Saved { .. })));
+    // After it.
+    let r = &mut u.r;
+    r.ui.name_stops_at(&mut r.doc, c, &address(c, "c"));
+    r.ui.set_stay(&mut r.doc, 1, stay(10.0));
+    u.frame(Vec::new());
+    assert_eq!(u.names(), "acbd");
+    u.answer();
+    u.click(Target::Undo);
+    assert_eq!(u.names(), "abcd");
+    let stays: Vec<Stay> = u.r.doc.via.iter().map(|s| s.stay).collect();
+    assert_eq!(stays, [stay(30.0), stay(10.0)]);
+}
+
+#[test]
+fn a_trip_put_back_is_routed_only_when_its_route_changed() {
+    let mut u = Ui::new();
+    u.r.apply(StopAction::From, named("a", 40.0));
+    u.r.apply(StopAction::To, named("b", 40.2));
+    u.frame(Vec::new());
+    u.answer();
+    let before = u.r.doc.clone();
+    u.r.doc.plan.mode = Mode::Depart;
+    let r = &mut u.r;
+    let old = std::mem::replace(&mut r.doc, before.clone());
+    r.ui.restore(&mut r.doc, &old);
+    assert!(r.waiting.is_none() && r.route.is_some());
+    u.r.apply(StopAction::Clear, Place::at([0.0, 0.0]));
+    assert!(u.r.route.is_none());
+    let r = &mut u.r;
+    let old = std::mem::replace(&mut r.doc, before);
+    r.ui.restore(&mut r.doc, &old);
+    assert_eq!(u.names(), "ab");
+    assert_eq!(u.answer(), 2);
+}

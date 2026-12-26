@@ -32,6 +32,42 @@ pub struct TripDoc {
     pub named: Option<crate::trips::Named>,
 }
 
+/// What sets a trip apart from an earlier one, for undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Something done at once: stops, a box ticked, a route picked.
+    Step,
+    /// Only the text or number in a field.
+    Typed(Field),
+}
+
+/// A field of the schedule that is typed or dragged in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Date,
+    Time,
+    DayStart,
+    DayEnd,
+    MaxDrive,
+    BreakEvery,
+    BreakFor,
+    /// A stop's time there.
+    Stay(usize),
+}
+
+/// Names `place` by the address found near it, if it is the unnamed stop at `p`. Returns
+/// whether it was.
+pub(super) fn name_place(place: &mut Place, p: P, a: &HereAddress) -> bool {
+    let unnamed = place.p == p && place.name.is_none();
+    if unnamed {
+        *place = Place {
+            stay: place.stay,
+            ..Place::at_address(p, a)
+        };
+    }
+    unnamed
+}
+
 impl TripDoc {
     /// A trip with no stops, to be scheduled with `schedule`.
     pub fn new(schedule: config::Schedule) -> Self {
@@ -67,6 +103,61 @@ impl TripDoc {
             && self.routes == other.routes
     }
 
+    /// The stops are the same places in the same order.
+    pub fn same_stops(&self, other: &Self) -> bool {
+        let of = |t: &Self| -> Vec<_> { t.stops().iter().map(|(k, x)| (*k, x.p)).collect() };
+        of(self) == of(other)
+    }
+
+    /// What the user changed since `old`; `None` for nothing. Names and streets are found
+    /// for the user, and the time *Depart at* starts at follows the time.
+    pub fn change_from(&self, old: &Self) -> Option<Change> {
+        let (a, b) = (&self.plan, &old.plan);
+        let (stops, before) = (self.stops(), old.stops());
+        let mut stays = stops.iter().zip(&before).map(|(x, y)| (x.1.stay, y.1.stay));
+        let step = !self.same_stops(old)
+            || self.avoid != old.avoid
+            || self.ends != old.ends
+            || self.routes != old.routes
+            || a.mode != b.mode
+            || (a.s.window, a.s.max_drive, a.s.breaks) != (b.s.window, b.s.max_drive, b.s.breaks)
+            || stays.clone().any(|(x, y)| x.overnight != y.overnight);
+        if step {
+            return Some(Change::Step);
+        }
+        let fields = [
+            (a.date != b.date, Field::Date),
+            (a.time != b.time, Field::Time),
+            (a.s.day_start != b.s.day_start, Field::DayStart),
+            (a.s.day_end != b.s.day_end, Field::DayEnd),
+            (a.s.max_drive_h != b.s.max_drive_h, Field::MaxDrive),
+            (a.s.break_every_h != b.s.break_every_h, Field::BreakEvery),
+            (a.s.break_min != b.s.break_min, Field::BreakFor),
+        ];
+        let stay = stays.position(|(x, y)| x.s != y.s).map(Field::Stay);
+        let typed: Vec<Field> = (fields.into_iter().filter(|f| f.0).map(|f| f.1))
+            .chain(stay)
+            .collect();
+        match typed[..] {
+            [] => None,
+            [f] => Some(Change::Typed(f)),
+            _ => Some(Change::Step),
+        }
+    }
+
+    /// The saved trip at `from` was renamed to `to`, or deleted: this one's file follows.
+    pub fn file_moved(&mut self, from: &std::path::Path, to: Option<&std::path::Path>) {
+        if let Some(n) = self.named.as_mut().filter(|n| n.path == from) {
+            match to {
+                Some(to) => {
+                    n.name = crate::files::stem(to);
+                    n.path = to.to_path_buf();
+                }
+                None => self.named = None,
+            }
+        }
+    }
+
     pub fn has_stops(&self) -> bool {
         self.from.is_some() || self.to.is_some() || !self.via.is_empty()
     }
@@ -99,22 +190,13 @@ impl TripDoc {
 
     /// Names the unnamed stops at `p` by the address found near them. Returns whether there
     /// were any.
-    pub(super) fn name_stops_at(&mut self, p: P, a: &HereAddress) -> bool {
-        let mut found = false;
-        for s in self
-            .from
-            .iter_mut()
-            .chain(&mut self.via)
-            .chain(self.to.iter_mut())
-            .filter(|s| s.p == p && s.name.is_none())
-        {
-            *s = Place {
-                stay: s.stay,
-                ..Place::at_address(p, a)
-            };
-            found = true;
-        }
-        found
+    pub fn name_stops_at(&mut self, p: P, a: &HereAddress) -> bool {
+        let stops = self.from.iter_mut().chain(&mut self.via);
+        let named = stops.chain(self.to.iter_mut()).filter_map(|s| {
+            // Every stop there, not only the first.
+            name_place(s, p, a).then_some(())
+        });
+        named.count() > 0
     }
 
     /// The stops *Optimize stop order* sends: all of them, but for a round trip whose
@@ -151,7 +233,7 @@ impl TripDoc {
 
     /// Lets go of what holds only on the pack it was planned on, the stops' streets' IDs: on
     /// another the streets are found again by name, as for a saved trip.
-    pub(super) fn leave_pack(&mut self) {
+    pub fn leave_pack(&mut self) {
         let stops = self.from.iter_mut().chain(&mut self.via);
         for s in stops.chain(self.to.iter_mut()) {
             s.street = None;
@@ -159,7 +241,7 @@ impl TripDoc {
     }
 
     /// The point leg `leg`'s route picked passes; `None` for the quickest.
-    pub(super) fn set_route(&mut self, leg: usize, via: Option<P>) {
+    pub fn set_route(&mut self, leg: usize, via: Option<P>) {
         let mut routes = std::mem::take(&mut self.routes);
         if routes.len() <= leg {
             routes.resize(leg + 1, None);

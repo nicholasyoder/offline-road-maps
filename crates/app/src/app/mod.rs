@@ -47,6 +47,7 @@ use crate::style::{self, Style, StyleFile};
 use crate::styles::{self, Entry};
 use crate::tiles::{Cover, TileId};
 use crate::trips::TripsUi;
+use crate::undo::Undo;
 use crate::verify::Verify;
 
 use bench::set_stops;
@@ -224,6 +225,8 @@ pub struct App {
     msaa_now: u32,
     /// The trip being planned: it outlives the map it was planned on.
     trip: TripDoc,
+    /// The trip before each change to it.
+    undo: Undo,
     /// Saved trips and pushpins (phase 4 step 4.7).
     trips: TripsUi,
     pins: PinsUi,
@@ -288,6 +291,7 @@ impl App {
         });
         let ctx = cc.egui_ctx.clone();
         let mut app = Self {
+            undo: Undo::new(&trip),
             trip,
             session,
             saver: Saver::start(move || ctx.request_repaint()),
@@ -844,6 +848,15 @@ impl eframe::App for App {
         if keys::take(&ctx, Command::Shortcuts) {
             self.shortcuts = !self.shortcuts;
         }
+        if keys::take(&ctx, Command::SaveTrip) && self.bench.is_none() {
+            self.save_key();
+        }
+        for (key, redo) in [(Command::Redo, true), (Command::Undo, false)] {
+            if keys::take(&ctx, key) && self.bench.is_none() {
+                self.step_back(redo);
+            }
+        }
+        self.escape_errors(&ctx);
 
         self.side_panel(ui);
 
@@ -886,7 +899,9 @@ impl eframe::App for App {
                 }
                 let waiting = m.routing.waiting.is_some();
                 let looking = m.routing.looking();
+                self.undo.observe(&self.trip, focused(&ctx));
                 let fit = m.routing.take(&mut self.trip, &m.camera);
+                self.undo.settle(&self.trip);
                 match &mut self.bench {
                     None => {
                         if let Some((c, z)) = fit {
@@ -1051,6 +1066,7 @@ impl eframe::App for App {
         if let Some(p) = &self.pool {
             p.end_frame();
         }
+        self.undo.observe(&self.trip, focused(&ctx));
         self.maybe_save(&ctx);
         self.keep_session(&ctx);
     }
@@ -1182,6 +1198,10 @@ impl App {
                     });
             });
     }
+}
+
+fn focused(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.memory(egui::Memory::focused)
 }
 
 /// The search marker's result, when `at` (world) is on its pin: a route item picked there

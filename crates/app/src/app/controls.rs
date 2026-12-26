@@ -96,6 +96,7 @@ impl App {
                     let button = |ui: &mut egui::Ui, plus: bool, tip: &str| {
                         let b = egui::Button::new("").min_size(Vec2::splat(32.0));
                         let r = ui.add(b).on_hover_text(tip);
+                        crate::theme::name_button(&r, if plus { "Zoom in" } else { "Zoom out" });
                         let (c, h) = (r.rect.center(), 6.5);
                         let stroke = Stroke::new(2.0, ui.style().interact(&r).fg_stroke.color);
                         let p = ui.painter();

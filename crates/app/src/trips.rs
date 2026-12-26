@@ -329,6 +329,7 @@ impl TripsUi {
         if let (SaveAsk::Save, Some(n)) = (ask, named) {
             match files::write(&n.path, &file) {
                 Ok(()) => {
+                    self.error = None;
                     self.changed();
                     return Some(Named { file, ..n.clone() });
                 }
@@ -360,6 +361,7 @@ impl TripsUi {
     fn write(&mut self, path: PathBuf, file: TripFile) -> Result<Named, String> {
         files::write(&path, &file)
             .map_err(|e| files::save_error(path.parent().unwrap_or(&self.dir), &e))?;
+        self.error = None;
         self.changed();
         Ok(Named {
             name: files::stem(&path),
@@ -638,7 +640,10 @@ impl TripsUi {
                         let name = name.trim().to_string();
                         self.renaming = None;
                         match files::rename(&t.path, &name) {
-                            Ok(to) => out.renamed = Some((t.path.clone(), to)),
+                            Ok(to) => {
+                                self.error = None;
+                                out.renamed = Some((t.path.clone(), to));
+                            }
                             Err(e) => {
                                 self.error =
                                     Some(format!("Could not rename: {}.", files::io_text(&e)));
@@ -697,9 +702,9 @@ impl TripsUi {
                 self.renaming = Some((t.path.clone(), t.name.clone()));
             }
             if c.is_some_and(|c| c.clicked()) {
-                if let Err(e) = files::duplicate(&t.path) {
-                    self.error = Some(format!("Could not copy: {}.", files::io_text(&e)));
-                }
+                let copied = files::duplicate(&t.path);
+                self.error =
+                    (copied.err()).map(|e| format!("Could not copy: {}.", files::io_text(&e)));
                 self.changed();
             }
             if d.clicked() {
@@ -741,11 +746,14 @@ impl TripsUi {
         })
     }
 
+    /// Whether a window asks where to save the trip.
+    pub fn saving(&self) -> bool {
+        self.save.is_some() || (self.browser.as_ref()).is_some_and(|b| b.1 == Browsing::SaveTrip)
+    }
+
     /// Lets go of a trip that waited for one to be saved whose saving was given up.
     pub fn forget_replacing(&mut self) {
-        let saving = self.save.is_some()
-            || (self.browser.as_ref()).is_some_and(|b| b.1 == Browsing::SaveTrip);
-        if !saving {
+        if !self.saving() {
             self.replacing.take_if(|r| r.saving);
         }
     }
@@ -786,7 +794,10 @@ impl TripsUi {
             Some(true) => {
                 if let Some((path, name)) = self.deleting.take() {
                     match std::fs::remove_file(&path) {
-                        Ok(()) => gone = Some(path),
+                        Ok(()) => {
+                            self.error = None;
+                            gone = Some(path);
+                        }
                         Err(e) => {
                             self.error =
                                 Some(format!("Could not delete {name}: {}.", files::io_text(&e)));

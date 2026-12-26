@@ -63,6 +63,7 @@ impl App {
         let mut routing = RouteUi::start(opened.first_chunk.clone(), ctx);
         // The trip stays, routed again on this map; the route page shows it, with what this
         // map lacks of it.
+        self.undo.leave_pack();
         let page = match routing.take_over(&mut self.trip) {
             true => Page::Route,
             false => Page::default(),

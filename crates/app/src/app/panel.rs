@@ -22,6 +22,7 @@ use crate::side::{self, Action, Page};
 use crate::styles::Entry;
 use crate::theme::{Glyph, glyph_button};
 use crate::trips::{self, Browsed, Named, SaveAsk, TripFile, TripsUi};
+use crate::undo::Undo;
 
 impl App {
     /// The side panel ([`side_panel`]), and what was picked in it.
@@ -32,6 +33,7 @@ impl App {
             here: &mut m.here,
             routing: &mut m.routing,
             trip: &mut self.trip,
+            undo: &mut self.undo,
             page: &mut m.page,
             camera: &m.camera,
             pack_units: m.units,
@@ -79,24 +81,52 @@ impl App {
         if let Some(path) = o.trips.open {
             self.open_trip(&path);
         }
-        let Some(m) = &mut self.map else { return };
-        if let Some((from, to)) = o.trips.renamed
-            && let Some(n) = self.trip.named.as_mut().filter(|n| n.path == from)
-        {
-            n.name = trips_name(&to);
-            n.path = to;
+        if let Some((from, to)) = o.trips.renamed {
+            self.trip.file_moved(&from, Some(&to));
+            self.undo.moved(&from, Some(&to));
         }
         if let Some(ask) = o.trips.save {
-            let file = self.trip.to_file(&pack_label(&m.opened));
-            if let Some(n) = self.trips.save(ask, file, self.trip.named.as_ref()) {
-                self.trip.named = Some(n);
-            }
+            self.save_trip(ask);
         }
         let ctx = ui.ctx().clone();
         if let Some(id) = o.style {
             self.set_style(&ctx, &id);
         }
         self.act(&ctx, o.action);
+    }
+
+    /// Saves the trip shown to its file, or opens the save window for a name. Returns whether
+    /// it is saved.
+    fn save_trip(&mut self, ask: SaveAsk) -> bool {
+        let pack = self.map.as_ref().map(|m| pack_label(&m.opened));
+        let file = self.trip.to_file(&pack.unwrap_or_default());
+        let saved = self.trips.save(ask, file, self.trip.named.as_ref());
+        let done = saved.is_some();
+        if done {
+            self.trip.named = saved;
+        }
+        done
+    }
+
+    /// Ctrl+S: saves the trip shown, when it has changes to save.
+    pub(super) fn save_key(&mut self) {
+        if self.map.is_some() && self.trip.has_unsaved_work() && !self.trips.saving() {
+            self.save_trip(SaveAsk::Save);
+        }
+    }
+
+    /// Ctrl+Z, or with `redo` Ctrl+Shift+Z: the trip as it was before the last change, or
+    /// after the one undone.
+    pub(super) fn step_back(&mut self, redo: bool) {
+        let Some(m) = &mut self.map else { return };
+        let trip = match redo {
+            true => self.undo.forward(),
+            false => self.undo.back(),
+        };
+        if let Some(trip) = trip {
+            let old = std::mem::replace(&mut self.trip, trip);
+            m.routing.restore(&mut self.trip, &old);
+        }
     }
 
     /// Opens the trip in `path` in the route page, after asking when the one there has
@@ -112,6 +142,8 @@ impl App {
 
     /// Opens the trip in `path` in place of the one shown.
     fn replace_trip(&mut self, path: &Path) {
+        // The one shown may have been saved just now: undoing the opening gives it its file.
+        self.undo.observe(&self.trip, None);
         let Some(m) = &mut self.map else { return };
         match TripFile::read(path) {
             Ok(file) => {
@@ -136,10 +168,9 @@ impl App {
             self.trip.named = Some(n);
             self.replace_saved();
         }
-        if let Some(gone) = self.trips.delete_window(ctx, &mut self.pins)
-            && self.trip.named.as_ref().is_some_and(|n| n.path == gone)
-        {
-            self.trip.named = None;
+        if let Some(gone) = self.trips.delete_window(ctx, &mut self.pins) {
+            self.trip.file_moved(&gone, None);
+            self.undo.moved(&gone, None);
         }
         self.pins.delete_window(ctx);
         match self.trips.browser_window(ctx) {
@@ -166,11 +197,8 @@ impl App {
         match answer {
             trips::Answer::Save => {
                 r.saving = true;
-                let pack = self.map.as_ref().map(|m| pack_label(&m.opened));
-                let file = self.trip.to_file(&pack.unwrap_or_default());
                 // Saved at once, or once the save window it opens has done so.
-                if let Some(n) = (self.trips).save(SaveAsk::Save, file, self.trip.named.as_ref()) {
-                    self.trip.named = Some(n);
+                if self.save_trip(SaveAsk::Save) {
                     self.replace_saved();
                 }
             }
@@ -205,6 +233,7 @@ impl App {
                         here: &mut m.here,
                         routing: &mut m.routing,
                         trip: &mut self.trip,
+                        undo: &mut self.undo,
                         page: &mut m.page,
                         camera: &m.camera,
                         pack_units: m.units,
@@ -239,6 +268,7 @@ struct Parts<'a> {
     here: &'a mut HereUi,
     routing: &'a mut RouteUi,
     trip: &'a mut TripDoc,
+    undo: &'a mut Undo,
     page: &'a mut Page,
     camera: &'a Camera,
     /// The units the pack suggests.
@@ -344,6 +374,7 @@ fn side_panel(
         }
     }
     for (at, address) in p.here.take_stops() {
+        p.undo.name_stops_at(at, &address);
         p.routing.name_stops_at(p.trip, at, &address);
     }
     let key = bench.as_mut().and_then(|b| b.search_key(available));

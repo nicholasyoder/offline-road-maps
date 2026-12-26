@@ -1,7 +1,8 @@
 //! The route page of the side panel (phase 3 steps 3.7 and 3.8): the stops in order (drag a
 //! stop's handle to move it, × to remove it), a row of Clear, Reverse and *Optimize…*, the
 //! avoid options under *More options*, the distance and driving time in all and per leg,
-//! notices about the route, and the directions. Clicking a step flies to it and draws its
+//! notices about the route, and the directions. A stop's row last clicked, or reached with
+//! Tab, is moved by Alt and the arrow keys. Clicking a step flies to it and draws its
 //! stretch over the route; Escape lets go of it. *Optimize…* (phase 4 step 4.1) opens a
 //! window beside the panel that reorders the stops, keeping the ends checked, says what it
 //! saved and offers Undo. Under the totals, each leg has a row with its distance and time
@@ -76,6 +77,17 @@ pub enum Target {
     MakeOvernight(usize),
 }
 
+/// Where Alt and an arrow key, pressed now, move the `i`th of `n` rows.
+fn moved_to(ctx: &egui::Context, i: usize, n: usize) -> Option<usize> {
+    let pressed = |key| ctx.input_mut(|s| s.consume_key(egui::Modifiers::ALT, key));
+    let (up, down) = (pressed(egui::Key::ArrowUp), pressed(egui::Key::ArrowDown));
+    match (up, down) {
+        (true, false) => i.checked_sub(1),
+        (false, true) => Some(i + 1).filter(|&to| to < n),
+        _ => None,
+    }
+}
+
 /// A change asked for in the page, made once it is drawn.
 enum Edit {
     Clear,
@@ -144,7 +156,7 @@ impl RouteUi {
                 Edit::Reverse => self.reverse(doc),
                 Edit::Avoid(flag, on) => self.set_avoid(doc, flag, on),
                 Edit::Optimize => self.optimize(doc),
-                Edit::CancelOptimize => self.cancel_optimize(),
+                Edit::CancelOptimize => self.cancel_optimize(doc),
                 Edit::Undo => self.undo_optimize(doc),
                 Edit::Expand(leg, open) => self.expand(leg, open),
                 Edit::Choose(leg, k) => self.choose(doc, leg, k),
@@ -180,6 +192,7 @@ impl RouteUi {
         let places: Vec<_> = doc.stops().iter().map(|(_, p)| p.p).collect();
         let n = stops.len();
         for (i, (kind, name)) in stops.iter().enumerate() {
+            let mut shown_name = String::new();
             let row = row(ui, Sense::click_and_drag(), |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
@@ -200,13 +213,14 @@ impl RouteUi {
                             (true, Some(r)) => format!("Near {r}"),
                             (true, None) => format!("{:.5}, {:.5}", ll[1], ll[0]),
                         };
+                        shown_name.clone_from(&text);
                         let what = match kind {
                             StopAction::From => "Start",
                             StopAction::To => "Destination",
                             _ => "Stop",
                         };
                         let order = match n > 1 {
-                            true => "; drag to change the order",
+                            true => "; drag to change the order, or click it and press Alt+\u{2191} or \u{2193}",
                             false => "",
                         };
                         let rest = ui.available_width() - 26.0;
@@ -235,8 +249,28 @@ impl RouteUi {
             });
             let row = row.response;
             self.targets.push((Target::Row(i), row.rect));
+            let label = format!("Stop {}: {}", i + 1, shown_name);
+            row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_str()));
+            if self.focus_row == Some(i) {
+                self.focus_row = None;
+                row.request_focus();
+            }
+            // Clicked, or reached with Tab, a row moves with the keys, which go with it.
+            let focus = row.has_focus();
+            let clicked = self.clicked_row == Some((i, n)) && !ui.ctx().egui_wants_keyboard_input();
+            if (focus || clicked)
+                && edits.is_empty()
+                && let Some(to) = moved_to(ui.ctx(), i, n)
+            {
+                edits.push(Edit::Move(i, to));
+                match focus {
+                    true => self.focus_row = Some(to),
+                    false => self.clicked_row = Some((to, n)),
+                }
+            }
             row.dnd_set_drag_payload(i);
             if row.clicked() {
+                self.clicked_row = Some((i, n));
                 edits.push(Edit::Show(i));
             }
             if let Some(from) = row.dnd_hover_payload::<usize>()
@@ -263,7 +297,10 @@ impl RouteUi {
         ui.horizontal(|ui| {
             let r = ui
                 .add_enabled(doc.has_stops(), egui::Button::new("Clear"))
-                .on_hover_text("Remove every stop and the route");
+                .on_hover_text(format!(
+                    "Remove every stop and the route ({} brings them back)",
+                    keys::hint(Command::Undo)
+                ));
             self.targets.push((Target::Clear, r.rect));
             if r.clicked() {
                 edits.push(Edit::Clear);

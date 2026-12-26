@@ -11,6 +11,9 @@ pub enum Command {
     Panel,
     Search,
     Print,
+    SaveTrip,
+    Undo,
+    Redo,
     Shortcuts,
     DebugOverlay,
     Pan,
@@ -31,6 +34,10 @@ pub enum Binding {
 use Binding::{Key as K, Text};
 
 const CTRL: Modifiers = Modifiers::COMMAND;
+const CTRL_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..CTRL
+};
 const NONE: Modifiers = Modifiers::NONE;
 
 /// The arrow keys, in the order left, right, up, down.
@@ -79,6 +86,24 @@ pub const TABLE: &[Entry] = &[
         typing: true,
     },
     Entry {
+        command: Command::SaveTrip,
+        what: "Save the trip",
+        keys: &[K(CTRL, Key::S)],
+        typing: true,
+    },
+    Entry {
+        command: Command::Undo,
+        what: "Undo the last change to the trip",
+        keys: &[K(CTRL, Key::Z)],
+        typing: false,
+    },
+    Entry {
+        command: Command::Redo,
+        what: "Redo what was undone",
+        keys: &[K(CTRL_SHIFT, Key::Z), K(CTRL, Key::Y)],
+        typing: false,
+    },
+    Entry {
         command: Command::Shortcuts,
         what: "Show this list of keys",
         keys: &[K(NONE, Key::F1)],
@@ -121,10 +146,14 @@ pub const TABLE: &[Entry] = &[
     },
 ];
 
-/// Keys that only work inside the search box, with what they do.
+/// Keys that only work inside the search box or on a stop's row, with what they do.
 pub const LIST_KEYS: &[(&str, &str)] = &[
     ("\u{2191} \u{2193}", "Choose a search result"),
     ("Enter", "Go to the chosen result"),
+    (
+        "Alt+\u{2191} \u{2193}",
+        "Move the stop clicked last up or down",
+    ),
 ];
 
 pub fn entry(command: Command) -> &'static Entry {
@@ -150,6 +179,7 @@ fn key_name(key: Key) -> String {
 pub fn text(binding: Binding) -> String {
     match binding {
         Text(t) => t.to_owned(),
+        K(m, k) if m.command && m.shift => format!("Ctrl+Shift+{}", key_name(k)),
         K(m, k) if m.command => format!("Ctrl+{}", key_name(k)),
         K(_, k) => key_name(k),
     }
@@ -186,10 +216,17 @@ pub fn with_hint(label: &str, command: Command) -> String {
 
 /// Whether one of the command's keys was pressed this frame, taking it so nothing else
 /// sees it. Commands that do not work while typing return false when a text field has the
-/// keys.
+/// keys. Undo is only a text field's own while one has them: a button or a stop's row
+/// reached with Tab has none. (Ask for Redo first: Undo's key is taken with Shift too.)
 pub fn take(ctx: &Context, command: Command) -> bool {
     let e = entry(command);
-    if !e.typing && ctx.egui_wants_keyboard_input() {
+    let typing = || match command {
+        Command::Undo | Command::Redo => ctx
+            .memory(egui::Memory::focused)
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some()),
+        _ => ctx.egui_wants_keyboard_input(),
+    };
+    if !e.typing && typing() {
         return false;
     }
     ctx.input_mut(|i| {
@@ -226,6 +263,9 @@ mod tests {
             Panel,
             Search,
             Print,
+            SaveTrip,
+            Undo,
+            Redo,
             Shortcuts,
             DebugOverlay,
             Pan,
@@ -235,8 +275,8 @@ mod tests {
         ]
         .into_iter()
         .inspect(|c| match c {
-            OpenMap | Panel | Search | Print | Shortcuts | DebugOverlay | Pan | ZoomIn
-            | ZoomOut | Close => {}
+            OpenMap | Panel | Search | Print | SaveTrip | Undo | Redo | Shortcuts
+            | DebugOverlay | Pan | ZoomIn | ZoomOut | Close => {}
         })
         .collect()
     }
@@ -267,6 +307,7 @@ mod tests {
         assert_eq!(keys_text(Command::Search), "Ctrl+F or /");
         assert_eq!(hint(Command::Shortcuts), "F1");
         assert_eq!(hint(Command::Close), "Esc");
+        assert_eq!(keys_text(Command::Redo), "Ctrl+Shift+Z or Ctrl+Y");
         assert_eq!(
             with_hint("Debug overlay", Command::DebugOverlay),
             "Debug overlay  (F3)"

@@ -56,6 +56,7 @@ mod theme;
 mod tiles;
 mod trace;
 mod trips;
+mod undo;
 mod verify;
 
 use std::path::PathBuf;
