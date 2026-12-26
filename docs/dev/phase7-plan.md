@@ -7,8 +7,8 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | Step | State |
 |---|---|
 | 7.1 The trip as its own object | **Done** 2026-12-26, `0e56bf2` |
-| 7.2 Never lose a trip | In progress |
-| 7.3 Undo | In progress |
+| 7.2 Never lose a trip | **Done** 2026-12-26, `55a5e6c` |
+| 7.3 Undo | **Done** 2026-12-26, `12b7555` |
 | 7.4 Compass directions that match the signs | **Done** 2026-12-26, `9c932cd` |
 | 7.5 One way to load tiles | **Done** 2026-12-26, `8a08d48` |
 | 7.6 Files, printing and idle use | **Done** 2026-12-26, `f50f691` (saving off the UI thread comes with 7.2) |
@@ -16,6 +16,23 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 | 7.8 Tests and CI | **Done** 2026-12-26, `ab2bd15..4fb3653` |
 
 ## To test by hand
+
+### The trip survives closing and crashes (7.2)
+
+- [ ] Plan a trip and close the app: at the next start the trip is there, with its file name and unsaved changes, and the map view where it was. The same after killing the app (at most the last few seconds are lost).
+- [ ] Open a saved trip over one with unsaved changes: the app asks *Save*, *Don't save* or *Cancel*. It asks only when the trip has a start and a destination.
+- [ ] Run two copies: each keeps its own trip.
+- [ ] Damage `session.toml` (beside `config.toml`): a notice says so, and the file is kept as `session.toml.bad`.
+- [ ] After a crash, `crash.txt` beside `config.toml` says what happened, with the version and GPU.
+
+### Undo and the keyboard (7.3)
+
+- [ ] Ctrl+Z, then Ctrl+Shift+Z or Ctrl+Y, after: stop edits, *Clear*, "Route from here", opening a trip, times and avoid options. In a text field, Ctrl+Z is the field's own.
+- [ ] Ctrl+S asks for a name the first time, then saves without asking; the Trips page says it did.
+- [ ] Click a stop, or reach it with Tab, then Alt+Up and Alt+Down move it.
+- [ ] Right-click to add a stop, then *Optimize* at once: the address found late does not cancel it. Its *Undo* keeps times set since.
+- [ ] Escape closes the error and notice windows. An error line on the Trips page goes after the next success.
+- [ ] Rows and icon buttons reached with Tab show a focus ring; F1 lists the new keys.
 
 ### Changing the map keeps the trip (7.1)
 
@@ -69,6 +86,19 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 > **Done 2026-12-26** (`0e56bf2`). `TripDoc` (`crates/app/src/routing/doc.rs`) holds the stops, stays, avoid options, schedule, picked routes and file name as plain data, owned by `App`; `RouteUi` keeps only what was worked out on the open map. `same()` compares what the user sees, `show()` routes a trip put there whole, `take_over()` does so after a map change. Tests cover a map change, a map without the destination, and one without routing (it used to wait for ever).
 >
 > - Open: the ignored test `real_pack_result_and_point_route` fails on Ohio, and did before: it expects a right-clicked point to have no street. A map change was not tried in a real window.
+
+### 7.2 Never lose a trip
+
+> **Done 2026-12-26** (`55a5e6c`). `session.toml` holds the trip, written about 2 s after a change and on exit, by a thread that also writes `config.toml`, so nothing is flushed to disk on the UI thread. A lock file per copy gives each its own (`session-2.toml`). A trip that crashes the app within 15 s of being shown, twice in a row, is set aside; kills do not count. `crash.txt` is always written, also in release builds, with the home folder as `~`. Tried in a virtual window on the merged tree: Alt+F4 ends cleanly, and the trip, avoid option and view are back after that and after `kill -9`.
+>
+> - Not tested: Windows, a real stick.
+
+### 7.3 Undo
+
+> **Done 2026-12-26** (`12b7555`). `undo.rs` looks at the `TripDoc` each frame, so every change is covered; 100 steps, what is typed in one field is one, not kept across restarts. *Clear*, Ctrl+Z and Alt+Up were tried in the merged app.
+>
+> - `22d8aa1` fixes three tile tests of 7.5 that failed at random, also in CI (they counted a harmless double read).
+> - Open: icon buttons have names, but screen readers see them only with eframe's `accesskit` feature on.
 
 ### 7.4 Compass directions that match the signs
 
