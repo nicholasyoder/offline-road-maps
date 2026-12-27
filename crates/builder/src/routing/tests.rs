@@ -58,14 +58,18 @@ fn reader_with(g: &Graph, streets: WayStreets) -> (Routing, Order, Sizes, tempfi
         block_nodes: 4,
         top_mib: 0.0001,
     };
-    let (s, sizes, o) = sections(g, &h, &streets, &p).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |what: &str| dir.path().join(what);
+    let copy: Graph = postcard::from_bytes(&postcard::to_stdvec(g).unwrap()).unwrap();
+    let (csr, parked) = park(copy, &streets, &path).unwrap();
+    let (s, sizes, o) = sections(csr, parked, h, &p, &path).unwrap();
     assert!(o.top > 0 && o.top < g.csr.nodes() as u32, "top {}", o.top);
 
     // Small chunks and a section in front, so the routing records cross chunk boundaries.
-    let dir = tempfile::tempdir().unwrap();
     let mut w = Writer::create(dir.path(), "t", 2 * pack::PAGE).unwrap();
     w.section(*b"FILL", &[7; 5000]).unwrap();
     s.write(&mut w).unwrap();
+    drop(s);
     let info = Info {
         pack_id: [1; 16],
         bbox: [0; 4],
@@ -753,4 +757,37 @@ fn alternatives_take_other_roads_and_are_admissible() {
         }
     }
     assert!(found > 0);
+}
+
+/// Blocks that wait on disk come out as those compressed in memory, dictionary included.
+#[test]
+fn blocks_through_disk_are_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |what: &str| dir.path().join(what);
+    let mut w = BlockWriter::new("t", &path, 1).unwrap();
+    let mut x = 1u32;
+    for i in 0..60_000u32 {
+        w.record(i, i % 3 == 0, |start, out| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            put(out, u64::from(start));
+            put_str(out, &format!("Street {} North", x >> 20));
+        })
+        .unwrap();
+    }
+    let mut raw: Vec<(u32, Vec<u8>)> = w.raw.batches().flat_map(Result::unwrap).collect();
+    assert!(raw.len() >= 64, "some went to disk early");
+    raw.extend(w.done.iter().chain(&w.cur).cloned());
+    assert!(raw.iter().all(|(first, _)| first % 3 == 0));
+    let (frames, bytes) = w.finish(4).unwrap();
+    assert_eq!(bytes, raw.iter().map(|(_, b)| b.len() as u64).sum::<u64>());
+
+    let (blocks, dict) = crate::street::encode::compress_blocks(raw, 4).unwrap();
+    assert!(!dict.is_empty());
+    assert_eq!(frames.dict, dict);
+    let read: Vec<Vec<u8>> = frames.read().map(Result::unwrap).collect();
+    let index: Vec<(u32, u32)> = blocks.iter().map(|(f, b)| (*f, b.len() as u32)).collect();
+    assert_eq!(frames.index, index);
+    assert!(read.iter().eq(blocks.iter().map(|(_, b)| b)));
+    drop(frames);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

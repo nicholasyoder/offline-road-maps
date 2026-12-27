@@ -9,13 +9,20 @@
 //! curve of their position, so a local search and the unpacking of a route read nearby
 //! blocks. Segments are ordered by the Hilbert key of their first point's z14 cell, so each
 //! cell's own segments are one run of IDs (`RGRD`).
+//!
+//! **Memory.** North America's graph and hierarchy do not fit in memory together with what
+//! is made of them (`docs/dev/builder-memory-plan.md`, M4). So [`park`] takes the graph
+//! before the hierarchy is built, writes all but its edges to disk, the segments already in
+//! their new order, and [`sections`] adds the new node numbers later. Blocks go to disk as
+//! they are made ([`BlockWriter`]), and again once compressed ([`Frames`]).
 
 #[cfg(test)]
 mod tests;
 
+use std::io;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::street::encode::{DICT_KIB, compress_blocks};
 use anyhow::{Result, ensure};
 use omp_core::pack::Writer;
 use omp_core::profile;
@@ -23,18 +30,29 @@ use omp_core::route::{self as core, GRID_ZOOM, Header, SHORTCUT};
 use omp_core::tile::hilbert;
 use omp_core::varint::{put, put_str, zigzag};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ch::{self, AVOID, Ch};
 use crate::geom::P;
-use crate::graph::{self, Graph};
+use crate::graph::{self, Csr, Graph};
+use crate::spill::Spill;
 use crate::street::WayStreets;
+use crate::street::encode::{DICT_KIB, compress_with, sample_step, train};
 use crate::street::grid::segment_cells;
 
 /// `RCHE`'s dictionary, in KiB; its blocks are small, so a smaller one does as well.
 const RCHE_DICT_KIB: usize = 64;
 /// Uncompressed bytes per block of the zstd sections, about.
 pub const BLOCK: usize = 16 << 10;
+/// Blocks per chunk of a spill file: about 1 MiB of them, `RCHE`'s being smaller.
+const SPILL_BLOCKS: usize = 64;
+const SPILL_RCHE_BLOCKS: usize = 1024;
+/// Segments per chunk of their spill file, and how many are made at a time.
+const SPILL_SEGMENTS: usize = 1 << 14;
+const SEGMENT_BATCH: usize = 1 << 20;
+
+/// The path of a spill file, from its name.
+pub type SpillPath<'a> = &'a (dyn Fn(&str) -> PathBuf + 'a);
 
 /// The layout's parameters, chosen in step 3.3 from the pages queries touch (see
 /// `docs/dev/phase3-plan.md`).
@@ -100,6 +118,7 @@ pub struct Sizes {
     pub rgrd: u64,
     pub rcpy: u64,
     pub rjct: u64,
+    /// [`park`] and [`sections`].
     pub encode_s: f64,
 }
 
@@ -109,35 +128,155 @@ impl Sizes {
     }
 }
 
-/// Blocks of a blocked section, `(first, bytes)`.
-type Blocks = Vec<(u32, Vec<u8>)>;
+/// A section's compressed blocks, on disk.
+pub struct Frames {
+    /// Per block: its first key and compressed length.
+    index: Vec<(u32, u32)>,
+    /// The zstd dictionary the blocks were compressed with, empty for none.
+    dict: Vec<u8>,
+    blocks: Spill<Vec<u8>>,
+}
 
-/// A blocked section: its count and its blocks, `(first, bytes)`.
+impl Frames {
+    /// The dictionary's and the blocks' bytes.
+    fn bytes(&self) -> u64 {
+        self.dict.len() as u64
+            + self
+                .index
+                .iter()
+                .map(|&(_, len)| u64::from(len))
+                .sum::<u64>()
+    }
+
+    /// The blocks, in order.
+    fn read(&self) -> impl Iterator<Item = io::Result<Vec<u8>>> {
+        self.blocks.batches().flat_map(|batch| match batch {
+            Ok(b) => b.into_iter().map(Ok).collect(),
+            Err(e) => vec![Err(io::Error::other(format!("{e:#}")))],
+        })
+    }
+}
+
+/// Collects a section's blocks on disk, then compresses them: the dictionary is trained on
+/// samples of all of them.
+struct BlockWriter<'a> {
+    name: &'a str,
+    path: SpillPath<'a>,
+    chunk: usize,
+    raw: Spill<(u32, Vec<u8>)>,
+    blocks: usize,
+    bytes: u64,
+    /// Blocks not on disk yet.
+    done: Vec<(u32, Vec<u8>)>,
+    /// The block being filled and its first key, once there is one.
+    cur: Option<(u32, Vec<u8>)>,
+}
+
+impl<'a> BlockWriter<'a> {
+    /// `chunk` is the blocks per chunk of the spill files.
+    fn new(name: &'a str, path: SpillPath<'a>, chunk: usize) -> Result<Self> {
+        Ok(BlockWriter {
+            name,
+            path,
+            chunk,
+            raw: Spill::create(&path(&format!("{name}-raw")), chunk)?,
+            blocks: 0,
+            bytes: 0,
+            done: Vec::new(),
+            cur: None,
+        })
+    }
+
+    /// Adds whole blocks, `(first key, bytes)`.
+    fn push(&mut self, blocks: &[(u32, Vec<u8>)]) -> Result<()> {
+        self.blocks += blocks.len();
+        self.bytes += blocks.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        self.raw.push(blocks)
+    }
+
+    /// Adds a record that `enc` appends, in a new block if the last has about [`BLOCK`] bytes
+    /// and one `can_start` here with the key `key`. `enc` is told when a block starts, to
+    /// reset its cursors.
+    fn record(
+        &mut self,
+        key: u32,
+        can_start: bool,
+        enc: impl FnOnce(bool, &mut Vec<u8>),
+    ) -> Result<()> {
+        if can_start && self.cur.as_ref().is_some_and(|(_, b)| b.len() >= BLOCK) {
+            self.done.extend(self.cur.take());
+            if self.done.len() >= 64 * self.chunk {
+                let done = std::mem::take(&mut self.done);
+                self.push(&done)?;
+            }
+        }
+        let start = self.cur.is_none();
+        enc(
+            start,
+            &mut self.cur.get_or_insert_with(|| (key, Vec::new())).1,
+        );
+        Ok(())
+    }
+
+    /// Compresses the blocks, with a dictionary of `dict_kib` KiB if that is not 0 and there
+    /// is enough to train on. Also returns their bytes before.
+    fn finish(mut self, dict_kib: usize) -> Result<(Frames, u64)> {
+        let mut done = std::mem::take(&mut self.done);
+        done.extend(self.cur.take().filter(|(_, b)| !b.is_empty()));
+        self.push(&done)?;
+        drop(done);
+        let mut dict = Vec::new();
+        if let Some(step) = sample_step(self.bytes as usize, self.blocks, dict_kib) {
+            let mut samples: Vec<Vec<u8>> = Vec::new();
+            let mut at = 0usize;
+            for batch in self.raw.batches() {
+                let batch = batch?;
+                let n = batch.len();
+                let skip = at.next_multiple_of(step) - at;
+                samples.extend(batch.into_iter().skip(skip).step_by(step).map(|(_, b)| b));
+                at += n;
+            }
+            let samples: Vec<&[u8]> = samples.iter().map(|b| &b[..]).collect();
+            dict = train(&samples, dict_kib);
+        }
+        let mut index = Vec::with_capacity(self.blocks);
+        let mut blocks = Spill::create(&(self.path)(self.name), self.chunk)?;
+        for batch in self.raw.batches() {
+            let (firsts, frames): (Vec<u32>, Vec<Vec<u8>>) =
+                compress_with(batch?, &dict)?.into_iter().unzip();
+            index.extend(
+                firsts
+                    .into_iter()
+                    .zip(frames.iter().map(|b| b.len() as u32)),
+            );
+            blocks.push(&frames)?;
+        }
+        let frames = Frames {
+            index,
+            dict,
+            blocks,
+        };
+        Ok((frames, self.bytes))
+    }
+}
+
+/// A blocked section: its count and its blocks.
 pub struct BlockedSection {
     pub id: [u8; 4],
     pub count: u32,
-    pub blocks: Blocks,
-    /// The zstd dictionary the blocks were compressed with, empty for none.
-    pub dict: Vec<u8>,
+    frames: Frames,
 }
 
 impl BlockedSection {
     fn bytes(&self) -> u64 {
-        16 + self.dict.len() as u64
-            + self
-                .blocks
-                .iter()
-                .map(|(_, b)| 12 + b.len() as u64)
-                .sum::<u64>()
+        16 + 12 * self.frames.index.len() as u64 + self.frames.bytes()
     }
 }
 
 pub struct Sections {
     pub rhdr: Vec<u8>,
-    /// `RCHE`'s blocks of nodes, compressed.
-    pub rche: Vec<Vec<u8>>,
-    /// The dictionary of `rche`'s blocks, empty for none.
-    pub rche_dict: Vec<u8>,
+    /// `RCHE`'s blocks of nodes.
+    rche: Frames,
     pub nodes: u32,
     pub blocked: Vec<BlockedSection>,
 }
@@ -153,16 +292,17 @@ impl Sections {
     pub fn write(&self, w: &mut Writer) -> Result<Vec<omp_core::pack::Section>> {
         let mut out = vec![w.section(core::RHDR, &self.rhdr)?];
         // RCHE: each block runs to the next one's offset, padding included.
-        let head_len = rche_head_len(self.rche.len());
-        let lens = [head_len, self.rche_dict.len() as u64]
+        let Frames { index, dict, .. } = &self.rche;
+        let head_len = rche_head_len(index.len());
+        let lens = [head_len, dict.len() as u64]
             .into_iter()
-            .chain(self.rche.iter().map(|b| b.len() as u64));
+            .chain(index.iter().map(|&(_, len)| u64::from(len)));
         let offsets = w.spanning_offsets(lens);
-        let end = offsets.last().unwrap() + self.rche.last().map_or(0, |b| b.len() as u64);
+        let end = offsets.last().unwrap() + index.last().map_or(0, |&(_, len)| u64::from(len));
         let mut head = Vec::with_capacity(head_len as usize);
         head.extend_from_slice(&self.nodes.to_le_bytes());
-        head.extend_from_slice(&(self.rche.len() as u32).to_le_bytes());
-        for v in [offsets[1], self.rche_dict.len() as u64] {
+        head.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        for v in [offsets[1], dict.len() as u64] {
             head.extend_from_slice(&(v as u32).to_le_bytes());
         }
         for &o in offsets[2..].iter().chain([&end]) {
@@ -171,13 +311,21 @@ impl Sections {
         }
         w.begin_spanning(core::RCHE);
         w.record(&head)?;
-        w.record(&self.rche_dict)?;
-        for b in &self.rche {
-            w.record(b)?;
+        w.record(dict)?;
+        for b in self.rche.read() {
+            w.record(&b?)?;
         }
         out.push(w.end_spanning());
         for b in &self.blocked {
-            out.push(core::write_spanning(w, b.id, b.count, &b.blocks, &b.dict)?);
+            let f = &b.frames;
+            out.push(core::write_spanning(
+                w,
+                b.id,
+                b.count,
+                &f.index,
+                &f.dict,
+                f.read(),
+            )?);
         }
         Ok(out)
     }
@@ -192,11 +340,11 @@ pub struct Order {
 
 /// The top `top` nodes by contraction rank, then the rest, each along a Hilbert curve of
 /// their position (which keeps the edges' target deltas small).
-pub fn node_order(g: &Graph, rank: &[u32], top: u32) -> Order {
+pub fn node_order(coords: &[P], rank: &[u32], top: u32) -> Order {
     let n = rank.len() as u32;
     let top = top.min(n);
     let key = |v: u32| {
-        let p = g.coords[v as usize];
+        let p = coords[v as usize];
         (
             rank[v as usize] < n - top,
             hilbert(24, p[0] >> 8, p[1] >> 8),
@@ -214,10 +362,10 @@ pub fn node_order(g: &Graph, rank: &[u32], top: u32) -> Order {
 /// The node order with a top of about [`Params::top_mib`]: from [`top_guess`], scaled a few
 /// times by what the top's records take once encoded (twice the guess on North America,
 /// whose top edges span a continent).
-fn order_with_top(g: &Graph, h: &Ch, seg_id: &[u32], p: &Params) -> Order {
+fn order_with_top(coords: &[P], small: &[bool], h: &Ch, p: &Params) -> Order {
     let n = h.rank.len() as u32;
     let budget = p.top_mib * f64::from(1 << 20);
-    let mut o = node_order(g, &h.rank, top_guess(h, p.top_mib));
+    let mut o = node_order(coords, &h.rank, top_guess(h, p.top_mib));
     for _ in 0..4 {
         let blocks = o.top.div_ceil(p.block_nodes);
         let bytes: u64 = (0..blocks)
@@ -226,7 +374,7 @@ fn order_with_top(g: &Graph, h: &Ch, seg_id: &[u32], p: &Params) -> Order {
                 let (mut out, mut seg) = (Vec::new(), 0u32);
                 let first = b * p.block_nodes;
                 for new in first..(first + p.block_nodes).min(n) {
-                    encode_node(g, h, &o, seg_id, new, &mut seg, &mut out);
+                    encode_node(small, h, &o, new, &mut seg, &mut out);
                 }
                 out.len() as u64
             })
@@ -236,7 +384,7 @@ fn order_with_top(g: &Graph, h: &Ch, seg_id: &[u32], p: &Params) -> Order {
         if (0.9..=1.0).contains(&ratio) || next == o.top || o.top == n && ratio > 1.0 {
             break;
         }
-        o = node_order(g, &h.rank, next);
+        o = node_order(coords, &h.rank, next);
     }
     o
 }
@@ -248,21 +396,14 @@ fn ch_flags(f: u8) -> u8 {
 
 /// One node's `RCHE` record. Each edge carries its middle node (a shortcut's, as a delta
 /// from the node) or its segment direction (a base edge's, as a delta from the block's
-/// previous one, `seg`), so unpacking reads only the middle nodes.
-fn encode_node(
-    g: &Graph,
-    h: &Ch,
-    o: &Order,
-    seg_id: &[u32],
-    new: u32,
-    seg: &mut u32,
-    out: &mut Vec<u8>,
-) {
+/// previous one, `seg`), so unpacking reads only the middle nodes. The base edges of `h`
+/// have their segment direction as `mid` ([`name_segments`]).
+fn encode_node(small: &[bool], h: &Ch, o: &Order, new: u32, seg: &mut u32, out: &mut Vec<u8>) {
     let v = o.order[new as usize];
     let lists = [h.up.at(v), h.down.at(v)];
     put(
         out,
-        (lists[0].len() as u64) << 1 | u64::from(g.small[v as usize]),
+        (lists[0].len() as u64) << 1 | u64::from(small[v as usize]),
     );
     put(out, lists[1].len() as u64);
     for list in lists {
@@ -276,10 +417,8 @@ fn encode_node(
             prev = t;
             match e.flags & ch::SHORTCUT {
                 0 => {
-                    let s = g.csr.edges[e.mid as usize].seg;
-                    let m = seg_id[(s >> 1) as usize] << 1 | (s & 1);
-                    put(out, zigzag(m as i32 - *seg as i32));
-                    *seg = m;
+                    put(out, zigzag(e.mid as i32 - *seg as i32));
+                    *seg = e.mid;
                 }
                 _ => put(out, zigzag(o.id[e.mid as usize] as i32 - new as i32)),
             }
@@ -287,32 +426,47 @@ fn encode_node(
     }
 }
 
-/// `RCHE`'s blocks and its edge count.
-fn hierarchy(
-    g: &Graph,
+/// Segment direction `s` (`segment << 1 | reversed`) with the segment's new number.
+fn renumbered(seg_id: &[u32], s: u32) -> u32 {
+    seg_id[(s >> 1) as usize] << 1 | (s & 1)
+}
+
+/// Puts the new segment direction of `h`'s base edges in their `mid`, in place of the edge of
+/// `g`, which is not needed after this.
+fn name_segments(g: &Csr, h: &mut Ch, seg_id: &[u32]) {
+    for edges in [&mut h.up.edges, &mut h.down.edges] {
+        edges
+            .par_iter_mut()
+            .filter(|e| e.flags & ch::SHORTCUT == 0)
+            .for_each(|e| e.mid = renumbered(seg_id, g.edges[e.mid as usize].seg));
+    }
+}
+
+/// Encodes `RCHE`'s blocks, still to be compressed.
+fn hierarchy<'a>(
+    small: &[bool],
     h: &Ch,
     o: &Order,
-    seg_id: &[u32],
     block_nodes: u32,
-) -> (Vec<Vec<u8>>, u64) {
+    path: SpillPath<'a>,
+) -> Result<BlockWriter<'a>> {
     let n = o.order.len() as u32;
+    let mut w = BlockWriter::new("rche", path, SPILL_RCHE_BLOCKS)?;
     let starts: Vec<u32> = (0..n).step_by(block_nodes as usize).collect();
-    let list = starts
-        .par_iter()
-        .map(|&first| {
-            let (mut out, mut seg) = (Vec::new(), 0u32);
-            for new in first..(first + block_nodes).min(n) {
-                encode_node(g, h, o, seg_id, new, &mut seg, &mut out);
-            }
-            out
-        })
-        .collect();
-    let edges = o
-        .order
-        .iter()
-        .map(|&v| (h.up.at(v).len() + h.down.at(v).len()) as u64)
-        .sum();
-    (list, edges)
+    for starts in starts.chunks(64 * SPILL_RCHE_BLOCKS) {
+        let blocks: Vec<(u32, Vec<u8>)> = starts
+            .par_iter()
+            .map(|&first| {
+                let (mut out, mut seg) = (Vec::new(), 0u32);
+                for new in first..(first + block_nodes).min(n) {
+                    encode_node(small, h, o, new, &mut seg, &mut out);
+                }
+                (first / block_nodes, out)
+            })
+            .collect();
+        w.push(&blocks)?;
+    }
+    Ok(w)
 }
 
 /// Per segment, the indices in `g.csr.edges` of its forward and backward edges out of the
@@ -365,166 +519,278 @@ pub(crate) fn segment_order(g: &Graph) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     (order, id, home)
 }
 
-fn direction(g: &Graph, o: &Order, edge: u32, end: u32, out: &mut Vec<u8>) {
-    let e = &g.csr.edges[edge as usize];
-    put(out, u64::from(e.time_ds));
-    let uturn = match e.uturn_ds {
-        0 => 0,
-        _ => core::UTURN,
+/// One direction of a [`Seg`].
+#[derive(Serialize, Deserialize)]
+struct SegDir {
+    time_ds: u32,
+    /// The edge's, and [`core::UTURN`].
+    flags: u8,
+    /// The node it enters, if that is a copy and not the plain node at the segment's end.
+    head: Option<u32>,
+}
+
+impl SegDir {
+    /// Edge `edge`, which runs to the plain node `end`.
+    fn new(g: &Graph, edge: u32, end: u32) -> Self {
+        let e = &g.csr.edges[edge as usize];
+        let uturn = match e.uturn_ds {
+            0 => 0,
+            _ => core::UTURN,
+        };
+        SegDir {
+            time_ds: e.time_ds,
+            flags: e.flags | uturn,
+            head: (e.to != end).then_some(e.to),
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        put(out, u64::from(self.time_ds));
+        put(out, u64::from(self.flags));
+        put(out, self.head.map_or(0, |h| u64::from(h) + 1));
+    }
+}
+
+/// A segment as `RGEO` stores it, but with the graph's node numbers until
+/// [`Seg::renumber`].
+#[derive(Serialize, Deserialize)]
+struct Seg {
+    a: u32,
+    b: u32,
+    /// Class, roundabout, small and one-way.
+    bits: u8,
+    /// Its street and 1, or 0.
+    street: u32,
+    label: u32,
+    decimetres: u64,
+    fwd: SegDir,
+    bwd: Option<SegDir>,
+    /// Its first and last points in stored units, how many it has, and the deltas between
+    /// them, encoded.
+    ends: [[u32; 2]; 2],
+    points: u32,
+    deltas: Vec<u8>,
+}
+
+impl Seg {
+    /// Segment `s` of `g`, with its edges from [`segment_edges`].
+    fn new(g: &Graph, streets: &WayStreets, s: u32, [fwd, bwd]: [u32; 2]) -> Self {
+        let seg = &g.segments[s as usize];
+        let info = &g.way_info[seg.way as usize];
+        let street = streets.street(g.ways[seg.way as usize], seg.vertex);
+        let a = source(g, fwd);
+        let b = plain(g, g.csr.edges[fwd as usize].to);
+        let mut pts = g.points(s);
+        for p in &mut pts {
+            *p = [p[0] >> core::SHIFT, p[1] >> core::SHIFT];
+        }
+        let mut deltas = Vec::new();
+        for w in pts.windows(2) {
+            put_delta(&mut deltas, w[0], w[1]);
+        }
+        let oneway = bwd == u32::MAX;
+        Seg {
+            a,
+            b,
+            bits: info.class << 3
+                | u8::from(info.roundabout) << 2
+                | u8::from(g.small_segments[s as usize]) << 1
+                | u8::from(oneway),
+            street: street.map_or(0, |s| s + 1),
+            label: info.label,
+            decimetres: (f64::from(seg.metres) * 10.0).round() as u64,
+            fwd: SegDir::new(g, fwd, b),
+            bwd: (!oneway).then(|| SegDir::new(g, bwd, a)),
+            ends: [pts[0], pts[pts.len() - 1]],
+            points: pts.len() as u32,
+            deltas,
+        }
+    }
+
+    /// Gives its nodes their new numbers.
+    fn renumber(&mut self, id: &[u32]) {
+        let heads = [Some(&mut self.fwd), self.bwd.as_mut()]
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.head.as_mut());
+        for v in heads.chain([&mut self.a, &mut self.b]) {
+            *v = id[*v as usize];
+        }
+    }
+
+    /// Appends its record; `prev_a` and `cur` are the block's last first node and point.
+    fn encode(&self, prev_a: &mut u32, cur: &mut P, out: &mut Vec<u8>) {
+        put(out, zigzag(self.a as i32 - *prev_a as i32));
+        put(out, zigzag(self.b as i32 - self.a as i32));
+        *prev_a = self.a;
+        put(out, u64::from(self.bits));
+        put(out, u64::from(self.street));
+        put(out, u64::from(self.label));
+        put(out, self.decimetres);
+        self.fwd.encode(out);
+        if let Some(bwd) = &self.bwd {
+            bwd.encode(out);
+        }
+        put(out, u64::from(self.points));
+        put_delta(out, *cur, self.ends[0]);
+        out.extend_from_slice(&self.deltas);
+        *cur = self.ends[1];
+    }
+}
+
+fn put_delta(out: &mut Vec<u8>, from: P, to: P) {
+    for i in 0..2 {
+        put(out, zigzag((i64::from(to[i]) - i64::from(from[i])) as i32));
+    }
+}
+
+/// What [`sections`] needs of the graph besides its edges, mostly on disk: everything about
+/// the segments is final but their nodes' numbers.
+pub struct Parked {
+    /// Per node.
+    coords: Spill<P>,
+    small: Vec<bool>,
+    base_nodes: u32,
+    copy_of: Vec<u32>,
+    /// The new number of each segment, and the segments in their new order.
+    seg_id: Spill<u32>,
+    segments: Spill<Seg>,
+    copies: Spill<Copied>,
+    junctions: Spill<(u32, String)>,
+    rnam: BlockedSection,
+    rgrd: BlockedSection,
+    uturn_penalty_s: u32,
+    sizes: Sizes,
+}
+
+/// Takes the graph apart before its hierarchy is built: the edges, for
+/// [`ch::contract`], and the rest. `streets` names the segments.
+pub fn park(mut g: Graph, streets: &WayStreets, path: SpillPath) -> Result<(Csr, Parked)> {
+    let start = Instant::now();
+    let mut sizes = Sizes {
+        segments: g.segments.len() as u64,
+        labels: g.labels.len() as u64,
+        ..Sizes::default()
     };
-    put(out, u64::from(e.flags | uturn));
-    let head = o.id[e.to as usize];
-    put(
-        out,
-        match head == end {
-            true => 0,
-            false => u64::from(head) + 1,
-        },
-    );
+    let coords = Spill::write(&path("coords"), std::mem::take(&mut g.coords))?;
+    let junctions = Spill::write(&path("junctions"), std::mem::take(&mut g.junctions))?;
+
+    // RNAM: label 0 is the empty one, so a segment's label field is its index (0 = none).
+    let mut w = BlockWriter::new("rnam", path, SPILL_BLOCKS)?;
+    for (i, l) in std::mem::take(&mut g.labels).iter().enumerate() {
+        w.record(i as u32, true, |_, out| {
+            for f in l.fields() {
+                put_str(out, f);
+            }
+        })?;
+    }
+    let rnam = BlockedSection {
+        id: core::RNAM,
+        count: sizes.labels as u32,
+        frames: w.finish(0)?.0,
+    };
+
+    let (seg_order, seg_id, home) = segment_order(&g);
+    let rgrd;
+    (rgrd, sizes.cells, sizes.cross_pairs) = grid(&g, &seg_order, &home, path)?;
+    drop(home);
+    let copies = Spill::write(&path("copies"), copied(&g, &seg_id))?;
+    let seg_id = Spill::write(&path("seg-id"), seg_id)?;
+
+    let ends = segment_edges(&g);
+    let mut segments = Spill::create(&path("segments"), SPILL_SEGMENTS)?;
+    for batch in seg_order.chunks(SEGMENT_BATCH) {
+        let batch: Vec<Seg> = batch
+            .par_iter()
+            .map(|&s| Seg::new(&g, streets, s, ends[s as usize]))
+            .collect();
+        for s in &batch {
+            sizes.segment_points += u64::from(s.points);
+            sizes.segments_with_street += u64::from(s.street != 0);
+            sizes.segments_with_label += u64::from(s.label != 0);
+        }
+        segments.push(&batch)?;
+    }
+    sizes.encode_s = start.elapsed().as_secs_f64();
+    let parked = Parked {
+        coords,
+        small: g.small,
+        base_nodes: g.base_nodes,
+        copy_of: g.copy_of,
+        seg_id,
+        segments,
+        copies,
+        junctions,
+        rnam,
+        rgrd,
+        uturn_penalty_s: g.stats.uturn_penalty_s,
+        sizes,
+    };
+    Ok((g.csr, parked))
 }
 
-/// Cuts records into blocks of about [`BLOCK`] bytes and compresses them. `records` are
-/// `(first key of a block starting here, may a block start here)`; `enc` appends record `i`
-/// and is told when a block starts, to reset its cursors.
-fn zstd_blocks(
-    dict_kib: usize,
-    n: usize,
-    key: impl Fn(usize) -> u32,
-    can_start: impl Fn(usize) -> bool,
-    mut enc: impl FnMut(usize, bool, &mut Vec<u8>),
-) -> Result<(Blocks, u64, Vec<u8>)> {
-    let mut raw = Vec::new();
-    let mut cur = Vec::new();
-    let mut first = 0u32;
-    for i in 0..n {
-        let start = i == 0 || cur.len() >= BLOCK && can_start(i);
-        if start && i > 0 {
-            raw.push((first, std::mem::take(&mut cur)));
-        }
-        if start {
-            first = key(i);
-        }
-        enc(i, start, &mut cur);
-    }
-    if !cur.is_empty() {
-        raw.push((first, cur));
-    }
-    let bytes = raw.iter().map(|(_, b)| b.len() as u64).sum();
-    let (blocks, dict) = compress_blocks(raw, dict_kib)?;
-    Ok((blocks, bytes, dict))
-}
-
-/// The routing sections of `g` and its hierarchy `h`. `streets` names the segments.
+/// The routing sections of the graph with the edges `g` and the rest in `parked`, and its
+/// hierarchy `h`.
 pub fn sections(
-    g: &Graph,
-    h: &Ch,
-    streets: &WayStreets,
+    g: Csr,
+    parked: Parked,
+    mut h: Ch,
     p: &Params,
+    path: SpillPath,
 ) -> Result<(Sections, Sizes, Order)> {
     let start = Instant::now();
-    let n = g.csr.nodes() as u32;
+    let n = g.nodes() as u32;
     ensure!(
         h.rank.len() == n as usize,
         "the hierarchy is not of this graph"
     );
-    let (seg_order, seg_id, home) = segment_order(g);
-    let o = order_with_top(g, h, &seg_id, p);
-
-    let (rche_raw, edges) = hierarchy(g, h, &o, &seg_id, p.block_nodes);
-    let (rche, rche_dict) = compress_blocks(
-        rche_raw
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| (i as u32, b))
-            .collect(),
-        RCHE_DICT_KIB,
-    )?;
-    let rche: Vec<Vec<u8>> = rche.into_iter().map(|(_, b)| b).collect();
-    let top_blocks = (o.top.div_ceil(p.block_nodes) as usize).min(rche.len());
-    let top_bytes = rche[..top_blocks].iter().map(|b| b.len() as u64).sum();
+    let mut sizes = parked.sizes;
+    name_segments(&g, &mut h, &parked.seg_id.read()?);
+    drop(g);
+    let o = order_with_top(&parked.coords.read()?, &parked.small, &h, p);
+    let rche = hierarchy(&parked.small, &h, &o, p.block_nodes, path)?;
+    let edges = (h.up.edges.len() + h.down.edges.len()) as u64;
+    drop((h, parked.small));
+    let (rche, _) = rche.finish(RCHE_DICT_KIB)?;
+    let top_blocks = (o.top.div_ceil(p.block_nodes) as usize).min(rche.index.len());
+    let top_bytes = rche.index[..top_blocks]
+        .iter()
+        .map(|&(_, len)| u64::from(len))
+        .sum();
 
     // RGEO.
-    let ends = segment_edges(g);
-    let mut sizes = Sizes::default();
-    let (mut prev_a, mut cur) = (0u32, [0i64; 2]);
-    let (rgeo_blocks, rgeo_raw, rgeo_dict) = zstd_blocks(
-        DICT_KIB,
-        seg_order.len(),
-        |i| i as u32,
-        |_| true,
-        |i, start, out| {
-            if start {
-                (prev_a, cur) = (0, [0, 0]);
-            }
-            let old = seg_order[i] as usize;
-            let [fwd, bwd] = ends[old];
-            let from = source(g, fwd);
-            let fe = &g.csr.edges[fwd as usize];
-            let (a, b) = (o.id[from as usize], o.id[plain(g, fe.to) as usize]);
-            let seg = &g.segments[old];
-            let info = &g.way_info[seg.way as usize];
-            let street = streets.street(g.ways[seg.way as usize], seg.vertex);
-            let pts = g.points(old as u32);
-            sizes.segment_points += pts.len() as u64;
-            sizes.segments_with_street += u64::from(street.is_some());
-            sizes.segments_with_label += u64::from(info.label != 0);
-            put(out, zigzag(a as i32 - prev_a as i32));
-            put(out, zigzag(b as i32 - a as i32));
-            prev_a = a;
-            let bits = u64::from(info.class) << 3
-                | u64::from(info.roundabout) << 2
-                | u64::from(g.small_segments[old]) << 1
-                | u64::from(bwd == u32::MAX);
-            put(out, bits);
-            put(out, street.map_or(0, |s| u64::from(s) + 1));
-            put(out, u64::from(info.label));
-            put(out, (f64::from(seg.metres) * 10.0).round() as u64);
-            direction(g, &o, fwd, b, out);
-            if bwd != u32::MAX {
-                direction(g, &o, bwd, a, out);
-            }
-            put(out, pts.len() as u64);
-            for q in &pts {
-                let q = [
-                    i64::from(q[0] >> core::SHIFT),
-                    i64::from(q[1] >> core::SHIFT),
-                ];
-                put(out, zigzag((q[0] - cur[0]) as i32));
-                put(out, zigzag((q[1] - cur[1]) as i32));
-                cur = q;
-            }
-        },
-    )?;
+    let mut w = BlockWriter::new("rgeo", path, SPILL_BLOCKS)?;
+    let (mut i, mut prev_a, mut cur) = (0u32, 0u32, [0; 2]);
+    for batch in parked.segments.batches() {
+        let mut batch = batch?;
+        batch.par_iter_mut().for_each(|s| s.renumber(&o.id));
+        for s in &batch {
+            w.record(i, true, |start, out| {
+                if start {
+                    (prev_a, cur) = (0, [0; 2]);
+                }
+                s.encode(&mut prev_a, &mut cur, out);
+            })?;
+            i += 1;
+        }
+    }
+    drop(parked.segments);
+    let (frames, rgeo_raw) = w.finish(DICT_KIB)?;
     let rgeo = BlockedSection {
         id: core::RGEO,
-        count: seg_order.len() as u32,
-        blocks: rgeo_blocks,
-        dict: rgeo_dict,
+        count: i,
+        frames,
     };
 
-    // RNAM: label 0 is the empty one, so a segment's label field is its index (0 = none).
-    let labels = &g.labels;
-    let (rnam_blocks, _, _) = zstd_blocks(
-        0,
-        labels.len(),
-        |i| i as u32,
-        |_| true,
-        |i, _, out| {
-            for f in labels[i].fields() {
-                put_str(out, f);
-            }
-        },
+    let (rnam, rgrd) = (parked.rnam, parked.rgrd);
+    let (rcpy, copies) = copies(parked.copies.read()?, &o, path)?;
+    let (rjct, junctions) = junctions(
+        &parked.junctions.read()?,
+        &parked.copy_of,
+        parked.base_nodes,
+        &o,
+        path,
     )?;
-    let rnam = BlockedSection {
-        id: core::RNAM,
-        count: labels.len() as u32,
-        blocks: rnam_blocks,
-        dict: Vec::new(),
-    };
-
-    let (rgrd, cells, cross_pairs) = grid(g, &seg_order, &home)?;
-    let (rcpy, copies) = copies(g, &o, &seg_id)?;
-    let (rjct, junctions) = junctions(g, &o)?;
 
     let mut settings = serde_json::json!({
         "simplify_m": graph::SIMPLIFY_M,
@@ -538,14 +804,14 @@ pub fn sections(
     .as_object()
     .cloned()
     .unwrap_or_default();
-    if g.stats.uturn_penalty_s > 0 {
-        settings.insert(core::UTURN_SETTING.into(), g.stats.uturn_penalty_s.into());
+    if parked.uturn_penalty_s > 0 {
+        settings.insert(core::UTURN_SETTING.into(), parked.uturn_penalty_s.into());
     }
     let header = Header {
         nodes: n,
         edges: edges as u32,
-        segments: seg_order.len() as u32,
-        labels: labels.len() as u32,
+        segments: sizes.segments as u32,
+        labels: sizes.labels as u32,
         block_nodes: p.block_nodes,
         top_nodes: o.top,
         top_bytes,
@@ -555,31 +821,24 @@ pub fn sections(
     sizes = Sizes {
         nodes: u64::from(n),
         edges,
-        segments: seg_order.len() as u64,
-        labels: labels.len() as u64,
-        cells,
-        cross_pairs,
         copies,
         junctions,
         top_nodes: u64::from(o.top),
         top_bytes,
         rhdr: rhdr.len() as u64,
-        rche: rche_head_len(rche.len())
-            + rche_dict.len() as u64
-            + rche.iter().map(|b| b.len() as u64).sum::<u64>(),
+        rche: rche_head_len(rche.index.len()) + rche.bytes(),
         rgeo: rgeo.bytes(),
         rgeo_raw,
         rnam: rnam.bytes(),
         rgrd: rgrd.bytes(),
         rcpy: rcpy.bytes(),
         rjct: rjct.bytes(),
-        encode_s: start.elapsed().as_secs_f64(),
+        encode_s: sizes.encode_s + start.elapsed().as_secs_f64(),
         ..sizes
     };
     let s = Sections {
         rhdr,
         rche,
-        rche_dict,
         nodes: n,
         blocked: vec![rgeo, rnam, rgrd, rcpy, rjct],
     };
@@ -587,7 +846,12 @@ pub fn sections(
 }
 
 /// `RGRD`: per cell, its own segments (a run of IDs) and the others that pass through it.
-fn grid(g: &Graph, seg_order: &[u32], home: &[u32]) -> Result<(BlockedSection, u64, u64)> {
+fn grid(
+    g: &Graph,
+    seg_order: &[u32],
+    home: &[u32],
+    path: SpillPath,
+) -> Result<(BlockedSection, u64, u64)> {
     let mut pairs: Vec<(u32, u32)> = seg_order
         .par_iter()
         .enumerate()
@@ -631,13 +895,9 @@ fn grid(g: &Graph, seg_order: &[u32], home: &[u32]) -> Result<(BlockedSection, u
         cells.push((k, first, i as u32 - first, cross));
     }
     let (mut prev_key, mut prev_cross) = (0u32, 0u32);
-    let (blocks, _, _) = zstd_blocks(
-        0,
-        cells.len(),
-        |i| cells[i].0,
-        |_| true,
-        |i, start, out| {
-            let (k, first, nhome, cross) = &cells[i];
+    let mut w = BlockWriter::new("rgrd", path, SPILL_BLOCKS)?;
+    for (k, first, nhome, cross) in &cells {
+        w.record(*k, true, |start, out| {
             if start {
                 put(out, u64::from(*first));
                 (prev_key, prev_cross) = (*k, 0);
@@ -653,27 +913,29 @@ fn grid(g: &Graph, seg_order: &[u32], home: &[u32]) -> Result<(BlockedSection, u
                     put(out, u64::from(w[1] - w[0]));
                 }
             }
-        },
-    )?;
+        })?;
+    }
     let n = cells.len() as u64;
     Ok((
         BlockedSection {
             id: core::RGRD,
             count: n as u32,
-            blocks,
-            dict: Vec::new(),
+            frames: w.finish(0)?.0,
         },
         n,
         cross_pairs,
     ))
 }
 
-/// `RCPY`: per plain node, its copies and the segment directions each may leave by. With a
+/// A copy of a node: the plain node, the copy, and the segment directions it may leave by, as
+/// `RCPY` stores them.
+type Copied = (u32, u32, Vec<u32>);
+
+/// The copies, with the graph's node numbers but the segments' new ones (`seg_id`). With a
 /// U-turn penalty, each direction is `dir << 1 | uturn`.
-fn copies(g: &Graph, o: &Order, seg_id: &[u32]) -> Result<(BlockedSection, u64)> {
+fn copied(g: &Graph, seg_id: &[u32]) -> Vec<Copied> {
     let uturns = g.stats.uturn_penalty_s > 0;
-    let mut list: Vec<(u32, u32, Vec<u32>)> = g
-        .copy_of
+    g.copy_of
         .par_iter()
         .enumerate()
         .map(|(i, &p)| {
@@ -683,7 +945,7 @@ fn copies(g: &Graph, o: &Order, seg_id: &[u32]) -> Result<(BlockedSection, u64)>
                 .out(c)
                 .iter()
                 .map(|e| {
-                    let dir = seg_id[(e.seg >> 1) as usize] << 1 | (e.seg & 1);
+                    let dir = renumbered(seg_id, e.seg);
                     match uturns {
                         true => dir << 1 | u32::from(e.uturn_ds > 0),
                         false => dir,
@@ -692,18 +954,22 @@ fn copies(g: &Graph, o: &Order, seg_id: &[u32]) -> Result<(BlockedSection, u64)>
                 .collect();
             leaves.sort_unstable();
             leaves.dedup();
-            (o.id[p as usize], o.id[c as usize], leaves)
+            (p, c, leaves)
         })
-        .collect();
+        .collect()
+}
+
+/// `RCPY`: per plain node, its copies and the segment directions each may leave by.
+fn copies(mut list: Vec<Copied>, o: &Order, path: SpillPath) -> Result<(BlockedSection, u64)> {
+    for (p, c, _) in &mut list {
+        (*p, *c) = (o.id[*p as usize], o.id[*c as usize]);
+    }
     list.par_sort_unstable();
     let mut prev = 0u32;
-    let (blocks, _, _) = zstd_blocks(
-        0,
-        list.len(),
-        |i| list[i].0,
-        |i| list[i].0 != list[i - 1].0,
-        |i, start, out| {
-            let (p, c, leaves) = &list[i];
+    let mut w = BlockWriter::new("rcpy", path, SPILL_BLOCKS)?;
+    for (p, c, leaves) in &list {
+        // A node's copies stay in one block; 0 is `prev` before the first, which starts one.
+        w.record(*p, *p != prev, |start, out| {
             if start {
                 prev = *p;
             }
@@ -716,31 +982,35 @@ fn copies(g: &Graph, o: &Order, seg_id: &[u32]) -> Result<(BlockedSection, u64)>
                 put(out, u64::from(if k == 0 { l } else { l - last }));
                 last = l;
             }
-        },
-    )?;
+        })?;
+    }
     let n = list.len() as u64;
     Ok((
         BlockedSection {
             id: core::RCPY,
             count: n as u32,
-            blocks,
-            dict: Vec::new(),
+            frames: w.finish(0)?.0,
         },
         n,
     ))
 }
 
 /// `RJCT`: the exit number at each junction node and its copies.
-fn junctions(g: &Graph, o: &Order) -> Result<(BlockedSection, u64)> {
-    let mut copies: Vec<(u32, u32)> = g
-        .copy_of
+fn junctions(
+    exits: &[(u32, String)],
+    copy_of: &[u32],
+    base_nodes: u32,
+    o: &Order,
+    path: SpillPath,
+) -> Result<(BlockedSection, u64)> {
+    let mut copies: Vec<(u32, u32)> = copy_of
         .iter()
         .enumerate()
-        .map(|(i, &p)| (p, g.base_nodes + i as u32))
+        .map(|(i, &p)| (p, base_nodes + i as u32))
         .collect();
     copies.sort_unstable();
     let mut list: Vec<(u32, &str)> = Vec::new();
-    for (v, r) in &g.junctions {
+    for (v, r) in exits {
         list.push((o.id[*v as usize], r));
         let from = copies.partition_point(|c| c.0 < *v);
         for &(_, c) in copies[from..].iter().take_while(|c| c.0 == *v) {
@@ -749,28 +1019,23 @@ fn junctions(g: &Graph, o: &Order) -> Result<(BlockedSection, u64)> {
     }
     list.sort_unstable();
     let mut prev = 0u32;
-    let (blocks, _, _) = zstd_blocks(
-        0,
-        list.len(),
-        |i| list[i].0,
-        |_| true,
-        |i, start, out| {
-            let (v, r) = list[i];
+    let mut w = BlockWriter::new("rjct", path, SPILL_BLOCKS)?;
+    for &(v, r) in &list {
+        w.record(v, true, |start, out| {
             if start {
                 prev = v;
             }
             put(out, u64::from(v - prev));
             prev = v;
             put_str(out, r);
-        },
-    )?;
+        })?;
+    }
     let n = list.len() as u64;
     Ok((
         BlockedSection {
             id: core::RJCT,
             count: n as u32,
-            blocks,
-            dict: Vec::new(),
+            frames: w.finish(0)?.0,
         },
         n,
     ))

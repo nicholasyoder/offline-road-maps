@@ -118,19 +118,21 @@ impl Blocked {
 }
 
 /// Writes a blocked section as a spanning one: the index is one record and each block
-/// another, so none crosses a chunk boundary. `blocks` are `(first, bytes)`, already
-/// compressed where the section's blocks are, with `dict` (empty for none).
+/// another, so none crosses a chunk boundary. `blocks` are each block's `(first, length)`,
+/// and `frames` their bytes in the same order, already compressed where the section's blocks
+/// are, with `dict` (empty for none).
 pub fn write_spanning(
     w: &mut Writer,
     id: [u8; 4],
     count: u32,
-    blocks: &[(u32, Vec<u8>)],
+    blocks: &[(u32, u32)],
     dict: &[u8],
+    frames: impl IntoIterator<Item = io::Result<Vec<u8>>>,
 ) -> io::Result<Section> {
     let head_len = 16 + 12 * blocks.len() as u64;
     let lens = [head_len, dict.len() as u64]
         .into_iter()
-        .chain(blocks.iter().map(|(_, b)| b.len() as u64));
+        .chain(blocks.iter().map(|&(_, len)| u64::from(len)));
     let offsets = w.spanning_offsets(lens);
     let too_big = || invalid(format!("{} is over 4 GiB", String::from_utf8_lossy(&id)));
     let mut head = Vec::with_capacity(head_len as usize);
@@ -139,16 +141,23 @@ pub fn write_spanning(
     for v in [offsets[1], dict.len() as u64] {
         head.extend_from_slice(&u32::try_from(v).map_err(|_| too_big())?.to_le_bytes());
     }
-    for ((first, b), &offset) in blocks.iter().zip(&offsets[2..]) {
+    for (&(first, len), &offset) in blocks.iter().zip(&offsets[2..]) {
         head.extend_from_slice(&first.to_le_bytes());
         head.extend_from_slice(&u32::try_from(offset).map_err(|_| too_big())?.to_le_bytes());
-        head.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        head.extend_from_slice(&len.to_le_bytes());
     }
     w.begin_spanning(id);
     let start = w.record(&head)?;
     w.record(dict)?;
-    for ((_, b), &offset) in blocks.iter().zip(&offsets[2..]) {
-        let at = w.record(b)?;
+    let mut frames = frames.into_iter();
+    for (&(_, len), &offset) in blocks.iter().zip(&offsets[2..]) {
+        let b = frames
+            .next()
+            .ok_or_else(|| invalid("a block is missing"))??;
+        if b.len() != len as usize {
+            return Err(invalid("a block has the wrong length"));
+        }
+        let at = w.record(&b)?;
         debug_assert_eq!(at - start, offset);
     }
     let s = w.end_spanning();

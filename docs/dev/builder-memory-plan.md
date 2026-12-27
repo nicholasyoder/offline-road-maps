@@ -22,11 +22,11 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M1 Tools and a reference pack | **Done** 2026-12-27 |
 | M2 The location file under a tight limit | **Done** 2026-12-27: no location file, join by ranges of nodes |
 | M3 Streets | **Done** 2026-12-27: 8.0 GiB, was 32.6 |
-| M4 Routing sections | |
+| M4 Routing sections | **Done** 2026-12-27: 8.7 GiB, was 24.2 |
 | M5 Tiles | |
 | M6 Address merge | |
 | M7 Graph and hierarchy | |
-| M8 Search, address tables, finished sections | |
+| M8 Search, address tables, finished sections | In progress: finished sections wait on disk (done in M4) |
 | M9 The whole build under the limit | |
 
 ## How to work
@@ -192,6 +192,25 @@ Prototype 15.2 GiB; 13.7 with the streets built, 10.9 for the table alone. Inclu
 
 ### M4. Routing sections
 
+> **Done 2026-12-27**, in the commit that adds `routing::park`.
+>
+> | North America, full build | Before | Now |
+> |---|---:|---:|
+> | Routing sections, peak of own memory | 24.2 GiB | **8.7 GiB** |
+> | Routing segments (new, between graph and hierarchy) | | 10.2 GiB |
+> | Hierarchy, peak | 28.2 GiB | 22.4 GiB |
+> | Compress and write, peak | 8.9 GiB | 3.8 GiB |
+> | Routing sections, time | 137 s | 142 s, and 19 s for the segments |
+> | Whole build | 2,853 s | 2,675 s |
+>
+> The full North America build without reused stages, one with them, and Ohio with and without addresses are byte-identical to the references.
+>
+> - **`routing::park`** runs before the hierarchy is built. It writes everything of the graph but its edges to disk, the segments already in their new order and complete but for the new node numbers. So `RGEO` needs neither graph nor hierarchy in memory: about 2.4 GiB while it is made. `RNAM` and `RGRD` are finished there.
+> - **`BlockWriter`** sends a section's blocks to disk as they are made, and again once compressed; the dictionary is trained on the same samples as before. The pack is written from there.
+> - **Finished sections, tile entries and the ways' streets** go to disk before the graph is read (from M8). They and the freed admin areas had held about 5 GiB; 0.7 GiB is left at that point.
+> - The peak is now the start of the stage, with the graph's edges (2.7 GiB) and the hierarchy (4.8) in memory.
+> - **Left open:** the segments step holds the whole graph and is the closest to the limit, so M7 should not make the graph bigger. After the hierarchy, only the segment of each edge is needed (4 bytes of 16), so M7 can free the edges earlier. The stage has not been run under a 13 GiB limit, since the stages before it do not fit one. The temporary disk's peak was not measured (M9).
+
 Prototype 16.4 GiB, the highest; 11.6 already at the start of `RGEO`. Ideas, none tried:
 - Write raw `RGEO` blocks (2.1 GiB) and compressed ones to disk as they are made.
 - Load only the graph fields each section needs, and drop them after.
@@ -230,7 +249,7 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 
 - Address tables: 13.2 GiB in the prototype. An `Entry` smaller than 28 bytes, or tables built part by part.
 - The self-check counts while streaming.
-- Finished sections go to disk until the pack is written.
+- ~~Finished sections go to disk until the pack is written.~~ Done in M4.
 
 **Done when** every remaining stage peaks at 11 GiB or less.
 

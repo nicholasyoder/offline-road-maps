@@ -22,9 +22,11 @@
 //!    it is dropped, its places, POIs and labels from the bands, and its postcodes and the
 //!    streets known only from their addresses from the merge.
 //! 5. The car routing graph ([`graph::make`], step 3.1), its own PBF passes after the
-//!    address and search stages have freed their memory, and its contraction hierarchy
-//!    ([`ch::contract`], step 3.2), encoded as the routing sections ([`routing::sections`],
-//!    step 3.3, with segments named by the street table's way map).
+//!    address and search stages have freed their memory and the finished sections are on
+//!    disk; and its contraction hierarchy ([`ch::contract`], step 3.2), encoded as the
+//!    routing sections ([`routing::sections`], step 3.3). All of the graph but its edges
+//!    waits on disk meanwhile ([`routing::park`]), its segments named by the street table's
+//!    way map.
 //! 6. [`write_pack`]: dictionaries trained once from the whole tile store, then tiles
 //!    compressed and written in zoom, then Hilbert order, then the other sections, the
 //!    routing ones last.
@@ -425,24 +427,57 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         &mut streets,
         &mut t,
     )?;
+    // Out of the way of the routing stages: the finished sections, the tile entries and the
+    // ways' streets.
+    let entries = Spill::write(&setup.spill("entries"), bands.entries)?;
+    let way_streets = std::mem::take(&mut streets.way_streets.0);
+    let way_streets = Spill::write(&setup.spill("way-streets"), way_streets)?;
+    let postcodes = streets.postcodes.len();
+    let (sadm, sapl, admin_sizes) = admin_encode::sections(&admin)?;
+    drop(admin);
+    let (sstr, sgeo, street_sizes) = streets.sections;
+    let mut list = vec![
+        (admin_encode::SADM, sadm),
+        (admin_encode::SAPL, sapl),
+        (street_encode::SSTR, sstr),
+        (street_encode::SGEO, sgeo),
+        (grid::SGRD, streets.sgrd),
+    ];
+    let tz_sizes = tzon.map(|(bytes, sizes)| {
+        list.push((tz::TZON, bytes));
+        sizes
+    });
+    list.extend(search_sections.list());
+    let addresses = streets.addresses.map(|a| {
+        list.extend(a.sections.list());
+        (a.sizes, a.rows)
+    });
+    let sections = list
+        .into_iter()
+        .map(|(id, bytes)| {
+            let path = setup.spill(&String::from_utf8_lossy(&id).to_lowercase());
+            let mut spill = Spill::create(&path, 1 << 20)?;
+            spill.push(&bytes)?;
+            Ok((id, spill))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    t.stage("sections parked");
+    let spill = |what: &str| setup.spill(what);
     let routing = cache::stage(Stages::at(&setup.stages, |s| &s.graph), || {
         graph::make(&setup.pbf, 0)
     })?;
     graph::print_stats(&routing.stats);
     t.stage("routing graph");
+    let (csr, parked) = routing::park(routing, &street::WayStreets(way_streets.read()?), &spill)?;
+    t.stage("routing segments");
     let hierarchy = cache::stage(Stages::at(&setup.stages, |s| &s.ch), || {
-        Ok(ch::contract(&routing.csr, &ch::Params::default()))
+        Ok(ch::contract(&csr, &ch::Params::default()))
     })?;
     ch::print_stats(&hierarchy.stats);
     t.stage("routing CH");
-    let way_streets = std::mem::take(&mut streets.way_streets);
-    let (route_sections, route_sizes, _) = routing::sections(
-        &routing,
-        &hierarchy,
-        &way_streets,
-        &routing::Params::default(),
-    )?;
-    drop((way_streets, routing, hierarchy));
+    let params = routing::Params::default();
+    let (route_sections, route_sizes, _) =
+        routing::sections(csr, parked, hierarchy, &params, &spill)?;
     routing::print_sizes(&route_sizes);
     t.stage("routing sections");
     setup.provenance.finish_hashing()?;
@@ -458,8 +493,8 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         &meta::Settings {
             wl: &setup.wl,
             zstd_level: args.zstd_level,
-            postcodes: streets.postcodes.len(),
-            addresses: streets.addresses.as_ref().map(|a| (&a.sizes, &a.rows[..])),
+            postcodes,
+            addresses: addresses.as_ref().map(|(sizes, rows)| (sizes, &rows[..])),
             exclude_license: &args.exclude_license,
             input: &args.input,
             water: setup.water.as_deref(),
@@ -467,28 +502,10 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
             tz: setup.tz.as_deref(),
         },
     );
-    let address_sizes = streets.addresses.as_ref().map(|a| a.sizes.clone());
-    let (sadm, sapl, admin_sizes) = admin_encode::sections(&admin)?;
-    drop(admin);
-    let (sstr, sgeo, street_sizes) = streets.sections;
-    let mut sections = vec![
-        (admin_encode::SADM, sadm),
-        (admin_encode::SAPL, sapl),
-        (street_encode::SSTR, sstr),
-        (street_encode::SGEO, sgeo),
-        (grid::SGRD, streets.sgrd),
-    ];
-    if let Some((bytes, _)) = &tzon {
-        sections.push((tz::TZON, bytes.clone()));
-    }
-    sections.extend(search_sections.list());
-    if let Some(a) = streets.addresses {
-        sections.extend(a.sections.list());
-    }
     let written = write_pack(
         &args,
         &setup,
-        bands.entries,
+        entries.read()?,
         meta,
         sections,
         &route_sections,
@@ -505,7 +522,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         mib(admin_sizes.sapl),
         admin_sizes.sapl_blocks
     );
-    if let Some((_, s)) = &tzon {
+    if let Some(s) = &tz_sizes {
         eprintln!(
             "  time zones: {} zones, {} vertices, TZON {:.2} MiB",
             s.zones,
@@ -517,7 +534,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     street::print_sizes(&street_sizes);
     routing::print_sizes(&route_sizes);
     report::print_search_sizes(&search_sizes);
-    if let Some(s) = &address_sizes {
+    if let Some((s, _)) = &addresses {
         report::print_address_sizes(s);
     }
     eprintln!(
@@ -852,7 +869,7 @@ fn write_pack(
     setup: &Setup,
     mut entries: Vec<Entry>,
     meta: Meta,
-    sections: Vec<([u8; 4], Vec<u8>)>,
+    sections: Vec<([u8; 4], Spill<u8>)>,
     route_sections: &routing::Sections,
     t: &mut Timer,
 ) -> Result<Written> {
@@ -922,7 +939,7 @@ fn write_pack(
     let (tdat, tidx) = tw.finish()?;
     written.extend([tdat, tidx]);
     for (id, bytes) in sections {
-        written.push(w.section(id, &bytes)?);
+        written.push(w.section(id, &bytes.read()?)?);
     }
     written.extend(route_sections.write(&mut w)?);
     drop(store_file);

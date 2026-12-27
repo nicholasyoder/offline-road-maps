@@ -81,23 +81,40 @@ pub const DICT_KIB: usize = 112;
 /// none). Samples are taken evenly, about 100 times the dictionary's size.
 pub fn compress_blocks(blocks: Blocks, dict_kib: usize) -> Result<(Blocks, Vec<u8>)> {
     let raw: usize = blocks.iter().map(|(_, b)| b.len()).sum();
-    let mut dict = Vec::new();
-    if dict_kib > 0 && blocks.len() >= 8 && raw >= 16 * (dict_kib << 10) {
-        let step = (raw / ((dict_kib << 10) * 100)).max(1);
-        let samples: Vec<&[u8]> = blocks.iter().step_by(step).map(|(_, b)| &b[..]).collect();
-        dict = zstd::dict::from_samples(&samples, dict_kib << 10).unwrap_or_default();
-    }
-    let frames = blocks
+    let dict = match sample_step(raw, blocks.len(), dict_kib) {
+        Some(step) => {
+            let samples: Vec<&[u8]> = blocks.iter().step_by(step).map(|(_, b)| &b[..]).collect();
+            train(&samples, dict_kib)
+        }
+        None => Vec::new(),
+    };
+    Ok((compress_with(blocks, &dict)?, dict))
+}
+
+/// Every how many blocks to take a sample for [`train`], of `n` blocks with `raw` bytes in
+/// all; `None` for no dictionary.
+pub fn sample_step(raw: usize, n: usize, dict_kib: usize) -> Option<usize> {
+    let dict = dict_kib << 10;
+    (dict > 0 && n >= 8 && raw >= 16 * dict).then(|| (raw / (dict * 100)).max(1))
+}
+
+/// A dictionary of `dict_kib` KiB, or an empty one if zstd cannot make it.
+pub fn train(samples: &[&[u8]], dict_kib: usize) -> Vec<u8> {
+    zstd::dict::from_samples(samples, dict_kib << 10).unwrap_or_default()
+}
+
+/// Compresses `blocks` with `dict` (empty for none).
+pub fn compress_with(blocks: Blocks, dict: &[u8]) -> Result<Blocks> {
+    blocks
         .into_par_iter()
         .map_init(
-            || zframe::block_compressor(LEVEL, &dict),
+            || zframe::block_compressor(LEVEL, dict),
             |c, (f, b)| -> Result<(u32, Vec<u8>)> {
                 let c = c.as_mut().map_err(|e| anyhow::anyhow!("zstd: {e}"))?;
                 Ok((f, c.compress(&b)?))
             },
         )
-        .collect::<Result<_>>()?;
-    Ok((frames, dict))
+        .collect()
 }
 
 /// `count:u32 nblocks:u32 dict_offset:u32 dict_length:u32 (first:u32 offset:u32 length:u32)*

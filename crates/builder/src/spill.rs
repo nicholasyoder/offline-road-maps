@@ -1,7 +1,8 @@
 //! Spill files: lists parked on disk while a later stage needs the memory
-//! (docs/dev/builder-memory-plan.md). A list is written once, in compressed chunks, and read
-//! back whole or chunk by chunk in parallel. The file is deleted when its [`Spill`] is
-//! dropped; one left by a killed build is overwritten by the next.
+//! (docs/dev/builder-memory-plan.md). A list is written in compressed chunks, whole or a part
+//! at a time, and read back whole, batch by batch, or chunk by chunk in parallel. The file is
+//! deleted when its [`Spill`] is dropped; one left by a killed build is overwritten by the
+//! next.
 
 use std::fs::File;
 use std::io::Write;
@@ -31,6 +32,8 @@ pub struct Spill<T> {
     /// `None` only while dropping: Windows cannot delete an open file.
     file: Option<File>,
     path: PathBuf,
+    /// Items per chunk.
+    chunk: usize,
     chunks: Vec<Chunk>,
     items: PhantomData<fn() -> T>,
 }
@@ -38,6 +41,15 @@ pub struct Spill<T> {
 impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
     /// Writes `items` to `path` and frees them.
     pub fn write(path: &Path, items: Vec<T>) -> Result<Self> {
+        let mut spill = Self::create(path, CHUNK)?;
+        spill.push(&items)?;
+        Ok(spill)
+    }
+
+    /// An empty list at `path`, to be written with [`Spill::push`] in chunks of `chunk` items.
+    /// A chunk should be at most a few MiB, as [`batch_chunks`] of them are in memory at
+    /// once.
+    pub fn create(path: &Path, chunk: usize) -> Result<Self> {
         let file = File::options()
             .read(true)
             .write(true)
@@ -45,28 +57,32 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
             .truncate(true)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
-        let mut spill = Self {
+        Ok(Self {
             file: Some(file),
             path: path.to_owned(),
-            chunks: Vec::with_capacity(items.len().div_ceil(CHUNK)),
+            chunk,
+            chunks: Vec::new(),
             items: PhantomData,
-        };
-        let mut at = 0;
-        for batch in items.chunks(CHUNK * batch_chunks()) {
+        })
+    }
+
+    /// Appends `items`.
+    pub fn push(&mut self, items: &[T]) -> Result<()> {
+        let mut at = self.bytes();
+        for batch in items.chunks(self.chunk * batch_chunks()) {
             let packed: Vec<(usize, Vec<u8>)> = batch
-                .par_chunks(CHUNK)
+                .par_chunks(self.chunk)
                 .map_init(compressor, |c, items| {
                     let raw = postcard::to_stdvec(items)?;
                     let c = c.as_mut().map_err(|e| anyhow::anyhow!("zstd: {e}"))?;
                     Ok((raw.len(), c.compress(&raw)?))
                 })
                 .collect::<Result<_>>()?;
-            for ((raw, bytes), items) in packed.into_iter().zip(batch.chunks(CHUNK)) {
-                spill
-                    .file()
+            for ((raw, bytes), items) in packed.into_iter().zip(batch.chunks(self.chunk)) {
+                self.file()
                     .write_all(&bytes)
-                    .with_context(|| format!("write {}", path.display()))?;
-                spill.chunks.push(Chunk {
+                    .with_context(|| format!("write {}", self.path.display()))?;
+                self.chunks.push(Chunk {
                     at,
                     len: bytes.len(),
                     raw,
@@ -75,7 +91,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
                 at += bytes.len() as u64;
             }
         }
-        Ok(spill)
+        Ok(())
     }
 
     fn file(&self) -> &File {
@@ -104,16 +120,21 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
     /// The whole list, in order. Deletes the file.
     pub fn read(self) -> Result<Vec<T>> {
         let mut out = Vec::with_capacity(self.chunks.iter().map(|c| c.items).sum());
-        for batch in self.chunks.chunks(batch_chunks()) {
+        for batch in self.batches() {
+            out.extend(batch?);
+        }
+        Ok(out)
+    }
+
+    /// The list in order, [`batch_chunks`] chunks at a time.
+    pub fn batches(&self) -> impl Iterator<Item = Result<Vec<T>>> {
+        self.chunks.chunks(batch_chunks()).map(|batch| {
             let parts: Vec<Vec<T>> = batch
                 .par_iter()
                 .map(|c| self.load(c))
                 .collect::<Result<_>>()?;
-            for p in parts {
-                out.extend(p);
-            }
-        }
-        Ok(out)
+            Ok(parts.into_iter().flatten().collect())
+        })
     }
 }
 
@@ -164,6 +185,19 @@ mod tests {
         let s = Spill::<u32>::write(&path, Vec::new()).unwrap();
         assert!(s.map(|v| v.len()).unwrap().is_empty());
         assert!(s.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lists_written_in_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Spill::create(&dir.path().join("a.spill"), 3).unwrap();
+        let items: Vec<Vec<u8>> = (0..1000).map(|i| vec![i as u8; i % 7]).collect();
+        s.push(&items[..10]).unwrap();
+        s.push(&[]).unwrap();
+        s.push(&items[10..]).unwrap();
+        let batches: Vec<_> = s.batches().map(Result::unwrap).collect();
+        assert_eq!(batches.concat(), items);
+        assert_eq!(s.read().unwrap(), items);
     }
 
     #[test]
