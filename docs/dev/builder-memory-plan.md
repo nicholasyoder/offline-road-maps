@@ -19,7 +19,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 
 | Step | State |
 |---|---|
-| M1 Tools and a reference pack | |
+| M1 Tools and a reference pack | **Done** 2026-12-27 |
 | M2 The location file under a tight limit | |
 | M3 Streets | |
 | M4 Routing sections | |
@@ -38,27 +38,27 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 
 ## Measurements
 
-Development machine (Ryzen 7 5700X with 16 threads, 62 GB of RAM, SATA SSDs, data on exFAT). "Today" is the [2026-11-04 baseline](baselines/na-build/stages.txt) (`--bands 3`). "Prototype" is run `na3` (`--bands 26`, 30 GiB limit, built without LTO).
+Development machine (Ryzen 7 5700X with 16 threads, 62 GB of RAM, SATA SSDs, data on exFAT). "Today" is M1's [reference build](baselines/builder-memory/north-america-stages.txt) (`--bands 3`, 56 GiB limit, cold start). "Prototype" is run `na3` (`--bands 26`, 30 GiB limit, built without LTO).
 
-Today's stage peaks are the machine's used memory every 10 s less about 3 GiB for the rest of the system, so they are rough, and short peaks are missed. Only the overall peak, 43.5 GiB, is exact. The prototype's are its own memory every second, without file cache or mapped files.
+Peaks are the program's own memory, sampled every second, without file cache or mapped files. The overall peak of 43.5 GiB quoted above is the resident memory of the [2026-11-04 build](baselines/na-build/stages.txt); the same figure for the reference build is 41.4 GiB.
 
 | Stage | Today, GiB | Prototype, GiB | Today, s | Prototype, s | Step |
 |---|---:|---:|---:|---:|---|
-| Admin areas | 1.8 | 2.4 | 48 | 56 | |
-| Tiles: read and place | 43.5 | 6.0 | } 738 | 226 | M2, M5 |
-| Tiles: cut | about 28 | **12.8** | | 171 | M5 |
-| Addresses: read and merge | about 34 | **13.8** | 807 | 602 | M6 |
-| Streets | about 32 | **15.2** | 93 | 93 | M3 |
-| Address tables | about 28 | **13.2** | 53 | 62 | M8 |
-| Search | about 22 | 9.5 | 31 | 31 | M8 |
-| Routing graph | about 33 | **13.6** | 253 | 242 | M7 |
-| Contraction hierarchy | about 32 | **13.9** | 350 | 452 | M7 |
-| Routing sections | about 25 | **16.4** | 130 | 203 | M4 |
-| Dictionaries | about 25 | 7.1 | 26 | 37 | |
-| Compress and write | about 9 | 7.6 | 128 | 167 | |
-| **Whole build** | **43.5** | **16.4** | **2,694** | **2,389** | |
+| Admin areas | 1.7 | 2.4 | 62 | 56 | |
+| Tiles: read and place | 41.1 | 6.0 | } 653 | 226 | M2, M5 |
+| Tiles: cut | 25.8 | **12.8** | | 171 | M5 |
+| Addresses: read and merge | 38.3 | **13.8** | 893 | 602 | M6 |
+| Streets | 32.6 | **15.2** | 107 | 93 | M3 |
+| Address tables | 33.1 | **13.2** | 63 | 62 | M8 |
+| Search | 12.8 | 9.5 | 35 | 31 | M8 |
+| Routing graph | 36.6 | **13.6** | 229 | 242 | M7 |
+| Contraction hierarchy | 28.2 | **13.9** | 376 | 452 | M7 |
+| Routing sections | 24.2 | **16.4** | 137 | 203 | M4 |
+| Dictionaries | 8.3 | 7.1 | 27 | 37 | |
+| Compress and write | 8.9 | 7.6 | 156 | 167 | |
+| **Whole build** | **41.1** | **16.4** | **2,853** | **2,389** | |
 
-Bold prototype figures are over the 11 GiB aim. The whole-build times include the block index, time zones and other small parts.
+Bold prototype figures are over the 11 GiB aim. The whole-build times include the block index (114 s cold in the reference build), time zones and other small parts. Today's leaves out 118 s spent saving stages for reuse.
 
 Other runs:
 
@@ -107,6 +107,12 @@ Other runs:
 ## Steps
 
 ### M1. Tools and a reference pack
+
+> **Done 2026-12-27**, in the commit that adds `tools/ramtest/`.
+> - **Scripts:** `run.sh` drops whichever `.pbf` files the command names from the cache, and stamps each log line with the time, so `stages.py` needs no guessing. The old logs on the prototype branch do not fit the new `stages.py`.
+> - **References**, from `d833e7e` (its builder is `e4d698b`'s): checksums, logs and stage tables in [baselines/builder-memory](baselines/builder-memory/north-america.sha256); the packs are in `$OMP_WORK/reference/`. Ohio is `9af66342…`, as the prototype gave: 97 s, 3.9 GiB. North America passes `verify`: 9,412.5 MiB, 41.1 GiB of its own memory, 2,971 s including 118 s of saving stages.
+> - **Skipping stages:** `build --reuse-stages` already does it (see [How to test](#how-to-test)). Ohio is byte-identical when saving and when reusing, and with 1 band instead of 3.
+> - North America's saved stages (29 GB) are in `$OMP_WORK/tmp/ramtest/na/cache/`, for M3 and M4; pass `--temp $OMP_WORK/tmp/ramtest/na --bands 3 --reuse-stages`. Not tried yet: a North America build that reuses them, nor a second full one to confirm that its checksums repeat.
 
 - Bring `run.sh` and `stages.py` over from the branch (`tools/ramtest/`) and tidy them: the North America file name is fixed in `run.sh`.
 - Build North America with today's code, under a 56 GiB limit, and keep its checksums. Build the Ohio reference with the five states.
@@ -192,26 +198,36 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 
 ## How to test
 
-**Always run North America under a limit.** An unlimited run once took the desktop down. `run.sh name limit command…` starts the command in its own scope with that limit and no swap, clears the PBF from the cache first, and logs memory every second; `stages.py name` prints the time and peak per stage. Systemd's `13G` means GiB. By hand:
+**Always run North America under a limit.** An unlimited run once took the desktop down. `run.sh name limit command…` (in [tools/ramtest](../../tools/ramtest/run.sh)) starts the command in its own scope with that limit and no swap, drops the PBF from the cache first, and logs the output and, every second, the memory to `name.log` and `name.mem` in the current folder. `stages.py name` prints the time and peak per stage from those. Systemd's `13G` means GiB.
+
+The commands below run from an empty folder outside the repository, with `R` the repository and `B` the builder (`$R/target/release/omp-builder`; copy it elsewhere for a long run, so that a `cargo build` does not replace it).
+
+**Ohio, every commit** (about 100 s a build). `sha256sum -c` must say OK:
 
 ```sh
-systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=0 omp-builder build …
-```
-
-**Ohio, every commit** (about 100 s a build). The SHA-256 must match the reference:
-
-```sh
-omp-builder build $OMP_WORK/inputs/osm/ohio-261001.osm.pbf --out out/ohio --temp tmp --bands 3 --deterministic \
+$R/tools/ramtest/run.sh ohio 13G $B build $OMP_WORK/inputs/osm/ohio-261001.osm.pbf --out out/ohio --temp tmp \
+  --bands 3 --deterministic \
   --addresses US-OH --addresses US-IN --addresses US-DE --addresses US-WV --addresses CA-PE
+(cd out/ohio && sha256sum -c $R/docs/dev/baselines/builder-memory/ohio.sha256)
 ```
 
-Repeat `--addresses` for each state; it does not take a comma-separated list. The prototype gave `9af66342…` with these addresses and `6091e0cd…` without any, the same as the code at `e4d698b`.
+Repeat `--addresses` for each state; it does not take a comma-separated list. Without any addresses, the code at `e4d698b` gives `6091e0cd…`.
 
-**North America, once per step** (about 45 minutes): the stage's peak and time, and the pack against M1's reference:
+**North America, once per step** (about 45 minutes): the stage's peak and time, and the pack against the reference:
 
 ```sh
-omp-builder build $OMP_WORK/inputs/osm/north-america-261001.osm.pbf --out out/north-america \
-  --temp $OMP_WORK/tmp/ramtest --addresses all --deterministic
+$R/tools/ramtest/run.sh na 56G $B build $OMP_WORK/inputs/osm/north-america-261001.osm.pbf --out out/north-america \
+  --temp $OMP_WORK/tmp/ramtest/na --addresses all --bands 3 --deterministic
+(cd out/north-america && sha256sum -c $R/docs/dev/baselines/builder-memory/north-america.sha256)
 ```
+
+The output folder must be named `ohio` or `north-america`, since the chunks are named after it. `--bands` does not change the pack.
+
+**Skipping stages.** `--reuse-stages` saves the admin areas, tiles, merged addresses, graph and hierarchy in `<temp>/cache/`, and later builds with the same input and options load them instead (Ohio: 33 s instead of 97, same pack). So a streets test (M3) need not cut tiles or merge addresses, and a routing sections test (M4) skips everything slow before it. Mind that:
+
+- the key does not cover the code: when a stage's saved type or output changes, bump its version in `build/cache.rs`;
+- a saved stage is read whole into memory and then decoded, so the `(… reused)` row has a peak of its own, which says nothing about the real build;
+- saving a stage with a new key deletes that stage's old file, so give each region its own `--temp`;
+- the check before a commit is a full build, without the option.
 
 Keep the inputs as they are until M9 is done (no `fetch --refresh`), or the references stop matching.

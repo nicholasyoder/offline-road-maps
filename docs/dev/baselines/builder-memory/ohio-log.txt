@@ -1,0 +1,132 @@
+2.9   PBF: 6150 blobs: 5484 with nodes, 659 with ways, 7 with relations; 2.6 s
+2.9 build Ohio: /run/media/nicholas/Data/maps-testing/inputs/osm/ohio-261001.osm.pbf
+3.8   time zones: 0.9 s, peak RSS 145 MiB, now 21
+3.8     pass admin relations: 7 blobs, 0.0 s, decode 0 CPU s, work 0 CPU s
+4.2     pass admin ways: 659 blobs, 0.3 s, decode 4 CPU s, work 1 CPU s
+5.2     pass admin nodes: 5484 blobs, 0.5 s, decode 3 CPU s, work 4 CPU s
+5.3   admin: 2407 areas, 4996 places, 1.4 s, peak RSS 726 MiB
+5.3   admin: 1.5 s, peak RSS 724 MiB, now 69
+5.3  band 0/3
+5.4     pass relations: 7 blobs, 0.0 s, decode 0 CPU s, work 0 CPU s
+6.2     pass ways (mark): 659 blobs, 0.8 s, decode 4 CPU s, work 9 CPU s
+6.2     ways marked: peak RSS 1202 MiB, now 923
+6.8     25967932 needed nodes, 2.0 GiB of locations
+7.2     pass nodes: 5484 blobs, 0.4 s, decode 3 CPU s, work 4 CPU s
+7.2     nodes located: peak RSS 1381 MiB, now 1330
+8.3     pass ways (resolve): 659 blobs, 1.0 s, decode 4 CPU s, work 12 CPU s
+8.3     ways resolved: peak RSS 1601 MiB, now 1374
+8.4     locations freed: peak RSS 1601 MiB, now 967
+8.4   read: 3.1 s, peak RSS 1601 MiB, now 947
+8.4   routes: 5302 road route relations
+8.4     ways                      all  relation  ref only   neither    shield
+8.4     US motorway              13761     97.8%      0.7%      1.6%     98.4%
+8.4     US trunk                  6993     97.3%      0.3%      2.4%     97.3%
+8.4     US primary               27837     79.4%      1.8%     18.9%     80.9%
+8.4     US secondary             32353     47.4%      3.7%     48.9%     49.9%
+8.4     US tertiary              45126     19.2%     18.1%     62.6%     27.3%
+8.4     US all                  126070     52.7%      7.9%     39.4%     56.6%
+8.4     US-IN                      244     34.4%     28.7%     36.9%     37.3%
+8.4     US-KY                      163     88.3%      0.6%     11.0%     88.3%
+8.4     US-MI                       79     43.0%      0.0%     57.0%     43.0%
+8.4     US-OH                   125445     52.6%      7.9%     39.5%     56.6%
+8.4     US-PA                       39     59.0%      0.0%     41.0%     59.0%
+8.4     US-WV                      100     77.0%     12.0%     11.0%     89.0%
+8.4     224 networks; ways per network: US:OH 38089, US:US 17364, US:I 8663, US:OH:Byway 4906, US:ORSB 1889, GLCT 1107, US:OH:STA 988, US:OH:LUC 928, US:OH:MAH 702, US:OH:SUM 663, US:OH:WAY 577, US:OH:FUL 574, US:I:Alternate 554, US:OH:TUS 490, US:OH:FRA 477, US:OH:MED 465, US:OH:WIL 403, US:OH:LOG 382, US:US:Truck 377, US:OH:GAL 333, US:OH:MOE 286, US:US:Business 243, US:OH:OTT 237, US:OH:POR 232, US:OH:SCI 228, US:OH:WOO 216, US:OH:HOL 208, US:OH:CAR 205, US:OH:ERI 178, US:OH:MAD 178, US:OH:GAL:Gallipolis 177, US:OH:COL 168, US:OH:HAS 161, US:WV 155, US:OH:GAL:Green 152, US:OH:ALL 149, US:OH:ASD 133, US:OH:MRW 132, US:OH:HOC 129, US:OH:PER 128
+12.4   water: 4.0 s, peak RSS 1601 MiB, now 947
+12.5   tiles: 0.1 s, peak RSS 1601 MiB, now 898
+12.5  band 1/3
+12.5     pass relations: 7 blobs, 0.0 s, decode 0 CPU s, work 0 CPU s
+13.0     25967932 needed nodes, 2.0 GiB of locations
+13.4     pass nodes: 5484 blobs, 0.4 s, decode 3 CPU s, work 4 CPU s
+13.4     nodes located: peak RSS 1601 MiB, now 1313
+14.6     pass ways (resolve): 659 blobs, 1.2 s, decode 5 CPU s, work 13 CPU s
+14.7     ways resolved: peak RSS 1670 MiB, now 1433
+14.7     locations freed: peak RSS 1670 MiB, now 1026
+14.8   read: 2.2 s, peak RSS 1670 MiB, now 1003
+18.7   water: 4.0 s, peak RSS 1670 MiB, now 1003
+19.1   tiles: 0.4 s, peak RSS 1670 MiB, now 908
+19.1  band 2/3
+19.1     pass relations: 7 blobs, 0.0 s, decode 0 CPU s, work 0 CPU s
+19.6     25967932 needed nodes, 2.0 GiB of locations
+20.0     pass nodes: 5484 blobs, 0.4 s, decode 3 CPU s, work 4 CPU s
+20.0     nodes located: peak RSS 1670 MiB, now 1332
+21.2     pass ways (resolve): 659 blobs, 1.2 s, decode 5 CPU s, work 13 CPU s
+21.3     ways resolved: peak RSS 2042 MiB, now 1810
+21.3     locations freed: peak RSS 2042 MiB, now 1403
+21.5   read: 2.4 s, peak RSS 2042 MiB, now 1395
+25.8   water: 4.3 s, peak RSS 2042 MiB, now 1395
+28.1   tiles: 2.3 s, peak RSS 2103 MiB, now 1016
+28.6     pass address ways: 659 blobs, 0.5 s, decode 4 CPU s, work 4 CPU s
+30.2     pass address nodes: 5484 blobs, 0.4 s, decode 3 CPU s, work 3 CPU s
+31.0   addresses read: 2.9 s, peak RSS 3449 MiB, now 675
+31.2   addresses: OSM 603969 points, 45 ranges, 404639 street ways; 8 points and 0 ranges in no subdivision
+39.4   addresses US-OH: 7223679 records (6307595 strict, 474721 loose, 6028 alias, 57735 fuzzy, 377600 unattached) → 4941837 addresses, 95.28% attached, 703441 units, 367222 of 1382439 ranges kept; 8.2 s, peak RSS 4214 MiB
+48.3   addresses US-IN: 4840503 records (4546 strict, 2524 loose, 0 alias, 41 fuzzy, 4833392 unattached) → 3166278 addresses, 0.18% attached, 74430 units, 1990 of 1060486 ranges kept; 8.2 s, peak RSS 4214 MiB
+49.7   addresses US-DE: 591327 records (0 strict, 0 loose, 0 alias, 0 fuzzy, 591327 unattached) → 507854 addresses, 0.00% attached, 67039 units, 0 of 100566 ranges kept; 1.2 s, peak RSS 4214 MiB
+52.9   addresses US-WV: 1857734 records (20230 strict, 1235 loose, 0 alias, 143 fuzzy, 1836126 unattached) → 1054966 addresses, 1.31% attached, 79449 units, 1130 of 339172 ranges kept; 3.1 s, peak RSS 4214 MiB
+58.6   addresses CA-PE: 169251 records (0 strict, 0 loose, 0 alias, 0 fuzzy, 169251 unattached) → 104397 addresses, 0.00% attached, 16998 units, 0 of 0 ranges kept; 5.4 s, peak RSS 4214 MiB
+58.6   addresses merged: 27.6 s, peak RSS 4214 MiB, now 1165
+60.3   streets: 404639 ways (5535785 vertices) → 434162 pieces (23909 cut at admin 8, 5614 at 5 km) → 250443 streets (154125 by postal town, 96318 by area, 260 capped), 266150 parts (12626 streets with several, at most 14), 1956525 stored points, 215806 km, longest 26.5 km; 1.6 s
+60.3   streets: towns Addresses 154125, Admin 1563, Neighbours 67204, Place 27551; 1343 without admin area, 6112 with alternate names, 27922 with refs
+60.5   grid z14: 76232 cells (63671 with unattached addresses), 378733 cell-street pairs; streets per cell p50 0 p99 81 max 379; SGRD 0.18 MiB (0.54 raw, 35 blocks)
+61.2   streets: 2.6 s, peak RSS 4214 MiB, now 1170
+65.6   addresses: 16 KiB blocks: 4728043 on 194931 streets, 5047289 unattached, 370342 ranges (0 dropped), 7073 codes, 95356 exceptions; ASTR 7.22 MiB (10.90 raw, 695 blocks), ASUF 0.08, AUNI 0.51, ALSE 28.63 (2476 blocks), ARNG 1.96, APCD 0.01; 38.41 MiB, 3.91 bytes per address
+65.9   addresses: 5 subdivisions, 14682494 records (6332371 strict, 478480 loose, 6028 alias, 57919 fuzzy, 7807696 unattached) → 9775332 addresses, 4728043 attached (48.37%), 642 approximate, 941357 units, 370342 of 2882663 ranges kept; 166302 streets known only from 4983467 addresses, 7073 postcodes
+66.1   addresses: 4.8 s, peak RSS 4214 MiB, now 514
+66.1   search: 35833 features, 11726 with alternative names
+66.6   search: 461102 entries (Admin 1451, Place 6744, Street 250443, Poi 22177, Postcode 7073, Feature 6912, AddressStreet 166302); 956 places stand for an admin area, 1451 areas on their own; 35214 with alternative names, 415066 with a town (3014 towns); 81487 tokens, 1181820 postings; 0.4 s
+66.6   search: longest lists: road 89122, drive 75628, street 61095, lane 38554, avenue 37578, court 33309, east 18393, west 18063, north 17297, south 15777, tr 11984, cr 10495, sr 10328, way 9878, place 9460, circle 9309, park 7868, boulevard 5953, northwest 5698, ridge 5137, trail 4668, northeast 4531, hill 4524, creek 4381, run 4341
+66.6   search: 0 tokens left out of postings (over 100000 entries): 
+67.8   search: 16 KiB blocks: SENT 6.17 MiB (12.69 raw: Admin 0.04, Place 0.16, Street 7.33, Poi 0.62, Postcode 0.12, Feature 0.20, AddressStreet 4.21; street names 3.51; 812 blocks); STWN 0.01 MiB, SFST 0.50 MiB, SPST 1.98 MiB; 19.7 bytes per entry in all
+67.9   search: 1.8 s, peak RSS 4214 MiB, now 362
+67.9     pass restrictions: 7 blobs, 0.0 s, decode 0 CPU s, work 0 CPU s
+68.6     pass graph ways: 659 blobs, 0.7 s, decode 4 CPU s, work 7 CPU s
+70.1     pass graph nodes: 5484 blobs, 0.3 s, decode 3 CPU s, work 2 CPU s
+70.6   graph read: 1368506 ways, 11649016 node refs, 2.7 s, peak RSS 4214 MiB
+74.2   graph: 1566581 road and ferry ways read, 1368501 kept (5 ferries, 5 left out for meeting no road); dropped: access 196611, closed 1460, size 4, speed 0; 0 node refs missing
+74.2   graph: nodes: 17033 signals, 22789 passable barriers, 124 toll booths, 2359 blocking barriers (1459 ends added)
+74.2   graph: restrictions: 20859 relations, 19899 for cars, 18366 applied (635 via ways), 1508 missing members, 25 broken; 19276 forbidden paths, 16407 nodes added
+74.2   graph: 2349156 nodes (2332749 before restrictions), 5652581 edges (1676 toll, 10 ferry, 265666 restricted, 104051 entering restricted), longest 4604 s; 0 loops left out
+74.2   graph: 2912391 segments, 8458419 points stored (38.8 MiB), 3127 labels, 1884 exit numbers
+74.2   graph: 10263 components, largest 2326180 nodes; 22976 nodes in 10262 small ones; sizes 1 / 2–9 / 10–99 / 100–999 / 1000+: [4598, 5504, 150, 10, 1]
+74.2   graph: read 2.7 s, edges 3.2 s, restrictions 0.1 s, components 0.2 s, peak RSS 4214 MiB
+74.5   routing graph: 6.6 s, peak RSS 4214 MiB, now 594
+74.7   ch: 2349156 nodes, 5481426 arcs, 0.1 s, peak RSS 4214 MiB
+84.0   ch: 2349156 nodes, 5652581 base edges (5481426 arcs), 4532989 up + 4517333 down edges (1.60 per base edge), 3571498 shortcuts; 6151 flagged edges (4487 shortcuts); 549 rounds, depth 127, longest 180084 s; about 130 MiB; 9.5 s, peak RSS 4214 MiB
+84.1   routing CH: 9.6 s, peak RSS 4214 MiB, now 761
+92.6   routing: 2349156 nodes (1579505 at the top, 20.4 MiB), 9050322 edges, 2912391 segments (8458419 points, 1413994 with a street, 6601 with a label), 3128 labels, 31976 cells (195111 crossings), 16407 copies, 1889 exit numbers; 8.5 s
+92.6   routing: RCHE 29.7 MiB, RGEO 40.8 (70.6 raw), RNAM 0.04, RGRD 0.27, RCPY 0.09, RJCT 0.01, RHDR 0.000; 70.9 MiB in all
+92.7   routing sections: 8.6 s, peak RSS 4214 MiB, now 432
+94.6   dictionaries: 2.0 s, peak RSS 4214 MiB, now 433
+96.5   compress: 1.9 s, peak RSS 4214 MiB, now 988
+97.1   write: 0.6 s, peak RSS 4214 MiB, now 988
+97.1   zoom      tiles     frames       raw MiB    tiles MiB
+97.1   z0            0          0           0.0          0.0
+97.1   z1            1          1           0.0          0.0
+97.2   z2            1          1           0.0          0.0
+97.2   z3            2          3           0.0          0.0
+97.2   z4            2          8           0.0          0.0
+97.2   z5            3         10           0.0          0.0
+97.2   z6            4         19           0.1          0.0
+97.2   z7            7         43           0.3          0.2
+97.2   z8           19        108           0.8          0.6
+97.2   z9           65        416           3.2          2.2
+97.2   z10         210       1343           7.7          5.5
+97.2   z11         702       4363          12.0          9.2
+97.2   z12        2483      14394          23.4         17.3
+97.2   z13        9129      42707          36.3         28.7
+97.2   z14       33636      81058          40.0         31.8
+97.2   all       46264     144474         123.7         95.6
+97.2   left out: 1839 tiles covered by one polygon (z10 2, z11 42, z12 294, z13 1501)
+97.2     water/lake: 1839 tiles, 0.1 MiB raw
+97.2   admin: 2407 areas, SADM 0.07 MiB, SAPL 0.29 MiB (6 blocks)
+97.2   time zones: 5 zones, 186 vertices, TZON 0.00 MiB
+97.2   admin chains, places: 6747 features, 42 in no area, 52 without level 4, 52 without level 6, 4179 without level 8, 2549 in a city, town or village
+97.2   admin chains, pois: 86136 features, 119 in no area, 217 without level 4, 217 without level 6, 20399 without level 8, 64962 in a city, town or village
+97.2   streets: 32 KiB blocks: SSTR 2.22 MiB (8.15 raw, 261 blocks), SGEO 5.28 MiB (6.11 raw, 196 blocks), 9.3 + 22.1 bytes per street
+97.2   routing: 2349156 nodes (1579505 at the top, 20.4 MiB), 9050322 edges, 2912391 segments (8458419 points, 1413994 with a street, 6601 with a label), 3128 labels, 31976 cells (195111 crossings), 16407 copies, 1889 exit numbers; 8.5 s
+97.2   routing: RCHE 29.7 MiB, RGEO 40.8 (70.6 raw), RNAM 0.04, RGRD 0.27, RCPY 0.09, RJCT 0.01, RHDR 0.000; 70.9 MiB in all
+97.2   search: 16 KiB blocks: SENT 6.17 MiB (12.69 raw: Admin 0.04, Place 0.16, Street 7.33, Poi 0.62, Postcode 0.12, Feature 0.20, AddressStreet 4.21; street names 3.51; 812 blocks); STWN 0.01 MiB, SFST 0.50 MiB, SPST 1.98 MiB; 19.7 bytes per entry in all
+97.2   addresses: 16 KiB blocks: 4728043 on 194931 streets, 5047289 unattached, 370342 ranges (0 dropped), 7073 codes, 95356 exceptions; ASTR 7.22 MiB (10.90 raw, 695 blocks), ASUF 0.08, AUNI 0.51, ALSE 28.63 (2476 blocks), ARNG 1.96, APCD 0.01; 38.41 MiB, 3.91 bytes per address
+97.2 wrote /run/media/nicholas/Data/maps-testing/reference/ohio/ohio.omp.000 in 1 chunk(s), 223.3 MiB (tiles 100233531 B, TIDX 360740 B, TDIC 20 dictionaries); 97 s, peak RSS 4214 MiB, temp store 123.7 MiB
+97.2 exit 0

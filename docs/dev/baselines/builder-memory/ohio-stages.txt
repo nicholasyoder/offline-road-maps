@@ -1,0 +1,22 @@
+stage                          s   own GiB  mapped GiB
+block index                  2.9       0.0         0.0
+time zones                   0.9       0.0         0.0
+admin                        1.5       0.7         0.7
+read                         7.8       1.8         1.8
+water                       12.2       1.4         1.4
+tiles                        2.8       2.0         2.0
+addresses read               2.9       3.2         3.2
+addresses merged            27.6       3.9         3.9
+streets                      2.6       1.5         1.5
+addresses                    4.9       2.0         2.0
+search                       1.8       0.7         0.7
+routing graph                6.6       3.9         3.9
+routing CH                   9.6       1.1         1.1
+routing sections             8.6       1.1         1.1
+dictionaries                 1.9       0.8         0.8
+compress                     1.9       1.0         1.0
+write                        0.6       1.0         1.0
+(after the last)             0.1       0.0         0.0
+whole run                   97.2       3.9         3.9
+highest total with file cache: 4.6 GiB
+exit 0
