@@ -20,7 +20,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | Step | State |
 |---|---|
 | M1 Tools and a reference pack | **Done** 2026-12-27 |
-| M2 The location file under a tight limit | |
+| M2 The location file under a tight limit | **Done** 2026-12-27: no location file, join by ranges of nodes |
 | M3 Streets | |
 | M4 Routing sections | |
 | M5 Tiles | |
@@ -96,7 +96,7 @@ Other runs:
 
 ## What went wrong
 
-- **The location file fell out of the cache.** Run `na1`, 14 GiB limit: by the time ways were placed, the file's start had been evicted, and random 4 KiB reads at about 30 MB/s made it crawl. It was stopped. Reading the file back in order first takes 1–13 s and should fix it, but that was only tried under 30 GiB. This is M2.
+- **The location file fell out of the cache.** Run `na1`, 14 GiB limit: by the time ways were placed, the file's start had been evicted, and random 4 KiB reads at about 30 MB/s made it crawl. It was stopped. Reading the file back in order first takes 1–13 s and should fix it, but that was only tried under 30 GiB. (M2: it does fix it, but M2 chose a design without the file.)
 - **The address self-check** killed run `na2` at a 24 GiB limit. The prototype removes it; the real version should count while streaming, not drop the check.
 - **Reading cold is slow.** The index of PBF blocks takes 110 s from a cold disk (33 s warm): small reads with read-ahead pull in most of the 19 GB. On a 16 GB machine the file is never cached, so every pass over it is a real read.
 - `provenance.start_hashing` reads all inputs while the first stage reads the PBF, and competes for the disk.
@@ -121,6 +121,38 @@ Other runs:
 **Done when** the scripts are committed and both references exist, with their checksums in `docs/dev/baselines/`.
 
 ### M2. The location file under a tight limit
+
+> **Done 2026-12-27.** Measured with the prototype; no builder code changed yet (M5 writes it).
+>
+> **Design: split by location.** There is no location file, no memory map and no new dependency.
+> 1. The way pass marks the needed nodes and writes two spill files with matching chunks: the way records (0.5 GiB) and their node references (2.5 GiB).
+> 2. The node pass runs in file order and fills a plain table, 8 bytes a node, for one range of 410 million needed nodes at a time (3.1 GiB; 4 ranges for North America). When a range is full, all reference chunks are read in parallel, and the coordinates of the references in that range go to a third file: for each range, one piece per way chunk (6.8 GiB in all). A node missing from the PBF is a 0.
+> 3. The set and the table are freed. Ways are then placed by reading, for each chunk, its records, its references and its 4 coordinate pieces. A reference's ID says which piece holds its coordinates.
+>
+> Everything is read and written in long runs, so little depends on the cache.
+>
+> **Results**, North America. "Nodes" includes the joins, or reading the file back. Own memory is the highest during both parts.
+>
+> | Design | Limit, GiB | Nodes, s | Ways, s | Both, s | Own, GiB |
+> |---|---:|---:|---:|---:|---:|
+> | Location file, mapped (`na3`) | 30 | 67 | 60 | 126 | 4.5 |
+> | Location file, mapped | 13 | 118 | 129 | 247 | 4.7 |
+> | **Split, whole run from the start** | **13** | **110** | **71** | **181** | **6.3** |
+> | Split, resumed | 13 | 111 | 85 | 195 | 5.3 |
+> | Split, resumed | 12 | 134 | 101 | 235 | 5.3 |
+> | Split, resumed | 8 | 147 | 114 | 261 | 5.2 |
+> | Location file, mapped, resumed | 12 | 119* | 121 | 240 | 3.8 |
+> | Location file, mapped, resumed | 8 | 120* | 262 | 381 | 3.8 |
+> | Location file, positioned reads, resumed | 13 | 119* | 149 | 267 | 3.8 |
+>
+> "Resumed" runs started from saved spill files, dropped from the cache, and lack about 1 GiB that a whole run holds (admin areas, relations). \* These skipped the node pass; its 100 s from the mapped 13 GiB run is added.
+>
+> - The features are the same in every run: an order-independent checksum over all of them, for nodes and for ways. Relations were not part of the checksum.
+> - Reading the file back first does fix the crawl of run `na1`. At 12 GiB the two designs are about equally fast, and one run each with 15–40 s of disk noise does not prove the split faster there. It was chosen because it does not collapse with less cache (8 GiB), and needs neither a map nor a dependency.
+> - Up to the band files, the whole split run took 365 s at 13 GiB. `na3` needed about 330 s at 30 GiB.
+> - Temporary disk while ways are placed: 3.0 GiB of ways, 6.8 of coordinates, and up to 9.4 of band files, about 19 GiB.
+> - **Left open, for M5:** cutting the tiles at 13 GiB was not run (12.8 GiB of its own in the prototype). A smaller table means less memory and more joins: a join took 3–18 s. Fewer threads and Windows were not tried.
+> - The experiment and its logs are on the branch `builder-memory-m2-experiment`, on the owner's machine only, like the prototype: `OMP_LOCS=split`, `map` or `pread`; logs in `tools/ramtest/logs/m2/`.
 
 Run the prototype's tile stage alone (`OMP_STOP=bands`) on North America at 13 GiB, and at 12. The step needs 4.8 GiB of its own and wants 7.8 GiB of cache, so 13 is close.
 
@@ -152,7 +184,7 @@ Prototype 16.4 GiB, the highest; 11.6 already at the start of `RGEO`. Ideas, non
 
 ### M5. Tiles
 
-Reading ways and nodes once, with M2's design. The largest band sets the peak, 12.8 GiB with 26 bands. Ideas:
+Reading ways and nodes once, with [M2's design](#m2-the-location-file-under-a-tight-limit). The largest band sets the peak, 12.8 GiB with 26 bands. Ideas:
 - Split by zoom 6 tile, or into groups of similar size, instead of by column. The densest columns are several times the rest.
 - Relation members' coordinates (1.3 GiB) to disk.
 - Decide what `--bands` means afterwards: probably chosen by the builder, and the option dropped.
