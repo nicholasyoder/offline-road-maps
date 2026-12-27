@@ -1,15 +1,16 @@
 //! Cuts features into a z0–z14 tile pyramid.
 //!
 //! Each feature is clipped down a quadtree: a child tile clips its parent's fragment, and
-//! fragments that fit entirely in a child are borrowed, not copied. Zooms below
-//! [`SPLIT_ZOOM`] are cut from only the features shown there; from it down, each split tile
-//! is cut on its own from the features its bbox touches, so memory stays at a few split
-//! tiles' features rather than the whole region's at every low zoom. V2 sections are written
-//! to a temp file ([`Store`]), compressed when the pack is written.
+//! fragments that fit entirely in a child are borrowed, not copied. The features wait on disk,
+//! already cut into cells ([`cells`]): the split tiles at [`SPLIT_ZOOM`], and fewer, bigger
+//! ones above it, with only the features shown there. [`cut_pyramid`] loads as many cells at
+//! once as fit in its memory budget. V2 sections are written to a temp file ([`Store`]),
+//! compressed when the pack is written.
 //!
 //! Also here: quantizing and simplifying a tile's features ([`encode`]), dictionary training
 //! ([`dict`]), and the ocean polygons ([`water`]).
 
+pub mod cells;
 pub mod dict;
 pub mod encode;
 pub mod water;
@@ -29,10 +30,15 @@ use serde::{Deserialize, Serialize};
 use omp_core::tile::{EXTENT_BITS, Enc, Geom, Point, encode_layer};
 
 use crate::geom::{self, BBox, Geometry, Rect};
+use crate::mib;
 use crate::pbf::features::Feature;
+use cells::{Cell, Cells};
 
 pub const MAX_ZOOM: u8 = 14;
 const SPLIT_ZOOM: u8 = 6;
+/// Features in memory at once while the tiles are cut, by [`cells::Cell::heap`]. Cutting them
+/// takes about as much again.
+const CUT_BYTES: u64 = 3 << 30;
 /// Clip buffer around each tile, in grid units (of 4096).
 const BUFFER: i64 = 64;
 
@@ -137,6 +143,14 @@ pub fn minzooms(wl: &Whitelist) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Per layer, the last zoom it is put in: its `maxzoom`, else z14.
+fn maxzooms(wl: &Whitelist) -> Vec<u8> {
+    wl.layers
+        .iter()
+        .map(|l| l.maxzoom.unwrap_or(MAX_ZOOM))
+        .collect()
+}
+
 /// The first zoom feature `f` appears in, `u8::MAX` if never; `minzoom` is [`minzooms`].
 pub fn feature_minzoom(minzoom: &[Vec<u8>], f: &Feature) -> u8 {
     let class = minzoom[f.layer as usize][f.class as usize];
@@ -157,36 +171,8 @@ fn split_tiles(b: BBox) -> impl Iterator<Item = (u32, u32)> {
         .filter(move |&(x, y)| geom::bbox_overlaps(&b, &tile_rect(SPLIT_ZOOM, x, y)))
 }
 
-/// The part of the pyramid one band of `build --bands n` cuts: the split tiles in columns
-/// with `x % n == k`, and z0–z5 in band 0. Each tile is cut in exactly one band, so the
-/// bands' tile bytes add up. Every feature is "owned" by the band of the column its bbox
-/// starts in, for per-feature totals that should not count a feature twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Band {
-    pub k: u32,
-    pub n: u32,
-}
-
-impl Band {
-    fn has(self, x: u32) -> bool {
-        x % self.n == self.k
-    }
-
-    pub fn owns(self, b: BBox) -> bool {
-        self.has(b.min[0] >> (32 - u32::from(SPLIT_ZOOM)))
-    }
-
-    /// Whether this band needs a feature with bounds `b` and minimum zoom `minzoom`.
-    pub fn keeps(self, b: BBox, minzoom: u8) -> bool {
-        self.n == 1
-            || self.owns(b)
-            || (self.k == 0 && minzoom < SPLIT_ZOOM)
-            || (minzoom <= MAX_ZOOM && split_tiles(b).any(|(x, _)| self.has(x)))
-    }
-}
-
-/// Cuts band `band` of the pyramid and appends its V2 payloads to `store`.
-pub fn cut_pyramid(features: &[Feature], wl: &Whitelist, store: &mut Store, band: Band) -> Stats {
+/// Cuts the pyramid from the features added to `cells` and appends its V2 payloads to `store`.
+pub fn cut_pyramid(cells: &mut Cells, wl: &Whitelist, store: &mut Store) -> Result<Stats> {
     // A left-out tile is drawn from its nearest stored ancestor (format.md). That relies on
     // simplification moving an edge less than the half buffer a child's buffer is in its
     // parent's grid, so no simplified coastline reaches into a full-ocean child's square.
@@ -216,58 +202,57 @@ pub fn cut_pyramid(features: &[Feature], wl: &Whitelist, store: &mut Store, band
             .collect(),
         store: Mutex::new(store),
         minzoom,
-        maxzoom: wl
-            .layers
-            .iter()
-            .map(|l| l.maxzoom.unwrap_or(MAX_ZOOM))
-            .collect(),
+        maxzoom: maxzooms(wl),
     };
-    let minzoom = |f: &Feature| feature_minzoom(&ctx.minzoom, f);
-    let low: Vec<Frag> = features
-        .iter()
-        .filter(|f| minzoom(f) < SPLIT_ZOOM)
-        .map(|f| Frag {
-            f,
-            bbox: f.geom.bbox(),
-            geom: Cow::Borrowed(&f.geom),
-        })
-        .collect();
-    if band.k == 0 {
-        walk(&ctx, 0, 0, 0, &low, SPLIT_ZOOM - 1);
+    let list = cells.finish()?;
+    let count = list.len();
+    let largest = list.iter().map(|c| c.heap).max().unwrap_or(0);
+    let batches = batches(list, CUT_BYTES);
+    eprintln!(
+        "    {count} cells, {:.0} MiB on disk; the largest takes {:.0} MiB; cut in {} batches",
+        mib(cells.bytes()),
+        mib(largest),
+        batches.len()
+    );
+    for batch in batches {
+        batch.into_par_iter().try_for_each(|c| {
+            let features = cells.load(&c)?;
+            let frags: Vec<Frag> = features
+                .iter()
+                .map(|f| Frag {
+                    f,
+                    bbox: f.geom.bbox(),
+                    geom: Cow::Borrowed(&f.geom),
+                })
+                .collect();
+            walk(&ctx, c.z, c.x, c.y, &frags, c.last);
+            anyhow::Ok(())
+        })?;
+        crate::release_memory();
     }
-    drop(low);
-
-    // (split tile, feature) for every tile a feature's bbox touches.
-    let n = 1u32 << SPLIT_ZOOM;
-    let mut split: Vec<(u32, u32)> = features
-        .par_iter()
-        .enumerate()
-        .filter(|(_, f)| minzoom(f) <= MAX_ZOOM)
-        .flat_map_iter(|(i, f)| {
-            split_tiles(f.geom.bbox())
-                .filter(|&(x, _)| band.has(x))
-                .map(move |(x, y)| (y * n + x, i as u32))
-        })
-        .collect();
-    split.par_sort_unstable();
-    split.par_chunk_by(|a, b| a.0 == b.0).for_each(|group| {
-        let (x, y) = (group[0].0 % n, group[0].0 / n);
-        let rect = tile_rect(SPLIT_ZOOM, x, y);
-        let frags: Vec<Frag> = group
-            .iter()
-            .filter_map(|&(_, i)| {
-                let f = &features[i as usize];
-                cut(f, &f.geom, f.geom.bbox(), &rect)
-            })
-            .collect();
-        walk(&ctx, SPLIT_ZOOM, x, y, &frags, MAX_ZOOM);
-    });
 
     let mut stats = Stats::default();
     for s in ctx.stats {
         stats.merge(s.into_inner().unwrap());
     }
-    stats
+    Ok(stats)
+}
+
+/// The cells in groups of at most `max` bytes of features, the biggest first; a cell bigger
+/// than that is a group of its own.
+fn batches(mut cells: Vec<Cell>, max: u64) -> Vec<Vec<Cell>> {
+    cells.sort_by_key(|c| std::cmp::Reverse(c.heap));
+    let mut out: Vec<(u64, Vec<Cell>)> = Vec::new();
+    for c in cells {
+        match out.iter_mut().find(|(sum, _)| sum + c.heap <= max) {
+            Some((sum, batch)) => {
+                *sum += c.heap;
+                batch.push(c);
+            }
+            None => out.push((c.heap, vec![c])),
+        }
+    }
+    out.into_iter().map(|(_, batch)| batch).collect()
 }
 
 fn tile_rect(z: u8, x: u32, y: u32) -> Rect {
@@ -590,7 +575,10 @@ fn join_parts(parts: Vec<Vec<Point>>, reversible: bool) -> Vec<Vec<Point>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::geom::P;
 
     #[test]
     fn joins_line_parts() {
@@ -677,29 +665,157 @@ mod tests {
         assert!(!covers_tile(&poly(-63, 4160)));
     }
 
-    #[test]
-    fn bands_partition_split_tiles() {
-        let bands: Vec<Band> = (0..3).map(|k| Band { k, n: 3 }).collect();
-        // A bbox spanning several z6 columns: every band keeps it, exactly one owns it.
-        let col = 1u32 << (32 - u32::from(SPLIT_ZOOM));
-        let b = BBox {
-            min: [10 * col + 5, 20 * col],
-            max: [13 * col, 20 * col + 9],
+    /// The pyramid of `features` cut in memory, without cells: z0–z5 from the top down, and
+    /// each split tile from the whole features.
+    fn cut_whole(features: &[Feature], wl: &Whitelist, store: &mut Store) {
+        let ctx = Ctx {
+            wl,
+            minzoom: minzooms(wl),
+            maxzoom: maxzooms(wl),
+            ocean: None,
+            stats: (0..=rayon::current_num_threads())
+                .map(|_| Mutex::default())
+                .collect(),
+            store: Mutex::new(store),
         };
-        assert!(bands.iter().all(|band| band.keeps(b, MAX_ZOOM)));
-        assert_eq!(bands.iter().filter(|band| band.owns(b)).count(), 1);
-        // A small feature inside one column, away from its edges.
-        let small = BBox {
-            min: [10 * col + col / 2, 20 * col + col / 2],
-            max: [10 * col + col / 2 + 9, 20 * col + col / 2 + 9],
+        let part = |f| Frag {
+            f,
+            bbox: f.geom.bbox(),
+            geom: Cow::Borrowed(&f.geom),
         };
-        let keepers: Vec<u32> = bands
+        let low: Vec<Frag> = features
             .iter()
-            .filter(|band| band.keeps(small, MAX_ZOOM))
-            .map(|band| band.k)
+            .filter(|f| feature_minzoom(&ctx.minzoom, f) < SPLIT_ZOOM)
+            .map(part)
             .collect();
-        assert_eq!(keepers, [10 % 3]);
-        // Low-zoom features also go to band 0, for z0–z5.
-        assert!(bands[0].keeps(small, 3));
+        walk(&ctx, 0, 0, 0, &low, SPLIT_ZOOM - 1);
+        for y in 0..1 << SPLIT_ZOOM {
+            for x in 0..1 << SPLIT_ZOOM {
+                let rect = tile_rect(SPLIT_ZOOM, x, y);
+                let frags: Vec<Frag> = features
+                    .iter()
+                    .filter(|f| feature_minzoom(&ctx.minzoom, f) <= MAX_ZOOM)
+                    .filter_map(|f| cut(f, &f.geom, f.geom.bbox(), &rect))
+                    .collect();
+                walk(&ctx, SPLIT_ZOOM, x, y, &frags, MAX_ZOOM);
+            }
+        }
+    }
+
+    /// Features of every layer and class, from a few units to a sixteenth of the world long. The
+    /// long ones are thin, or z14 would have millions of tiles.
+    fn scattered(wl: &Whitelist) -> Vec<Feature> {
+        let mut seed = 7u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut out = Vec::new();
+        for (layer, l) in wl.layers.iter().enumerate() {
+            for class in 0..l.classes.len() {
+                for size in [12, 17, 23, 28] {
+                    let at = [0, 1].map(|_| (1 << 29) + random(1 << 31) as i64);
+                    let mut near = |n: usize| -> Vec<P> {
+                        (0..n)
+                            .map(|_| {
+                                let (dx, dy) = (random(1 << size), random(1 << size.min(19)));
+                                [at[0] + dx as i64, at[1] + dy as i64].map(|v| v as u32)
+                            })
+                            .collect()
+                    };
+                    let geom = match (class + size) % 3 {
+                        0 => Geometry::Point(near(1)[0]),
+                        1 => Geometry::Lines(vec![near(9), near(2)]),
+                        _ => {
+                            let (a, b) = (near(1)[0], 1 << (size - 1));
+                            let (x, y) = (a[0] + b, a[1] + b.min(1 << 19));
+                            Geometry::Polygon(vec![vec![a, [x, a[1]], [x - b / 5, y], [a[0], y]]])
+                        }
+                    };
+                    out.push(Feature {
+                        // One in four from another source than OSM.
+                        id: out.len() as i64,
+                        layer: layer as u8,
+                        class: class as u16,
+                        geom,
+                        props: vec![(0, format!("{class}").into())],
+                        minzoom: (size == 17).then_some(9),
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|f| (f.id & 3 == 3, f.layer, f.id, f.class));
+        out
+    }
+
+    #[test]
+    fn cells_give_the_tiles_of_whole_features() {
+        let wl = Whitelist::parse(omp_core::whitelist::DEFAULT).unwrap();
+        let features = scattered(&wl);
+        let dir = tempfile::tempdir().unwrap();
+        // Each tile layer's place and bytes.
+        let tiles = |name: &str, cut: &dyn Fn(&mut Store)| {
+            let path = dir.path().join(name);
+            let mut store = Store::create(&path).unwrap();
+            cut(&mut store);
+            let (entries, _) = store.finish().unwrap();
+            let file = File::open(&path).unwrap();
+            entries
+                .iter()
+                .map(|e| ((e.z, e.x, e.y, e.layer), dict::read(&file, e)))
+                .collect::<Vec<_>>()
+        };
+        let whole = tiles("whole", &|store| cut_whole(&features, &wl, store));
+        assert!((0..=MAX_ZOOM).all(|z| whole.iter().any(|t| t.0.0 == z)));
+
+        let path = dir.path().join("cells");
+        let kept = HashMap::from([(8, vec![("alt_name".to_owned(), "Eight".to_owned())])]);
+        let from_cells = tiles("from-cells", &|store| {
+            let mut cells = Cells::create(&path, &wl, vec![0, 1, 2]).unwrap();
+            // In another order, from many threads.
+            features
+                .par_chunks(7)
+                .rev()
+                .for_each(|f| cells.add(f, &kept).unwrap());
+            cut_pyramid(&mut cells, &wl, store).unwrap();
+
+            // The points of the layers asked for come back whole, once each.
+            let mut points = Vec::new();
+            cells
+                .points(|f, tags| {
+                    assert!(tags.keys().all(|id| *id == 8));
+                    points.extend(f);
+                })
+                .unwrap();
+            points.sort_by_key(|f| f.id);
+            let mut want: Vec<Feature> = features
+                .iter()
+                .filter(|f| f.layer < 3 && matches!(f.geom, Geometry::Point(_)))
+                .cloned()
+                .collect();
+            want.sort_by_key(|f| f.id);
+            assert!(!want.is_empty());
+            assert_eq!(points, want);
+        });
+        assert!(whole == from_cells);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn batches_stay_within_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let wl = Whitelist::parse(omp_core::whitelist::DEFAULT).unwrap();
+        let mut cells = Cells::create(&dir.path().join("c"), &wl, Vec::new()).unwrap();
+        cells.add(&scattered(&wl), &HashMap::new()).unwrap();
+        let mut list = cells.finish().unwrap();
+        list.truncate(6);
+        for (c, heap) in list.iter_mut().zip([1, 5, 12, 4, 6, 3]) {
+            c.heap = heap;
+        }
+        let sizes: Vec<Vec<u64>> = batches(list, 10)
+            .iter()
+            .map(|b| b.iter().map(|c| c.heap).collect())
+            .collect();
+        assert_eq!(sizes, [vec![12], vec![6, 4], vec![5, 3, 1]]);
     }
 }

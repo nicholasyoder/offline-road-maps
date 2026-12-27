@@ -12,11 +12,11 @@ use crate::geom::P;
 /// A set holds one empty slot per 2^22 IDs, 16,384 slots.
 const CAPACITY: u64 = 1 << 36;
 
-fn pack(p: P) -> u64 {
+pub(super) fn pack(p: P) -> u64 {
     (u64::from(p[0]) << 32) | u64::from(p[1])
 }
 
-fn unpack(v: u64) -> P {
+pub(super) fn unpack(v: u64) -> P {
     [(v >> 32) as u32, v as u32]
 }
 
@@ -28,24 +28,6 @@ pub struct NodeSet {
 
 const PAGE_BITS: u64 = 1 << 22;
 const PAGE_WORDS: usize = (PAGE_BITS / 64) as usize;
-
-impl Clone for NodeSet {
-    fn clone(&self) -> Self {
-        let copy = |words: &[AtomicU64]| -> Box<[AtomicU64]> {
-            words
-                .iter()
-                .map(|w| AtomicU64::new(w.load(Ordering::Relaxed)))
-                .collect()
-        };
-        Self {
-            pages: self
-                .pages
-                .iter()
-                .map(|p| p.get().map(|w| OnceLock::from(copy(w))).unwrap_or_default())
-                .collect(),
-        }
-    }
-}
 
 impl NodeSet {
     pub fn new() -> Self {
@@ -84,10 +66,6 @@ impl NodeSet {
                 .get()
                 .is_some_and(|w| w[word].load(Ordering::Relaxed) & mask != 0)
         })
-    }
-
-    pub fn heap_bytes(&self) -> u64 {
-        self.pages.iter().filter(|p| p.get().is_some()).count() as u64 * PAGE_BITS / 8
     }
 }
 
@@ -151,13 +129,22 @@ impl NodeRanks {
         self.len
     }
 
-    /// The set, without the ranks.
-    pub fn into_set(self) -> NodeSet {
-        self.set
-    }
-
-    pub fn heap_bytes(&self) -> u64 {
-        self.set.heap_bytes() + self.ranks.iter().map(|r| r.len() as u64 * 8).sum::<u64>()
+    /// The members cut into ranges of at most `max` (but no shorter than a page of the set):
+    /// the first ID and the first rank of each. The first range starts at the lowest ID.
+    pub fn ranges(&self, max: u64) -> Vec<(i64, u64)> {
+        let mut out = vec![(i64::MIN, 0)];
+        let starts = self.ranks.iter().enumerate();
+        let mut pages = starts
+            .filter_map(|(page, r)| Some((page, *r.first()?)))
+            .peekable();
+        while let Some((page, first)) = pages.next() {
+            let end = pages.peek().map_or(self.len, |p| p.1);
+            let start = out.last().expect("never empty").1;
+            if end - start > max && first > start {
+                out.push(((page as u64 * PAGE_BITS) as i64, first));
+            }
+        }
+        out
     }
 }
 
@@ -202,15 +189,6 @@ impl RankedLocations {
     pub fn len(&self) -> usize {
         self.slots.len()
     }
-
-    pub fn heap_bytes(&self) -> u64 {
-        self.ranks.heap_bytes() + self.slots.len() as u64 * 8
-    }
-
-    /// The set of nodes, freeing the locations: for the next band, which needs the same nodes.
-    pub fn into_set(self) -> NodeSet {
-        self.ranks.into_set()
-    }
 }
 
 #[cfg(test)]
@@ -229,7 +207,23 @@ mod tests {
         // Past the cap, or negative: an error, not a node quietly left out.
         assert!(s.insert(1 << 36).is_err() && s.insert(-1).is_err());
         assert!(!s.contains(1 << 36));
-        assert_eq!(s.heap_bytes(), 3 * PAGE_BITS / 8);
+    }
+
+    #[test]
+    fn rank_ranges() {
+        let s = NodeSet::new();
+        let page = PAGE_BITS as i64;
+        for id in [3, 4, 5, page, page + 1, 4 * page, 9 * page + 7] {
+            s.insert(id).unwrap();
+        }
+        let ranks = NodeRanks::new(s);
+        assert_eq!(ranks.ranges(100), [(i64::MIN, 0)]);
+        // The first page is over the limit by itself; the last two fit together.
+        assert_eq!(ranks.ranges(2), [(i64::MIN, 0), (page, 3), (4 * page, 5)]);
+        for (id, first) in &ranks.ranges(1)[1..] {
+            assert!(ranks.rank(*id).is_none_or(|r| r == *first));
+        }
+        assert_eq!(NodeRanks::new(NodeSet::new()).ranges(1), [(i64::MIN, 0)]);
     }
 
     #[test]

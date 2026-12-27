@@ -23,7 +23,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M2 The location file under a tight limit | **Done** 2026-12-27: no location file, join by ranges of nodes |
 | M3 Streets | **Done** 2026-12-27: 8.0 GiB, was 32.6 |
 | M4 Routing sections | **Done** 2026-12-27: 8.7 GiB, was 24.2 |
-| M5 Tiles | |
+| M5 Tiles | **Done** 2026-12-27: 6.9 GiB, was 41.1 |
 | M6 Address merge | |
 | M7 Graph and hierarchy | |
 | M8 Search, address tables, finished sections | In progress: finished sections wait on disk (done in M4) |
@@ -112,7 +112,7 @@ Other runs:
 > - **Scripts:** `run.sh` drops whichever `.pbf` files the command names from the cache, and stamps each log line with the time, so `stages.py` needs no guessing. The old logs on the prototype branch do not fit the new `stages.py`.
 > - **References**, from `d833e7e` (its builder is `e4d698b`'s): checksums, logs and stage tables in [baselines/builder-memory](baselines/builder-memory/north-america.sha256); the packs are in `$OMP_WORK/reference/`. Ohio is `9af66342…`, as the prototype gave: 97 s, 3.9 GiB. North America passes `verify`: 9,412.5 MiB, 41.1 GiB of its own memory, 2,971 s including 118 s of saving stages.
 > - **Skipping stages:** `build --reuse-stages` already does it (see [How to test](#how-to-test)). Ohio is byte-identical when saving and when reusing, and with 1 band instead of 3.
-> - North America's saved stages (29 GB) are in `$OMP_WORK/tmp/ramtest/na/cache/`, for M3 and M4; pass `--temp $OMP_WORK/tmp/ramtest/na --bands 3 --reuse-stages`. Not tried yet: a North America build that reuses them, nor a second full one to confirm that its checksums repeat.
+> - North America's saved stages (29 GB) are in `$OMP_WORK/tmp/ramtest/na/cache/`, for M3 and M4; pass `--temp $OMP_WORK/tmp/ramtest/na --reuse-stages`. Not tried yet: a North America build that reuses them, nor a second full one to confirm that its checksums repeat.
 
 - Bring `run.sh` and `stages.py` over from the branch (`tools/ramtest/`) and tidy them: the North America file name is fixed in `run.sh`.
 - Build North America with today's code, under a 56 GiB limit, and keep its checksums. Build the Ohio reference with the five states.
@@ -219,10 +219,29 @@ Prototype 16.4 GiB, the highest; 11.6 already at the start of `RGEO`. Ideas, non
 
 ### M5. Tiles
 
+> **Done 2026-12-27**, in the commit that adds `pbf/locate.rs` and `tiles/cells.rs`.
+>
+> | North America | Before | Now | Now, 13 GiB limit |
+> |---|---:|---:|---:|
+> | Read and place, peak of own memory | 41.1 GiB | 6.2 GiB | 6.2 GiB |
+> | Cut, peak | 25.8 GiB | 6.8 GiB | **6.9 GiB** |
+> | Read, water and cut, time | 653 s | 272 s | 345 s |
+> | Whole build | 2,853 s, 41.1 GiB | 2,253 s, 35.9 GiB | killed in the address read |
+>
+> The full North America build without reused stages, and Ohio with and without addresses, are byte-identical to the references. The "before" build is M1's; M3 and M4 made part of the whole build's gain. The 13 GiB run started cold and includes the cache. It went over the limit where M6 starts.
+>
+> - **`pbf::locate`** is M2's design. Ranges end at a page of the node set, so North America has 5, not 4. A file that is not sorted gets a pass per range (unit test only).
+> - **Cells instead of bands** (`tiles::cells`): every zoom 6 tile, and every zoom 4 tile and the whole world for z4–z5 and z0–z3, with only the features shown there. Features are clipped to the cell on their way to disk, by the same cuts the pyramid makes, so a big forest does not come whole with each tile. North America has 1,888 cells, 10.0 GiB on disk; the largest takes 1.0 GiB in memory.
+> - **`--bands` is gone.** Cells are cut in groups of at most 3 GiB of features (11 groups); that constant, `CUT_BYTES`, sets the peak of the cut.
+> - The water file is read once. Relation members' coordinates stay in memory, compact (1.3 GiB), since the read's peak is the table of locations.
+> - Tile entries now go to disk right after the stage. Search's features stay in memory (part of the 1.6 GiB left when the stage ends).
+> - **Temporary disk:** 17.2 GiB at the highest during this stage (sampled every 5 s), near the end of the cut, with the cells and the tile store both there.
+> - **Left open:** the set of needed nodes still takes about 1.9 GiB for any region. The `tiles` cache version went to 4, so the saved tiles in `$OMP_WORK/tmp/ramtest/na/cache/` no longer match.
+
 Reading ways and nodes once, with [M2's design](#m2-the-location-file-under-a-tight-limit). The largest band sets the peak, 12.8 GiB with 26 bands. Ideas:
 - Split by zoom 6 tile, or into groups of similar size, instead of by column. The densest columns are several times the rest.
 - Relation members' coordinates (1.3 GiB) to disk.
-- Decide what `--bands` means afterwards: probably chosen by the builder, and the option dropped.
+- ~~Decide what `--bands` means afterwards~~: dropped.
 
 **Done when** the stage peaks at 11 GiB or less and reads the water file once.
 
@@ -259,7 +278,7 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 - Repeat on fewer threads (8, then 4): 16 GB machines rarely have 16, and per-thread buffers change with them.
 - Speed on a disk that is always cold: one way pass and one node pass shared by tiles, addresses and graph; a cheaper block index; hashing that does not compete.
 - Spill files are removed after a failed or interrupted build; a full disk is an error that says how much is needed. Works on Windows, where an open file cannot be deleted.
-- Measure the temporary disk's real peak. Update BUILDING.md (hardware table, `--bands`), and the roadmap's builder row and risk.
+- Measure the temporary disk's real peak. Update BUILDING.md (hardware table), and the roadmap's builder row and risk.
 
 **Done when** the build finishes under 13 GiB, cache included, in about an hour or less on the development machine, the pack equals the reference, and the docs say so.
 
@@ -273,22 +292,22 @@ The commands below run from an empty folder outside the repository, with `R` the
 
 ```sh
 $R/tools/ramtest/run.sh ohio 13G $B build $OMP_WORK/inputs/osm/ohio-261001.osm.pbf --out out/ohio --temp tmp \
-  --bands 3 --deterministic \
+  --deterministic \
   --addresses US-OH --addresses US-IN --addresses US-DE --addresses US-WV --addresses CA-PE
 (cd out/ohio && sha256sum -c $R/docs/dev/baselines/builder-memory/ohio.sha256)
 ```
 
 Repeat `--addresses` for each state; it does not take a comma-separated list. Without any addresses, the code at `e4d698b` gives `6091e0cd…`.
 
-**North America, once per step** (about 45 minutes): the stage's peak and time, and the pack against the reference:
+**North America, once per step** (about 40 minutes): the stage's peak and time, and the pack against the reference:
 
 ```sh
 $R/tools/ramtest/run.sh na 56G $B build $OMP_WORK/inputs/osm/north-america-261001.osm.pbf --out out/north-america \
-  --temp $OMP_WORK/tmp/ramtest/na --addresses all --bands 3 --deterministic
+  --temp $OMP_WORK/tmp/ramtest/na --addresses all --deterministic
 (cd out/north-america && sha256sum -c $R/docs/dev/baselines/builder-memory/north-america.sha256)
 ```
 
-The output folder must be named `ohio` or `north-america`, since the chunks are named after it. `--bands` does not change the pack.
+The output folder must be named `ohio` or `north-america`, since the chunks are named after it.
 
 **Skipping stages.** `--reuse-stages` saves the admin areas, tiles, merged addresses, graph and hierarchy in `<temp>/cache/`, and later builds with the same input and options load them instead (Ohio: 33 s instead of 97, same pack). So a streets test (M3) need not cut tiles or merge addresses, and a routing sections test (M4) skips everything slow before it. Mind that:
 

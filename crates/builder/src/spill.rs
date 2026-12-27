@@ -1,13 +1,14 @@
 //! Spill files: lists parked on disk while a later stage needs the memory
 //! (docs/dev/builder-memory-plan.md). A list is written in compressed chunks, whole or a part
-//! at a time, and read back whole, batch by batch, or chunk by chunk in parallel. The file is
-//! deleted when its [`Spill`] is dropped; one left by a killed build is overwritten by the
-//! next.
+//! at a time, and read back whole, batch by batch, or chunk by chunk in parallel. Under it is
+//! [`SpillFile`], for what is not one list. The file is deleted when it is dropped; one left
+//! by a killed build is overwritten by the next.
 
 use std::fs::File;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 use omp_core::pack::read_at;
@@ -20,21 +21,106 @@ use zstd::zstd_safe::CParameter;
 const CHUNK: usize = 1 << 16;
 const LEVEL: i32 = 1;
 
-struct Chunk {
+/// Where a chunk is in its [`SpillFile`].
+#[derive(Clone, Copy)]
+pub struct Chunk {
     at: u64,
     /// Compressed and uncompressed bytes.
     len: usize,
     raw: usize,
-    items: usize,
 }
 
-pub struct Spill<T> {
+/// A file of compressed chunks, which several threads may write at once; whoever adds a chunk
+/// keeps its [`Chunk`]. Write everything before reading anything back: on Windows a read moves
+/// the place the next write goes to.
+pub struct SpillFile {
     /// `None` only while dropping: Windows cannot delete an open file.
     file: Option<File>,
     path: PathBuf,
+    end: Mutex<u64>,
+}
+
+impl SpillFile {
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        Ok(Self {
+            file: Some(file),
+            path: path.to_owned(),
+            end: Mutex::new(0),
+        })
+    }
+
+    fn file(&self) -> &File {
+        self.file.as_ref().expect("open until dropped")
+    }
+
+    /// Appends a chunk of `raw` bytes that is compressed already.
+    fn append(&self, bytes: &[u8], raw: usize) -> Result<Chunk> {
+        let mut end = self.end.lock().unwrap();
+        self.file()
+            .write_all(bytes)
+            .with_context(|| format!("write {}", self.path.display()))?;
+        let at = *end;
+        *end += bytes.len() as u64;
+        Ok(Chunk {
+            at,
+            len: bytes.len(),
+            raw,
+        })
+    }
+
+    /// Appends `raw` as one chunk.
+    pub fn add_bytes(&self, raw: &[u8]) -> Result<Chunk> {
+        self.append(&compressor()?.compress(raw)?, raw.len())
+    }
+
+    /// Appends `v` as one chunk, to be read back with [`SpillFile::get`] as the same type.
+    pub fn add<T: Serialize + ?Sized>(&self, v: &T) -> Result<Chunk> {
+        self.add_bytes(&postcard::to_stdvec(v)?)
+    }
+
+    pub fn get_bytes(&self, c: &Chunk) -> Result<Vec<u8>> {
+        let read = || -> Result<Vec<u8>> {
+            let mut bytes = vec![0; c.len];
+            read_at(self.file(), &mut bytes, c.at)?;
+            Ok(zstd::bulk::decompress(&bytes, c.raw)?)
+        };
+        read().with_context(|| self.reading())
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, c: &Chunk) -> Result<T> {
+        postcard::from_bytes(&self.get_bytes(c)?).with_context(|| self.reading())
+    }
+
+    /// What failed, for errors about the contents.
+    pub fn reading(&self) -> String {
+        format!("read back {}", self.path.display())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        *self.end.lock().unwrap()
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub struct Spill<T> {
+    file: SpillFile,
     /// Items per chunk.
     chunk: usize,
-    chunks: Vec<Chunk>,
+    /// Each with its number of items.
+    chunks: Vec<(Chunk, usize)>,
     items: PhantomData<fn() -> T>,
 }
 
@@ -50,16 +136,8 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
     /// A chunk should be at most a few MiB, as [`batch_chunks`] of them are in memory at
     /// once.
     pub fn create(path: &Path, chunk: usize) -> Result<Self> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
         Ok(Self {
-            file: Some(file),
-            path: path.to_owned(),
+            file: SpillFile::create(path)?,
             chunk,
             chunks: Vec::new(),
             items: PhantomData,
@@ -68,7 +146,6 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
 
     /// Appends `items`.
     pub fn push(&mut self, items: &[T]) -> Result<()> {
-        let mut at = self.bytes();
         for batch in items.chunks(self.chunk * batch_chunks()) {
             let packed: Vec<(usize, Vec<u8>)> = batch
                 .par_chunks(self.chunk)
@@ -79,34 +156,21 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
                 })
                 .collect::<Result<_>>()?;
             for ((raw, bytes), items) in packed.into_iter().zip(batch.chunks(self.chunk)) {
-                self.file()
-                    .write_all(&bytes)
-                    .with_context(|| format!("write {}", self.path.display()))?;
-                self.chunks.push(Chunk {
-                    at,
-                    len: bytes.len(),
-                    raw,
-                    items: items.len(),
-                });
-                at += bytes.len() as u64;
+                self.chunks
+                    .push((self.file.append(&bytes, raw)?, items.len()));
             }
         }
         Ok(())
     }
 
-    fn file(&self) -> &File {
-        self.file.as_ref().expect("open until dropped")
-    }
-
-    fn load(&self, c: &Chunk) -> Result<Vec<T>> {
-        let read = || -> Result<Vec<T>> {
-            let mut bytes = vec![0; c.len];
-            read_at(self.file(), &mut bytes, c.at)?;
-            let items: Vec<T> = postcard::from_bytes(&zstd::bulk::decompress(&bytes, c.raw)?)?;
-            ensure!(items.len() == c.items, "a chunk has the wrong length");
-            Ok(items)
-        };
-        read().with_context(|| format!("read back {}", self.path.display()))
+    fn load(&self, (c, len): &(Chunk, usize)) -> Result<Vec<T>> {
+        let items: Vec<T> = self.file.get(c)?;
+        ensure!(
+            items.len() == *len,
+            "{}: a chunk has the wrong length",
+            self.file.reading()
+        );
+        Ok(items)
     }
 
     /// `f` of each chunk's items, in parallel; the results are in the list's order.
@@ -119,7 +183,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
 
     /// The whole list, in order. Deletes the file.
     pub fn read(self) -> Result<Vec<T>> {
-        let mut out = Vec::with_capacity(self.chunks.iter().map(|c| c.items).sum());
+        let mut out = Vec::with_capacity(self.chunks.iter().map(|c| c.1).sum());
         for batch in self.batches() {
             out.extend(batch?);
         }
@@ -140,14 +204,7 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
 
 impl<T> Spill<T> {
     pub fn bytes(&self) -> u64 {
-        self.chunks.iter().map(|c| c.len as u64).sum()
-    }
-}
-
-impl<T> Drop for Spill<T> {
-    fn drop(&mut self) {
-        self.file = None;
-        let _ = std::fs::remove_file(&self.path);
+        self.file.bytes()
     }
 }
 
@@ -201,6 +258,23 @@ mod tests {
     }
 
     #[test]
+    fn chunks_from_many_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.spill");
+        let f = SpillFile::create(&path).unwrap();
+        let chunks: Vec<Chunk> = (0..500u32)
+            .into_par_iter()
+            .map(|i| f.add(&vec![i; i as usize % 90]).unwrap())
+            .collect();
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(f.get::<Vec<u32>>(c).unwrap(), vec![i as u32; i % 90]);
+        }
+        assert_eq!(f.bytes(), std::fs::metadata(&path).unwrap().len());
+        drop(f);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn damaged_and_truncated_files_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.spill");
@@ -213,7 +287,7 @@ mod tests {
         assert!(s.read().is_err());
 
         let s = Spill::write(&path, items).unwrap();
-        s.file().set_len(100).unwrap();
+        s.file.file().set_len(100).unwrap();
         assert!(s.map(|v| v.len()).is_err());
     }
 }

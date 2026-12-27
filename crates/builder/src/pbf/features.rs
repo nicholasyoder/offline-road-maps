@@ -1,25 +1,28 @@
-//! Reads a PBF into whitelisted features: the relations, the ways (marking the nodes they
-//! need), those nodes, then the ways again with their nodes' locations.
+//! Reads a PBF's whitelisted features into the tiles' spill file ([`Cells`]): the relations,
+//! the ways (to disk), the nodes, then the ways again with their nodes' locations
+//! ([`locate`](super::locate)), and the areas of the relations made from them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use omp_core::whitelist::{ElementType, GeometryKind, Whitelist};
 use osmpbf::{Element, PrimitiveBlock, RelMemberType};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::nodes::{NodeSet, RankedLocations};
+use super::locate::Ways;
 use super::{Kinds, Pbf};
-use crate::geom::{self, Assembly, BBox, Geometry, P};
-use crate::peak_rss_mib;
+use crate::geom::{self, Assembly, BBox, Deltas, Geometry, P};
 use crate::poly::Poly;
-use crate::tiles::{self, Band};
+use crate::tiles::cells::Cells;
+use crate::{mib, peak_rss_mib};
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
-    /// Source element: OSM id × 4 + 0 node, 1 way, 2 relation, 3 other source. Features are
-    /// sorted by `(layer, id)` so results do not depend on parallel read order.
+    /// Source element: OSM id × 4 + 0 node, 1 way, 2 relation, 3 other source. Each tile's
+    /// features are sorted by it, so results do not depend on parallel read order.
     pub id: i64,
     pub layer: u8,
     pub class: u16,
@@ -30,7 +33,7 @@ pub struct Feature {
     pub minzoom: Option<u8>,
 }
 
-/// Route relation coverage, for shields (counted in band 0 only).
+/// Route relation coverage, for shields.
 #[derive(Default, Serialize)]
 pub struct RouteStats {
     /// `type=route` + `route=road` relations with a `network` and a `ref`.
@@ -44,7 +47,7 @@ pub struct RouteStats {
 }
 
 /// Where a road way's `routes` come from, as an index into [`RouteStats::coverage`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum RouteSource {
     Relation = 0,
     Ref = 1,
@@ -88,14 +91,8 @@ pub fn label_point(rings: &[Vec<P>]) -> Option<(P, u8, u32)> {
     Some((p, minzoom, px2.log2().floor().max(0.0) as u32))
 }
 
-pub struct OsmData {
-    pub bbox: Option<BBox>,
-    pub features: Vec<Feature>,
-    /// The [`KeepTags`] of the features of its layers, by [`Feature::id`]; only features
-    /// that have some.
-    pub kept_tags: HashMap<i64, Vec<(String, String)>>,
-    pub routes: RouteStats,
-}
+/// The tags kept of a feature: [`KeepTags`].
+pub type Kept = Vec<(String, String)>;
 
 /// Tags to keep for the features of some layers (search's alternative names), so they need
 /// no pass of their own. Values are split at `;`.
@@ -106,7 +103,7 @@ pub struct KeepTags {
 
 impl KeepTags {
     /// The tags of `keys`, if any of `outs` is in `layers`.
-    fn of(&self, outs: &[Out], tags: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn of(&self, outs: &[Out], tags: &[(&str, &str)]) -> Kept {
         if !outs.iter().any(|o| self.layers.contains(&o.layer)) {
             return Vec::new();
         }
@@ -135,20 +132,10 @@ struct Ctx<'a> {
     shield_class: Vec<bool>,
     /// Regions for [`RouteStats::coverage`]; empty counts everything as `all`.
     regions: &'a [(String, Poly)],
-    band: Band,
-    minzoom: Vec<Vec<u8>>,
-    keep_tags: Option<&'a KeepTags>,
+    keep_tags: &'a KeepTags,
 }
 
 impl Ctx<'_> {
-    /// Whether this run's band needs the feature.
-    fn keeps(&self, f: &Feature) -> bool {
-        self.band.n == 1
-            || self
-                .band
-                .keeps(f.geom.bbox(), tiles::feature_minzoom(&self.minzoom, f))
-    }
-
     /// The feature for an `o` made from closed rings: an area, a label point, or a centroid.
     fn area_feature(&self, id: i64, mut o: Out, rings: Vec<Vec<P>>) -> Option<Feature> {
         let mut minzoom = None;
@@ -196,6 +183,7 @@ impl Ctx<'_> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Out {
     layer: u8,
     class: u16,
@@ -203,13 +191,14 @@ struct Out {
     props: Vec<(u8, Box<str>)>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct WayRec {
     id: i64,
-    refs: Vec<i64>,
+    /// How many node references it has; they are kept apart.
+    refs: usize,
     outs: Vec<Out>,
     member: bool,
-    /// [`KeepTags`].
-    kept: Vec<(String, String)>,
+    kept: Kept,
     /// For road ways: where `routes` came from, the class if it is counted in the coverage,
     /// the way's route relations (indices into [`Rels::routes`]), and whether its first route
     /// has a real shield.
@@ -233,16 +222,17 @@ struct RelRec {
     id: i64,
     outs: Vec<Out>,
     members: Vec<(i64, bool)>,
-    /// [`KeepTags`].
-    kept: Vec<(String, String)>,
+    kept: Kept,
 }
 
 #[derive(Default)]
 struct Block {
     features: Vec<Feature>,
-    /// `(Feature::id, tags)`: [`KeepTags`].
-    kept_tags: Vec<(i64, Vec<(String, String)>)>,
+    /// By [`Feature::id`]; only features that have some.
+    kept_tags: HashMap<i64, Kept>,
     way_recs: Vec<WayRec>,
+    /// The node references of `way_recs`, one way's after the other's.
+    refs: Vec<i64>,
     member_coords: Vec<(i64, Vec<P>)>,
     rels: Vec<RelRec>,
     /// `(way id, boundary class)`.
@@ -253,14 +243,6 @@ struct Block {
     route_coverage: HashMap<(String, u16, usize), u64>,
     /// Route index → ways, for [`RouteStats::networks`].
     route_ways: HashMap<u32, u64>,
-}
-
-/// [`super::pass`], each block into a fresh [`Block`].
-fn blocks<F>(pbf: &Pbf, what: &str, kinds: Kinds, f: F) -> Result<Vec<Block>>
-where
-    F: Fn(&PrimitiveBlock, &mut Block) -> Result<()> + Sync,
-{
-    pbf.pass(what, kinds, Block::default, f)
 }
 
 fn header_bbox(path: &Path) -> Result<Option<BBox>> {
@@ -306,9 +288,8 @@ fn classify(ctx: &Ctx, ty: ElementType, tags: &[(&str, &str)]) -> Vec<Out> {
 impl<'a> Ctx<'a> {
     fn new(
         wl: &'a Whitelist,
-        band: Band,
         regions: &'a [(String, Poly)],
-        keep_tags: Option<&'a KeepTags>,
+        keep_tags: &'a KeepTags,
     ) -> Result<Self> {
         let roads_layer = wl
             .layer_index("roads")
@@ -323,9 +304,7 @@ impl<'a> Ctx<'a> {
         let labels = wl.layer_index("labels").map(|l| (l as u8, prop(l, "area")));
         Ok(Ctx {
             wl,
-            band,
             regions,
-            minzoom: tiles::minzooms(wl),
             keys: wl.keys().into_iter().collect(),
             roads_layer,
             routes_prop: prop(roads_layer, "routes"),
@@ -346,19 +325,67 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// `marked`: the nodes the ways need, if an earlier band marked them; else they are marked
-/// and kept here for the next band. The ways do not depend on the band, so later bands skip
-/// the marking pass. `band`: keep only the features that band needs. `regions`: the regions [`RouteStats::coverage`]
-/// is split by. `keep_tags`: tags to return apart.
+/// Some ways' [`Deltas`], and where each way's start.
+type EncodedCoords = (Box<[u8]>, Vec<(i64, u32)>);
+
+/// Member ways' coordinates, compact: North America has 5.7 million such ways.
+#[derive(Default)]
+struct MemberCoords {
+    /// Way → its [`Deltas`]: the block, and where in it they start.
+    at: HashMap<i64, (u32, u32)>,
+    blocks: Vec<Box<[u8]>>,
+}
+
+impl MemberCoords {
+    fn get(&self, way: i64) -> Option<Vec<P>> {
+        let &(block, start) = self.at.get(&way)?;
+        let bytes = &self.blocks[block as usize][start as usize..];
+        let (coords, _) = postcard::take_from_bytes::<Deltas>(bytes).expect("written by add");
+        Some(coords.0)
+    }
+
+    /// Adds the ways of `ways`, encoded by [`MemberCoords::encode`].
+    fn add(&mut self, (bytes, starts): EncodedCoords) {
+        let block = self.blocks.len() as u32;
+        self.blocks.push(bytes);
+        self.at
+            .extend(starts.into_iter().map(|(id, s)| (id, (block, s))));
+    }
+
+    fn encode(ways: Vec<(i64, Vec<P>)>) -> Result<EncodedCoords> {
+        let (mut bytes, mut starts) = (Vec::new(), Vec::with_capacity(ways.len()));
+        for (id, coords) in ways {
+            starts.push((id, u32::try_from(bytes.len())?));
+            bytes = postcard::to_extend(&Deltas(coords), bytes)?;
+        }
+        Ok((bytes.into(), starts))
+    }
+
+    fn bytes(&self) -> u64 {
+        self.blocks.iter().map(|b| b.len() as u64).sum()
+    }
+}
+
+/// What the resolved ways leave besides their features.
+#[derive(Default)]
+struct WayTotals {
+    members: MemberCoords,
+    coverage: HashMap<(String, u16, usize), u64>,
+    route_ways: HashMap<u32, u64>,
+}
+
+/// Adds the PBF's features to `cells`; returns the header's bounds and the route coverage.
+/// `regions`: the regions [`RouteStats::coverage`] is split by. `keep_tags`: tags to keep
+/// with the features of some layers. `spill`: the path of a spill file by its name.
 pub fn read(
     pbf: &Pbf,
     wl: &Whitelist,
-    marked: &mut Option<NodeSet>,
-    band: Band,
+    cells: &Cells,
     regions: &[(String, Poly)],
-    keep_tags: Option<&KeepTags>,
-) -> Result<OsmData> {
-    let ctx = Ctx::new(wl, band, regions, keep_tags)?;
+    keep_tags: &KeepTags,
+    spill: &dyn Fn(&str) -> PathBuf,
+) -> Result<(Option<BBox>, RouteStats)> {
+    let ctx = Ctx::new(wl, regions, keep_tags)?;
     let progress = |what: &str| {
         crate::release_memory();
         eprintln!(
@@ -369,27 +396,17 @@ pub fn read(
     };
     let bbox = header_bbox(pbf.path())?;
     let mut routes = RouteStats::default();
-    let add_coverage = |b: &mut Block, routes: &mut RouteStats| {
-        let roads = &wl.layers[ctx.roads_layer];
-        for ((region, class, src), n) in b.route_coverage.drain() {
-            let class = roads.classes[class as usize].name.clone();
-            routes
-                .coverage
-                .entry(region)
-                .or_default()
-                .entry(class)
-                .or_default()[src] += n;
-        }
-    };
-    let mut route_ways: HashMap<u32, u64> = HashMap::new();
 
     // Pass 1: relations.
     let mut rels = Vec::new();
     let mut index = Rels::default();
     let mut route_ids: HashMap<(Box<str>, Box<str>), u32> = HashMap::new();
-    for mut b in blocks(pbf, "relations", Kinds::RELATIONS, |block, out| {
-        relations_block(&ctx, block, out)
-    })? {
+    for mut b in pbf.pass(
+        "relations",
+        Kinds::RELATIONS,
+        Block::default,
+        |block, out| relations_block(&ctx, block, out),
+    )? {
         rels.append(&mut b.rels);
         for (id, class) in b.boundary_ways {
             index
@@ -423,117 +440,95 @@ pub fn read(
         .flat_map(|r| &r.members)
         .map(|(id, _)| *id)
         .collect();
-    let way_pass = |b: &PrimitiveBlock, out: &mut Block| {
-        ways_block(&ctx, b, out, &index);
-        anyhow::Ok(())
-    };
 
-    let mut features = Vec::new();
-    let mut member_coords: HashMap<i64, Vec<P>> = HashMap::new();
-    let mut kept_tags: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-    let mut collect = |b: &mut Block| {
-        features.append(&mut b.features);
-        kept_tags.extend(b.kept_tags.drain(..));
-        member_coords.extend(b.member_coords.drain(..));
-        for (id, n) in b.route_ways.drain() {
-            *route_ways.entry(id).or_default() += n;
-        }
-    };
-    // Pass 2: ways, marking the nodes they need. Pass 3: those nodes, stored by
-    // rank. Pass 4: the ways again, resolved as they are read. Reading the ways twice
-    // is cheaper than holding them, since their refs alone are 8 bytes per vertex.
-    // The set moves into the locations and back, so only one copy of it is ever held.
-    let needed = match marked.take() {
-        Some(set) => set,
-        None => {
-            let needed = NodeSet::new();
-            blocks(pbf, "ways (mark)", Kinds::WAYS, |block, out| {
-                way_pass(block, out)?;
-                for rec in out.way_recs.drain(..) {
-                    for &id in &rec.refs {
-                        needed.insert(id)?;
-                    }
-                }
-                Ok(())
-            })?;
-            progress("ways marked");
-            needed
-        }
-    };
-    let locs = RankedLocations::new(needed);
-    eprintln!(
-        "    {} needed nodes, {:.1} GiB of locations",
-        locs.len(),
-        locs.heap_bytes() as f64 / f64::from(1 << 30)
-    );
-    for mut b in blocks(pbf, "nodes", Kinds::NODES, |block, out| {
-        nodes_block(&ctx, block, out, |id, p| locs.set(id, p));
-        out.features.retain(|f| ctx.keeps(f));
-        Ok(())
-    })? {
-        collect(&mut b);
-    }
+    // Pass 2: ways, to disk, marking the nodes they need. Pass 3: the nodes.
+    let ways = Ways::create(spill)?;
+    pbf.pass(
+        "ways",
+        Kinds::WAYS,
+        || (),
+        |block, ()| {
+            let mut out = Block::default();
+            ways_block(&ctx, block, &mut out, &index);
+            ways.add(&out.way_recs, &out.refs)
+        },
+    )?;
+    let route_names = std::mem::take(&mut index.routes);
+    drop(index);
+    progress("ways on disk");
+    let located = ways.locate(pbf, |block, node| {
+        let mut out = Block::default();
+        nodes_block(&ctx, block, &mut out, node);
+        cells.add(&out.features, &out.kept_tags)
+    })?;
     progress("nodes located");
-    for mut b in blocks(pbf, "ways (resolve)", Kinds::WAYS, |block, out| {
-        let mut ways = Block::default();
-        way_pass(block, &mut ways)?;
-        for rec in ways.way_recs {
-            resolve_way(&ctx, rec, |id| locs.get(id), out);
-        }
-        out.features.retain(|f| ctx.keeps(f));
-        Ok(())
-    })? {
-        add_coverage(&mut b, &mut routes);
-        collect(&mut b);
-    }
-    progress("ways resolved");
-    // The locations are not needed again; the node set is kept for the next band.
-    *marked = Some(locs.into_set());
-    progress("locations freed");
 
-    // Multipolygons from their member ways.
-    let lookup = |members: &[(i64, bool)]| -> Option<Vec<(&[P], bool)>> {
-        members
-            .iter()
-            .map(|(id, inner)| member_coords.get(id).map(|c| (c.as_slice(), *inner)))
-            .collect()
-    };
-    let assemble = |members: &[(i64, bool)]| -> Option<Vec<Vec<P>>> {
-        match geom::assemble(&lookup(members)?) {
-            Assembly::Ok(rings) => Some(rings),
-            Assembly::Broken(rings) => Some(rings).filter(|r| !r.is_empty()),
+    let totals = Mutex::new(WayTotals::default());
+    located.for_each(|recs, locations| {
+        let mut out = Block::default();
+        let mut locations = locations.into_iter();
+        for rec in recs {
+            let coords = locations.by_ref().take(rec.refs).flatten().collect();
+            resolve_way(&ctx, rec, coords, &mut out);
         }
-    };
-    for r in &mut rels {
-        if !r.kept.is_empty() {
-            kept_tags.insert(r.id * 4 + 2, std::mem::take(&mut r.kept));
+        cells.add(&out.features, &out.kept_tags)?;
+        let members = MemberCoords::encode(out.member_coords)?;
+        let mut t = totals.lock().unwrap();
+        t.members.add(members);
+        for (key, n) in out.route_coverage {
+            *t.coverage.entry(key).or_default() += n;
         }
+        for (id, n) in out.route_ways {
+            *t.route_ways.entry(id).or_default() += n;
+        }
+        Ok(())
+    })?;
+    drop(located);
+    let totals = totals.into_inner().unwrap();
+    let roads = &wl.layers[ctx.roads_layer];
+    for ((region, class, src), n) in totals.coverage {
+        let class = roads.classes[class as usize].name.clone();
+        let classes = routes.coverage.entry(region).or_default();
+        classes.entry(class).or_default()[src] += n;
     }
-    // In parallel, for the label points of big areas.
-    let rel_features: Vec<Feature> = rels
-        .into_par_iter()
-        .flat_map_iter(|r| {
-            let rings = assemble(&r.members);
-            let id = r.id * 4 + 2;
-            r.outs
-                .into_iter()
-                .filter_map(|o| ctx.area_feature(id, o, rings.clone()?))
-                .filter(|f| ctx.keeps(f))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    features.extend(rel_features);
-    for (id, n) in route_ways {
-        let network = &index.routes[id as usize].0;
+    for (id, n) in totals.route_ways {
+        let network = &route_names[id as usize].0;
         *routes.networks.entry(network.to_string()).or_default() += n;
     }
-    features.sort_unstable_by_key(|f| (f.layer, f.id, f.class));
-    Ok(OsmData {
-        bbox,
-        features,
-        kept_tags,
-        routes,
-    })
+    progress("ways resolved");
+
+    // Multipolygons from their member ways.
+    let members = totals.members;
+    eprintln!(
+        "    {} relations with areas, {} member ways, {:.0} MiB of coordinates",
+        rels.len(),
+        members.at.len(),
+        mib(members.bytes())
+    );
+    rels.into_par_iter().try_for_each(|r| {
+        let ways: Option<Vec<(Vec<P>, bool)>> = r
+            .members
+            .iter()
+            .map(|&(id, inner)| Some((members.get(id)?, inner)))
+            .collect();
+        let Some(ways) = ways else {
+            return Ok(());
+        };
+        let refs: Vec<(&[P], bool)> = ways.iter().map(|(c, inner)| (&c[..], *inner)).collect();
+        let rings = match geom::assemble(&refs) {
+            Assembly::Broken(rings) if rings.is_empty() => return Ok(()),
+            Assembly::Ok(rings) | Assembly::Broken(rings) => rings,
+        };
+        drop(ways);
+        let id = r.id * 4 + 2;
+        let outs = r.outs.into_iter();
+        let features: Vec<Feature> = outs
+            .filter_map(|o| ctx.area_feature(id, o, rings.clone()))
+            .collect();
+        cells.add(&features, &HashMap::from([(id, r.kept)]))
+    })?;
+    progress("relations assembled");
+    Ok((bbox, routes))
 }
 
 fn relations_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block) -> Result<()> {
@@ -573,10 +568,7 @@ fn relations_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block) -> Result
         if !outs.is_empty() {
             out.rels.push(RelRec {
                 id: r.id(),
-                kept: ctx
-                    .keep_tags
-                    .map(|k| k.of(&outs, &tags))
-                    .unwrap_or_default(),
+                kept: ctx.keep_tags.of(&outs, &tags),
                 outs,
                 members: ways()?,
             });
@@ -688,13 +680,12 @@ fn ways_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, rels: &Rels) {
         if outs.is_empty() && !member {
             continue;
         }
+        let before = out.refs.len();
+        out.refs.extend(w.refs());
         out.way_recs.push(WayRec {
             id: w.id(),
-            refs: w.refs().collect(),
-            kept: ctx
-                .keep_tags
-                .map(|k| k.of(&outs, &tags))
-                .unwrap_or_default(),
+            refs: out.refs.len() - before,
+            kept: ctx.keep_tags.of(&outs, &tags),
             outs,
             member,
             route,
@@ -710,11 +701,9 @@ fn nodes_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, node: impl Fn
         node(id, p);
         if !tags.is_empty() && ctx.interesting(tags) {
             let outs = classify(ctx, ElementType::Node, tags);
-            if let Some(k) = ctx.keep_tags {
-                let kept = k.of(&outs, tags);
-                if !kept.is_empty() {
-                    out.kept_tags.push((id * 4, kept));
-                }
+            let kept = ctx.keep_tags.of(&outs, tags);
+            if !kept.is_empty() {
+                out.kept_tags.insert(id * 4, kept);
             }
             for o in outs {
                 out.features.push(Feature {
@@ -744,11 +733,9 @@ fn nodes_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, node: impl Fn
     }
 }
 
-fn resolve_way(ctx: &Ctx, rec: WayRec, get: impl Fn(i64) -> Option<P>, out: &mut Block) {
-    let coords: Vec<P> = rec.refs.into_iter().filter_map(get).collect();
-    if let Some((src, counted, ids, real)) = &rec.route
-        && ctx.band.k == 0
-    {
+/// `coords`: the locations of the way's nodes, without those not in the file.
+fn resolve_way(ctx: &Ctx, rec: WayRec, coords: Vec<P>, out: &mut Block) {
+    if let Some((src, counted, ids, real)) = &rec.route {
         if let Some(class) = *counted {
             let region = ctx.region(&coords);
             let key = (region.to_owned(), class, *src as usize);
@@ -763,7 +750,7 @@ fn resolve_way(ctx: &Ctx, rec: WayRec, get: impl Fn(i64) -> Option<P>, out: &mut
         }
     }
     if !rec.kept.is_empty() {
-        out.kept_tags.push((rec.id * 4 + 1, rec.kept));
+        out.kept_tags.insert(rec.id * 4 + 1, rec.kept);
     }
     let ring = geom::closed_way_ring(&coords, true);
     let is_label = |o: &Out| ctx.labels.is_some_and(|(l, _)| l == o.layer);

@@ -1,15 +1,16 @@
 //! Reading OSM PBF files: one parallel pass over the data blocks ([`Pbf::pass`]), the
-//! header's bounds, the needed-node stores ([`nodes`]) and the whitelisted feature reader
-//! ([`features`]).
+//! header's bounds, the needed-node stores ([`nodes`]), ways joined with their nodes'
+//! locations on disk ([`locate`]) and the whitelisted feature reader ([`features`]).
 
 pub mod features;
+pub mod locate;
 pub mod nodes;
 
 use std::collections::HashMap;
 use std::ops::BitOr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -53,6 +54,9 @@ impl BitOr for Kinds {
     }
 }
 
+/// Blobs in one batch of [`Pbf::pass_in_order`].
+const BATCH_BLOBS: usize = 512;
+
 /// A PBF file, with the kinds of element each data blob holds once they are known, so that
 /// a pass reads and decodes only the blobs of the kinds it asks for. Extracts are sorted
 /// (nodes, then ways, then relations), so a relations pass reads a few percent of the file.
@@ -61,6 +65,8 @@ pub struct Pbf {
     /// `(offset, kinds)` of every data blob, in file order: from [`sorted_index`] when the
     /// header says the file is sorted, else from the first pass, which reads every blob.
     index: OnceLock<Vec<(u64, Kinds)>>,
+    /// Whether the header says so.
+    sorted: bool,
 }
 
 impl Pbf {
@@ -84,8 +90,43 @@ impl Pbf {
         }
         Ok(Pbf {
             path: path.to_owned(),
+            sorted: index.get().is_some(),
             index,
         })
+    }
+
+    /// Whether the file is sorted by type, then ID.
+    pub fn sorted(&self) -> bool {
+        self.sorted
+    }
+
+    /// The data blobs with one of `kinds`, in file order; all of them while there is no index.
+    fn blobs(&self, kinds: Kinds) -> Result<Box<dyn Iterator<Item = Result<Blob>> + Send + '_>> {
+        let mut reader = BlobReader::seekable_from_path(&self.path)
+            .with_context(|| format!("open {}", self.path.display()))?;
+        let Some(index) = self.index.get() else {
+            return Ok(Box::new(reader.map(|b| Ok(b?))));
+        };
+        let mut last = None;
+        let wanted = index.iter().enumerate();
+        Ok(Box::new(
+            wanted
+                .filter(move |(_, (_, k))| k.meets(kinds))
+                .map(move |(i, &(offset, _))| {
+                    // Wanted blobs mostly follow each other: seek only over gaps.
+                    if last.is_none_or(|l| l + 1 != i) {
+                        reader.seek(ByteOffset(offset))?;
+                    }
+                    last = Some(i);
+                    let blob = reader.next().context("PBF ended early")??;
+                    ensure!(
+                        blob.offset() == Some(ByteOffset(offset)),
+                        "{} changed while it was read",
+                        self.path.display()
+                    );
+                    Ok(blob)
+                }),
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -106,37 +147,10 @@ impl Pbf {
     ) -> Result<Vec<T>> {
         let start = Instant::now();
         let (blobs, decode_ns, work_ns) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-        let mut reader = BlobReader::seekable_from_path(&self.path)
-            .with_context(|| format!("open {}", self.path.display()))?;
         let found = Mutex::new(Vec::new());
         let indexed = self.index.get();
-        let blob_iter: Box<dyn Iterator<Item = Result<Blob>> + Send> = match indexed {
-            Some(index) => {
-                let mut last = None;
-                Box::new(
-                    index
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, (_, k))| k.meets(kinds))
-                        .map(move |(i, &(offset, _))| {
-                            // Wanted blobs mostly follow each other: seek only over gaps.
-                            if last.is_none_or(|l| l + 1 != i) {
-                                reader.seek(ByteOffset(offset))?;
-                            }
-                            last = Some(i);
-                            let blob = reader.next().context("PBF ended early")??;
-                            ensure!(
-                                blob.offset() == Some(ByteOffset(offset)),
-                                "{} changed while it was read",
-                                self.path.display()
-                            );
-                            Ok(blob)
-                        }),
-                )
-            }
-            None => Box::new(reader.map(|b| Ok(b?))),
-        };
-        let out = blob_iter
+        let out = self
+            .blobs(kinds)?
             .par_bridge()
             .map(|blob| {
                 let mut out = init();
@@ -170,6 +184,51 @@ impl Pbf {
             work_ns.into_inner() as f64 / 1e9,
         );
         Ok(out)
+    }
+
+    /// Like [`Pbf::pass`], but a batch of blocks at a time, in file order: `done` gets each
+    /// batch's outputs, also in file order, before `f` sees any block of the next.
+    pub fn pass_in_order<T: Send>(
+        &self,
+        what: &str,
+        kinds: Kinds,
+        f: impl Fn(&PrimitiveBlock) -> Result<T> + Sync,
+        mut done: impl FnMut(Vec<T>) -> Result<()>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let mut blobs = self.blobs(kinds)?;
+        let mut count = 0;
+        // Read ahead on a thread of its own, so the disk works while a batch is decoded.
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<Blob>>>(1);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                loop {
+                    let batch: Result<Vec<Blob>> = blobs.by_ref().take(BATCH_BLOBS).collect();
+                    let last = batch.as_ref().map_or(true, Vec::is_empty);
+                    if tx.send(batch).is_err() || last {
+                        break;
+                    }
+                }
+            });
+            for batch in rx {
+                let batch = batch?;
+                count += batch.len();
+                let out: Vec<Option<T>> = batch
+                    .into_par_iter()
+                    .map(|blob| match blob.decode()? {
+                        BlobDecode::OsmData(block) => f(&block).map(Some),
+                        _ => Ok(None),
+                    })
+                    .collect::<Result<_>>()?;
+                done(out.into_iter().flatten().collect())?;
+            }
+            anyhow::Ok(())
+        })?;
+        eprintln!(
+            "    pass {what}: {count} blobs in order, {:.1} s",
+            start.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 }
 

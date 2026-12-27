@@ -6,11 +6,11 @@
 //!    ([`tz::read`]), first while memory is free.
 //! 1. Admin areas (`SADM`, `SAPL`), so every place and POI can be given its chain of admin
 //!    areas (for now only the coverage is reported).
-//! 2. [`read_bands`]: the whitelisted features ([`features::read`]: needed-nodes store, ring
-//!    assembly, and the alternative names search wants), cut into z6 split tiles. `--bands
-//!    n` cuts the pyramid in `n` passes, freeing the features in between, and every band
-//!    appends its V2 payloads to one temp store.
-//! 3. [`addresses_and_streets`], after the bands so their memory is free: the addresses of
+//! 2. [`make_tiles`]: the whitelisted features ([`features::read`]: ways joined with their
+//!    nodes, ring assembly, and the alternative names search wants) go to disk, cut into z6
+//!    split tiles ([`Cells`]). Those are loaded and cut a few at a time, and append their V2
+//!    payloads to one temp store.
+//! 3. [`addresses_and_streets`]: the addresses of
 //!    `--addresses` merged per state and province ([`merge`], step 2.4), then the street
 //!    table (`SSTR`, `SGEO`), split where the postal town of its addresses changes, at
 //!    admin 8 boundaries where it has none, and at the length cap. The merged addresses wait
@@ -19,7 +19,7 @@
 //!    ([`store`]). The spatial grid (`SGRD`) lists the streets and unattached addresses in
 //!    each z14 cell.
 //! 4. [`search_index`] (`SENT`, `STWN`, `SFST`, `SPST`): its streets from the table before
-//!    it is dropped, its places, POIs and labels from the bands, and its postcodes and the
+//!    it is dropped, its places, POIs and labels from the tile stage, and its postcodes and the
 //!    streets known only from their addresses from the merge.
 //! 5. The car routing graph ([`graph::make`], step 3.1), its own PBF passes after the
 //!    address and search stages have freed their memory and the finished sections are on
@@ -32,7 +32,7 @@
 //!    routing ones last.
 //!
 //! The PBF is read through one [`Pbf`], so each pass reads only the blobs of the element
-//! types it needs. With `--reuse-stages`, the admin areas, the bands, the address merge,
+//! types it needs. With `--reuse-stages`, the admin areas, the tiles, the address merge,
 //! the routing graph and its hierarchy are saved in and reused from a cache ([`cache`]).
 //!
 //! `META`'s sources and settings are in [`meta`], and what `build` prints in [`report`].
@@ -44,13 +44,14 @@ pub(crate) mod readers;
 mod report;
 mod route_readers;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use omp_core::meta::{self as pack_meta, Meta};
 use omp_core::pack::{self, DEFAULT_CHUNK_CAPACITY, Info, Writer};
@@ -75,7 +76,7 @@ use crate::routing;
 use crate::search::{self, AddressStreet, encode as search_encode};
 use crate::spill::Spill;
 use crate::street::{self, encode as street_encode, grid};
-use crate::tiles::{self, Band, Entry, Store, dict, water};
+use crate::tiles::{self, Entry, Store, cells::Cells, dict, water};
 use crate::{ch, graph, tz};
 use cache::{Cache, Key};
 use meta::Provenance;
@@ -115,11 +116,6 @@ pub struct BuildArgs {
     #[arg(long)]
     clip_poly: Option<PathBuf>,
 
-    /// Cut the pyramid in this many passes (z6 columns `x % n`), freeing the features in
-    /// between. Each pass reads the whole PBF; North America needs 3 on a 62 GB machine.
-    #[arg(long, default_value_t = 1)]
-    bands: u32,
-
     /// The `fetch` manifest, for `META`'s sources [default: <work dir>/inputs/manifest.toml].
     #[arg(long)]
     manifest: Option<PathBuf>,
@@ -153,7 +149,7 @@ pub struct BuildArgs {
     #[arg(long, hide = true)]
     measure_blocks: bool,
 
-    /// Reuse the admin areas, the merged addresses and the band tiles of an earlier build
+    /// Reuse the admin areas, the merged addresses and the tiles of an earlier build
     /// with the same input and options, from `<temp>/cache/`, and save them there when there
     /// are none. For dev loops: the key does not cover the code, so bump a stage's version in
     /// `build/cache.rs` after changing what it outputs.
@@ -239,10 +235,9 @@ impl Stages {
         let file = |p: &Option<PathBuf>| p.as_deref().map(cache::fingerprint).transpose();
         let admin = format!("{}", cache::ADMIN);
         let tiles = format!(
-            "{admin} {}\n{:032x}\n{} {:?} {:?}",
+            "{admin} {}\n{:032x}\n{:?} {:?}",
             cache::TILES,
             xxh3_128(wl_text.as_bytes()),
-            args.bands,
             file(&args.water)?,
             file(&args.clip_poly)?,
         );
@@ -281,10 +276,6 @@ impl Setup {
     }
 
     fn new(args: &BuildArgs, work_dir: &Path) -> Result<Self> {
-        ensure!(
-            (1..=64).contains(&args.bands),
-            "--bands must be between 1 and 64"
-        );
         let wl_text = match &args.whitelist {
             Some(p) => {
                 std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?
@@ -409,9 +400,11 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     {
         s.cache.forget(&s.tiles);
     }
-    let bands = cache::stage(Stages::at(&setup.stages, |s| &s.tiles), || {
-        read_bands(&args, &setup, &admin, &mut t)
+    let tiles = cache::stage(Stages::at(&setup.stages, |s| &s.tiles), || {
+        make_tiles(&setup, &admin, &mut t)
     })?;
+    // Out of the way of the later stages.
+    let entries = Spill::write(&setup.spill("entries"), tiles.entries)?;
     let mut search = search::Builder::new();
     let mut streets = addresses_and_streets(&args, &setup, &admin, &mut search, &mut t)?;
     if let Some(a) = &streets.addresses {
@@ -423,13 +416,11 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         &setup,
         &admin,
         search,
-        bands.collected,
+        tiles.collected,
         &mut streets,
         &mut t,
     )?;
-    // Out of the way of the routing stages: the finished sections, the tile entries and the
-    // ways' streets.
-    let entries = Spill::write(&setup.spill("entries"), bands.entries)?;
+    // Out of the way of the routing stages: the finished sections and the ways' streets.
     let way_streets = std::mem::take(&mut streets.way_streets.0);
     let way_streets = Spill::write(&setup.spill("way-streets"), way_streets)?;
     let postcodes = streets.postcodes.len();
@@ -514,7 +505,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     drop(route_sections);
 
     report::print_zooms(&written.zooms);
-    report::print_left_out(&bands.cut, &setup.wl);
+    report::print_left_out(&tiles.cut, &setup.wl);
     eprintln!(
         "  admin: {} areas, SADM {:.2} MiB, SAPL {:.2} MiB ({} blocks)",
         admin_sizes.areas,
@@ -530,7 +521,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
             mib(s.bytes as u64)
         );
     }
-    bands.chains.print();
+    tiles.chains.print();
     street::print_sizes(&street_sizes);
     routing::print_sizes(&route_sizes);
     report::print_search_sizes(&search_sizes);
@@ -550,13 +541,14 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         written.dictionaries,
         start.elapsed().as_secs_f64(),
         peak_rss_mib(),
-        mib(bands.store_bytes)
+        mib(tiles.store_bytes)
     );
     Ok(())
 }
-/// What the bands leave for the later stages.
+
+/// What the tile stage leaves for the later ones.
 #[derive(Serialize, Deserialize)]
-struct Bands {
+struct Tiles {
     /// The tile store's entries, sorted, and its size.
     entries: Vec<Entry>,
     store_bytes: u64,
@@ -565,62 +557,49 @@ struct Bands {
     collected: search::Collector,
 }
 
-/// Reads the features band by band, adds the ocean polygons, and cuts each band's tiles into
-/// the store. Each band's features are freed before the next is read.
-fn read_bands(args: &BuildArgs, setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<Bands> {
+/// Reads the features and the ocean polygons to disk, cut into cells, then cuts the tiles from
+/// them into the store.
+fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<Tiles> {
     let wl = &setup.wl;
-    let mut store = Store::create(&setup.store_path)?;
-    let mut bands = Bands {
-        entries: Vec::new(),
-        store_bytes: 0,
-        cut: tiles::Stats::default(),
-        chains: ChainStats::default(),
-        collected: search::Collector::new(wl),
-    };
-    let keep_tags = bands.collected.keep_tags();
-    // The nodes the ways need, from band 0's read.
-    let mut marked = None;
-    for k in 0..args.bands {
-        let band = Band { k, n: args.bands };
-        if args.bands > 1 {
-            eprintln!(" band {k}/{}", args.bands);
-        }
-        let mut data = features::read(
-            &setup.pbf,
-            wl,
-            &mut marked,
-            band,
-            &setup.regions,
-            Some(&keep_tags),
-        )?;
-        t.stage("read");
-        if k == 0 {
-            report::print_routes(&data.routes);
-        }
-        if let (Some(zip), Some(bbox)) = (&setup.water, data.bbox) {
-            let layer = wl.layer_index("water").context("no water layer")?;
-            let class = wl.layers[layer]
-                .classes
-                .iter()
-                .position(|c| c.external && c.name == "ocean")
-                .context("no external ocean class in the water layer")?;
-            let (feats, _, _) =
-                water::read(zip, bbox, setup.clip.as_ref(), layer as u8, class as u16)?;
-            let minzoom = tiles::minzooms(wl);
-            data.features.extend(feats.into_iter().filter(|f| {
-                band.keeps(f.geom.bbox(), minzoom[f.layer as usize][f.class as usize])
-            }));
-            t.stage("water");
-        }
-        bands.chains.add(&data.features, wl, admin);
-        bands.collected.add(&data.features, &data.kept_tags);
-        let cut = tiles::cut_pyramid(&data.features, wl, &mut store, band);
-        bands.cut.merge(cut);
-        drop(data);
-        t.stage("tiles");
+    let mut collected = search::Collector::new(wl);
+    let mut chains = ChainStats::default();
+    let keep_tags = collected.keep_tags();
+    let mut cells = Cells::create(&setup.spill("cells"), wl, keep_tags.layers.clone())?;
+    let spill = |what: &str| setup.spill(what);
+    let (bbox, routes) =
+        features::read(&setup.pbf, wl, &cells, &setup.regions, &keep_tags, &spill)?;
+    t.stage("read");
+    report::print_routes(&routes);
+    if let (Some(zip), Some(bbox)) = (&setup.water, bbox) {
+        let layer = wl.layer_index("water").context("no water layer")?;
+        let class = wl.layers[layer]
+            .classes
+            .iter()
+            .position(|c| c.external && c.name == "ocean")
+            .context("no external ocean class in the water layer")?;
+        let (ocean, _, _) = water::read(zip, bbox, setup.clip.as_ref(), layer as u8, class as u16)?;
+        ocean
+            .par_chunks(256)
+            .try_for_each(|part| cells.add(part, &HashMap::new()))?;
+        drop(ocean);
+        t.stage("water");
     }
-    (bands.entries, bands.store_bytes) = store.finish()?;
-    Ok(bands)
+    let mut store = Store::create(&setup.store_path)?;
+    let cut = tiles::cut_pyramid(&mut cells, wl, &mut store)?;
+    let (entries, store_bytes) = store.finish()?;
+    cells.points(|features, kept| {
+        chains.add(&features, wl, admin);
+        collected.add(&features, &kept);
+    })?;
+    drop(cells);
+    t.stage("tiles");
+    Ok(Tiles {
+        entries,
+        store_bytes,
+        cut,
+        chains,
+        collected,
+    })
 }
 
 /// The street table's sections and the spatial grid, the address sections if any, and what
@@ -819,7 +798,7 @@ fn addresses_and_streets(
 }
 
 /// The search sections, from the streets added to `search`, the features `collected` from
-/// the bands, and the postcodes and address-only streets of `streets` (which it frees).
+/// the tile stage, and the postcodes and address-only streets of `streets` (which it frees).
 fn search_index(
     args: &BuildArgs,
     setup: &Setup,

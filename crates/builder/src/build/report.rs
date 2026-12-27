@@ -73,12 +73,11 @@ pub fn print_zooms(zooms: &[ZoomTotals]) {
 /// area, without level 6, without level 8, in a city, town or village]`.
 #[derive(Default, Serialize, Deserialize)]
 pub struct ChainStats {
-    seen: std::collections::HashSet<(u8, i64)>,
     layers: std::collections::BTreeMap<String, [u64; 6]>,
 }
 
 impl ChainStats {
-    /// Counts the point features of the `places` and `pois` layers, each once over all bands.
+    /// Counts the point features of the `places` and `pois` layers, adding to those before; each feature should come once.
     pub fn add(&mut self, features: &[features::Feature], wl: &Whitelist, admin: &Admin) {
         let layers: Vec<u8> = ["places", "pois"]
             .iter()
@@ -86,7 +85,7 @@ impl ChainStats {
             .collect();
         let points: Vec<(u8, P)> = features
             .iter()
-            .filter(|f| layers.contains(&f.layer) && self.seen.insert((f.layer, f.id)))
+            .filter(|f| layers.contains(&f.layer))
             .filter_map(|f| match f.geom {
                 Geometry::Point(p) => Some((f.layer, p)),
                 _ => None,

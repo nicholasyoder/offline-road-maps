@@ -191,10 +191,10 @@ fn alternative_names_drop_repeats() {
     assert_eq!(alts, ["Ville-Marie"]);
 }
 
-/// The same features collected over one band or over several, in another order, give the
-/// same search sections.
+/// The same features collected at once or in parts, in another order, give the same search
+/// sections.
 #[test]
-fn entries_do_not_depend_on_the_bands() {
+fn entries_do_not_depend_on_the_order() {
     use crate::admin::read::{AdminData, ReadStats};
     use crate::pbf::features::Feature;
 
@@ -231,29 +231,16 @@ fn entries_do_not_depend_on_the_bands() {
         (12, vec![("alt_name".into(), "Carnegie Library".into())]),
     ]
     .into();
-    let index = |bands: &[Vec<&Feature>]| {
+    let index = |parts: &[&[&Feature]]| {
         let mut c = Collector::new(&wl);
-        for band in bands {
-            let mut band: Vec<Feature> = band
-                .iter()
-                .map(|f| Feature {
-                    props: f.props.clone(),
-                    geom: f.geom.clone(),
-                    ..**f
-                })
-                .collect();
-            band.sort_unstable_by_key(|f| (f.layer, f.id, f.class));
-            c.add(&band, &kept);
+        for part in parts {
+            let part: Vec<Feature> = part.iter().map(|&f| f.clone()).collect();
+            c.add(&part, &kept);
         }
         let index = Builder::new().finish(&admin, &wl, c, &[], &[]).unwrap();
         sections(&index, 16 << 10).unwrap().0.list()
     };
-    let all: Vec<&Feature> = places.iter().chain(&pois).collect();
-    let one = index(&[all]);
-    // Band 0 has the second of each pair, band 1 the first; band 1 also has band 0's again.
-    let two = index(&[
-        vec![&places[1], &pois[1]],
-        vec![&places[0], &places[1], &pois[0]],
-    ]);
+    let one = index(&[&[&places[0], &places[1], &pois[0], &pois[1]]]);
+    let two = index(&[&[&pois[1], &places[1]], &[&pois[0], &places[0]]]);
     assert_eq!(one, two);
 }

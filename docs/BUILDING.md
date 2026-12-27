@@ -25,12 +25,12 @@ Measured on the project's development machine (16 cores, 62 GB of RAM, a fast SS
 |---|---:|---:|---:|---:|---:|
 | Delaware | 22 MB | 12 s | 2.2 GiB | 9 MiB | 15 MiB |
 | Ohio | 325 MB | 1 min | 5.0 GiB | 124 MiB | 193 MiB |
-| Quebec (with `--bands 3`) | 1.2 GB | 2 min | 5.8 GiB | | 597 MiB |
-| North America (`--bands 3`, all addresses) | 19.5 GB | 45 min | 43.5 GiB | 7.6 GiB | 9.2 GiB |
+| Quebec | 1.2 GB | 2 min | 5.8 GiB | | 597 MiB |
+| North America (all addresses) | 19.5 GB | 38 min | 36.0 GiB | 17.2 GiB | 9.2 GiB |
 
-The downloaded inputs are bigger than the OpenStreetMap extract alone, because addresses come from other sources. For all of North America they come to about **35 GB**: 19 GB OpenStreetMap, 10 GB OpenAddresses, 3.5 GB TIGER (US street address ranges), 2 GB Statistics Canada, 1 GB ocean polygons. Count on 50 GB of free disk for inputs, temporary files and the result.
+The downloaded inputs are bigger than the OpenStreetMap extract alone, because addresses come from other sources. For all of North America they come to about **35 GB**: 19 GB OpenStreetMap, 10 GB OpenAddresses, 3.5 GB TIGER (US street address ranges), 2 GB Statistics Canada, 1 GB ocean polygons. Count on 65 GB of free disk for inputs, temporary files and the result.
 
-- **RAM is the limit for big regions.** North America needs 44 GiB at its peak with `--bands 3` and does not fit on a 32 GB machine. `--bands` cuts the map in that many passes over the input, trading time for memory; more bands help less than you would hope (a state's peak barely changes). A state or province builds comfortably on a 16 GB laptop.
+- **RAM is the limit for big regions.** North America needs 36 GiB at its peak and does not fit on a 32 GB machine. A state or province builds comfortably on a 16 GB laptop.
 - Use a disk without a small file-size limit for the data (not FAT32). exFAT, ext4 and NTFS all work. The builder does not need sparse files or permissions.
 - The finished map is a set of files of at most 4 GiB each (`name.omp.000`, `.001`, …), so it also fits on a FAT32 stick, but see [the stick's file system](#the-sticks-file-system).
 
@@ -113,7 +113,7 @@ omp-builder build $OMP_WORK/inputs/osm/ohio-YYMMDD.osm.pbf --out $OMP_WORK/packs
 
 # A Canadian province: addresses come from Statistics Canada's National Address Register
 omp-builder fetch --region quebec
-omp-builder build $OMP_WORK/inputs/osm/quebec-YYMMDD.osm.pbf --out $OMP_WORK/packs/quebec --addresses CA-QC --bands 3
+omp-builder build $OMP_WORK/inputs/osm/quebec-YYMMDD.osm.pbf --out $OMP_WORK/packs/quebec --addresses CA-QC
 ```
 
 `--addresses` can be given more than once (`--addresses US-OH --addresses US-IN`) for an extract that covers several states; fetch each state's data first with its own `fetch --region`. A province's addresses come from the National Address Register and OpenAddresses, which `fetch` gets by default; the default also fetches the 2021 Open Database of Addresses, which `build` does not use unless asked.
@@ -123,13 +123,13 @@ omp-builder build $OMP_WORK/inputs/osm/quebec-YYMMDD.osm.pbf --out $OMP_WORK/pac
 ```sh
 omp-builder fetch --region north-america --sources osm,water,poly,openaddresses,tiger,nar,tz
 omp-builder build $OMP_WORK/inputs/osm/north-america-YYMMDD.osm.pbf \
-    --out $OMP_WORK/packs/north-america --addresses all --bands 3 --deterministic \
+    --out $OMP_WORK/packs/north-america --addresses all --deterministic \
     --clip-poly $OMP_WORK/inputs/poly/north-america.poly
 ```
 
 Do not leave out `--clip-poly`: the extract's bounding box spans the whole world (the Aleutians cross 180°), so without it the pack also carries ocean and time zones from everywhere else, about 87 MiB.
 
-Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about 45 minutes and **44 GiB of RAM at its peak**: close other programs, and if the machine has less than 48 GB of RAM it will not finish (use a smaller region). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
+Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about 40 minutes and **36 GiB of RAM at its peak**: close other programs, and if the machine has less than 40 GB of RAM it will not finish (use a smaller region). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
 
 To keep a machine usable during the build, run it under a memory cap, for example `systemd-run --user --scope -p MemoryMax=56G -p MemorySwapMax=0 omp-builder build …`.
 

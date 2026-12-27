@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use omp_core::geo;
 pub use omp_core::geo::{P, metres_per_unit, project, project_e7, unproject};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BBox {
@@ -26,12 +27,67 @@ impl BBox {
     }
 }
 
-#[derive(Clone, Debug)]
+/// For spill files: points as the differences from one to the next, most of them small.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deltas(pub Vec<P>);
+
+struct DeltasOf<'a>(&'a [P]);
+
+impl Serialize for DeltasOf<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut last: P = [0, 0];
+        s.collect_seq(self.0.iter().map(|&p| {
+            let d = [0, 1].map(|i| p[i].wrapping_sub(last[i]) as i32);
+            last = p;
+            d
+        }))
+    }
+}
+
+impl Serialize for Deltas {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        DeltasOf(&self.0).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Deltas {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut last: P = [0, 0];
+        let deltas = Vec::<[i32; 2]>::deserialize(d)?;
+        Ok(Deltas(
+            deltas
+                .into_iter()
+                .map(|d| {
+                    last = [0, 1].map(|i| last[i].wrapping_add(d[i] as u32));
+                    last
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// The parts of a [`Geometry`] as [`Deltas`].
+mod parts {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &[Vec<P>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|p| DeltasOf(p)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<P>>, D::Error> {
+        let v = Vec::<Deltas>::deserialize(d)?;
+        Ok(v.into_iter().map(|p| p.0).collect())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Geometry {
     Point(P),
+    #[serde(with = "parts")]
     Lines(Vec<Vec<P>>),
     /// Rings with outer rings clockwise on screen (positive [`ring_area`]) and holes
     /// counter-clockwise, as in MVT.
+    #[serde(with = "parts")]
     Polygon(Vec<Vec<P>>),
 }
 
@@ -620,6 +676,22 @@ pub fn assemble(members: &[(&[P], bool)]) -> Assembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geometry_through_a_spill_file() {
+        let far = vec![[0, u32::MAX], [u32::MAX, 0], [5, 5], [6, 4]];
+        for g in [
+            Geometry::Point([u32::MAX, 3]),
+            Geometry::Lines(vec![far.clone(), vec![[9, 9], [9, 9]]]),
+            Geometry::Polygon(vec![far, Vec::new()]),
+        ] {
+            let bytes = postcard::to_stdvec(&g).unwrap();
+            assert_eq!(postcard::from_bytes::<Geometry>(&bytes).unwrap(), g);
+        }
+        // Points close together take 2 bytes each after the first.
+        let near = Deltas((0..100).map(|i| [1 << 31, (1 << 31) + i * 50]).collect());
+        assert!(postcard::to_stdvec(&near).unwrap().len() < 220);
+    }
 
     #[test]
     fn overlapping_rects_cover() {

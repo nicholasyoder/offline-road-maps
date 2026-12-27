@@ -213,7 +213,7 @@ enum Layer {
     Labels,
 }
 
-/// A place, POI or label feature, as collected over the bands.
+/// A place, POI or label feature, as collected.
 #[derive(Serialize, Deserialize)]
 struct Feat {
     layer: Layer,
@@ -227,13 +227,11 @@ struct Feat {
     minzoom: u8,
 }
 
-/// Collects the named point features of the `places`, `pois` and `labels` layers, each
-/// once over all bands.
+/// Collects the named point features of the `places`, `pois` and `labels` layers.
 #[derive(Serialize, Deserialize)]
 pub struct Collector {
     layers: Vec<(u8, Layer, Option<u8>, Option<u8>)>,
     minzoom: Vec<Vec<u8>>,
-    seen: HashSet<(u8, i64)>,
     feats: Vec<Feat>,
     /// The [`alt_keys`] of the features collected, by [`Feature::id`].
     alts: HashMap<i64, Vec<(String, String)>>,
@@ -262,13 +260,12 @@ impl Collector {
         Self {
             layers,
             minzoom: tiles::minzooms(wl),
-            seen: HashSet::new(),
             feats: Vec::new(),
             alts: HashMap::new(),
         }
     }
 
-    /// What the band reads keep for [`Collector::add`]: the [`alt_keys`] of the features of
+    /// What the feature reader keeps for [`Collector::add`]: the [`alt_keys`] of the features of
     /// the collected layers.
     pub fn keep_tags(&self) -> KeepTags {
         KeepTags {
@@ -277,7 +274,7 @@ impl Collector {
         }
     }
 
-    /// `kept`: the band's [`Collector::keep_tags`].
+    /// Adds features, each of them once, in any order. `kept`: their [`Collector::keep_tags`].
     pub fn add(&mut self, features: &[Feature], kept: &HashMap<i64, Vec<(String, String)>>) {
         for f in features {
             let Some(&(_, layer, Some(name_prop), pop_prop)) =
@@ -290,9 +287,6 @@ impl Collector {
             let Some(name) = prop(name_prop).map(str::trim).filter(|n| !n.is_empty()) else {
                 continue;
             };
-            if !self.seen.insert((f.layer, f.id)) {
-                continue;
-            }
             if let Some(alts) = kept.get(&f.id) {
                 self.alts.entry(f.id).or_insert_with(|| alts.clone());
             }
@@ -384,7 +378,7 @@ pub struct Index {
     pub stats: Stats,
 }
 
-/// Builds the entries over the bands: streets first (from the table, before it is
+/// Builds the entries in steps: streets first (from the table, before it is
 /// dropped), then the features, then the rest in [`Builder::finish`].
 pub struct Builder {
     entries: Vec<Entry>,
@@ -476,8 +470,7 @@ impl Builder {
         let start = Instant::now();
         let mut stats = Stats::default();
         let (mut feats, alts) = (collected.feats, collected.alts);
-        // Each band's features come sorted by layer and ID; sorting them all the same way
-        // makes the entries independent of the number of bands.
+        // They are collected in any order; sorted, the entries do not depend on it.
         feats.sort_unstable_by_key(|f| (f.wl_layer, f.id));
         eprintln!(
             "  search: {} features, {} with alternative names",

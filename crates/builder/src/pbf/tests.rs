@@ -26,6 +26,11 @@ fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
+/// Node `id`'s latitude, in 1e-7 degrees; the longitude is the same for all.
+fn latitude(id: i64) -> i64 {
+    400_000_000 + 100 * (id % 1000)
+}
+
 /// One primitive group of nodes, ways or relations.
 enum Group {
     Nodes(Vec<i64>),
@@ -40,7 +45,7 @@ fn group(g: &Group) -> Vec<u8> {
             for &id in ids {
                 let mut n = Vec::new();
                 int_field(&mut n, 1, zigzag(id));
-                int_field(&mut n, 8, zigzag(400_000_000));
+                int_field(&mut n, 8, zigzag(latitude(id)));
                 int_field(&mut n, 9, zigzag(-800_000_000));
                 bytes_field(&mut out, 1, &n);
             }
@@ -201,4 +206,77 @@ fn files_with_only_nodes_or_no_relations_are_indexed() {
     let pbf2 = Pbf::open(&write(dir.path(), "w.pbf", &self::pbf(true, &ways))).unwrap();
     assert_eq!(ids(&pbf2, Kinds::WAYS), (vec![2, 3], 2));
     assert_eq!(ids(&pbf2, Kinds::RELATIONS), (vec![], 0));
+}
+
+/// Ways joined with their nodes on disk, from a sorted file in one pass and from an unsorted
+/// one in a pass per range.
+#[test]
+fn ways_are_joined_with_their_nodes() {
+    use super::locate::Ways;
+    use crate::geom::project_e7;
+
+    // Nodes on five pages of the node set, in blocks that end within and between them. Node
+    // 7 is not in the file; node 8 is, but no way needs it.
+    let page = 1i64 << 22;
+    let ids = [2, 3, 5, 8, page, page + 1, 3 * page, 4 * page, 9 * page + 1];
+    let nodes = |ids: &[i64]| vec![Group::Nodes(ids.to_vec())];
+    let sorted = [nodes(&ids[..4]), nodes(&ids[4..7]), nodes(&ids[7..])];
+    let unsorted = [nodes(&ids[6..]), nodes(&ids[..3]), nodes(&ids[3..6])];
+    let ways: [&[(i64, &[i64])]; 3] = [
+        &[(10, &[2, 9 * page + 1, 7, 3]), (11, &[])],
+        &[(12, &[4 * page, page + 1, page, 5])],
+        &[(13, &[7]), (14, &[3 * page, 2, 2])],
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |what: &str| dir.path().join(what);
+    let p = |id| project_e7(latitude(id) as i32, -800_000_000);
+    for (is_sorted, blocks) in [(true, &sorted), (false, &unsorted)] {
+        let pbf = Pbf::open(&write(dir.path(), "n.pbf", &pbf(is_sorted, blocks))).unwrap();
+        assert_eq!(pbf.sorted(), is_sorted);
+        for range in [1, 3, 1000] {
+            let spilled = Ways::<(i64, usize)>::create(&path).unwrap();
+            for chunk in ways {
+                let recs: Vec<_> = chunk.iter().map(|(id, r)| (*id, r.len())).collect();
+                let refs: Vec<i64> = chunk.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+                spilled.add(&recs, &refs).unwrap();
+            }
+            let blocks_seen = AtomicU64::new(0);
+            let located = spilled
+                .with_ranges(range)
+                .locate(&pbf, |block, node| {
+                    blocks_seen.fetch_add(1, Relaxed);
+                    for el in block.elements() {
+                        if let Element::Node(n) = el {
+                            node(n.id(), project_e7(n.decimicro_lat(), n.decimicro_lon()));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(blocks_seen.into_inner(), 3);
+            let got = Mutex::new(Vec::new());
+            located
+                .for_each(|ways, locations| {
+                    let mut at = locations.into_iter();
+                    for (id, n) in ways {
+                        let found: Vec<_> = at.by_ref().take(n).collect();
+                        got.lock().unwrap().push((id, found));
+                    }
+                    assert_eq!(at.next(), None);
+                    Ok(())
+                })
+                .unwrap();
+            let mut got = got.into_inner().unwrap();
+            got.sort_unstable();
+            let want: Vec<(i64, Vec<_>)> = ways
+                .iter()
+                .flat_map(|c| c.iter())
+                .map(|(id, r)| (*id, r.iter().map(|&n| (n != 7).then(|| p(n))).collect()))
+                .collect();
+            assert_eq!(got, want);
+            drop(located);
+            assert!(!path("way-refs").exists());
+        }
+    }
 }
