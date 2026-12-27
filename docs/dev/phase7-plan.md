@@ -17,6 +17,8 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 
 ## To test by hand
 
+> **2026-12-27:** the owner tried most of the important items and found no problems. The list was not gone through one by one, so the boxes are left unticked.
+
 ### The trip survives closing and crashes (7.2)
 
 - [ ] Plan a trip and close the app: at the next start the trip is there, with its file name and unsaved changes, and the map view where it was. The same after killing the app (at most the last few seconds are lost).
@@ -98,7 +100,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-7-trips-are-safe-an
 > **Done 2026-12-26** (`12b7555`). `undo.rs` looks at the `TripDoc` each frame, so every change is covered; 100 steps, what is typed in one field is one, not kept across restarts. *Clear*, Ctrl+Z and Alt+Up were tried in the merged app.
 >
 > - `22d8aa1` fixes three tile tests of 7.5 that failed at random, also in CI (they counted a harmless double read).
-> - Open: icon buttons have names, but screen readers see them only with eframe's `accesskit` feature on.
+> - Icon buttons have names, but screen readers see them only with eframe's `accesskit` feature on. Decided 2026-12-27 (owner): it stays off. It would add 2.3 MB and 58 libraries on Linux, among them a D-Bus one.
 
 ### 7.4 Compass directions that match the signs
 
