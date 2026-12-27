@@ -74,7 +74,7 @@ Addresses are stored grouped by street, as sorted, delta-encoded runs of house n
 | Compatibility | App and packs change together: a new app need not read old packs, nor an old app new ones (owner, 2026-12-26). |
 | Routing | **Contraction hierarchy, cars only**, with one-ways, turn restrictions, `maxspeed`, and avoiding tolls and ferries. "Avoid this area" would need customizable routing. |
 | Search | An `fst` index over normalized tokens, an admin hierarchy, and a spatial grid for "what's here". One normalizer for builder and app. |
-| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 45 minutes and 44 GiB of RAM. |
+| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 45 minutes and 44 GiB of RAM; 8.0 aims for 16 GB machines. |
 | Portable app | Config, pins and trips live next to the executable. The app makes no network calls at all. |
 | Panics | Release builds abort: unwinding crashes the Latitude E6430 at start-up ([phase 5 step 5.14](dev/phase5-plan.md)). So damaged data must be an error, never a panic. |
 
@@ -98,7 +98,7 @@ Accepted misses: the first route and first search from a cold USB 2 stick (6–1
 
 ### How to work through phases 7–11
 
-Take the steps in order; each is about one session. The order matters: 7 needs no new pack; everything that changes a pack's contents or format comes in 8 and 9, so that **North America is rebuilt once**, in 9.6; the speed work in 10 follows because it touches the same code as the new format.
+Take the steps in order; each is about one session, except 8.0. The order matters: 7 needs no new pack; everything that changes a pack's contents or format comes in 8 and 9, so that **North America is rebuilt once**, in 9.6; the speed work in 10 follows because it touches the same code as the new format.
 
 - This section is the plan for these phases. When a step is finished, tick it and add the date, commit, and key numbers or what is left. A step that grows can get its own plan in `docs/dev/`.
 - *Review 20* is the item's number in the [review](dev/review-2026-12.md). Names like *ui D1* point into its [area reports](dev/review-2026-12/), which have the code locations and evidence. Line numbers there are from 2026-12-26.
@@ -121,8 +121,9 @@ Results and the list of what to test by hand: [phase7-plan.md](dev/phase7-plan.m
 
 ### Phase 8: The builder keeps the data it should
 
-Test on Ohio, Delaware and Quebec; no North America build yet.
+Test on Ohio, Delaware and Quebec; no North America build yet, except to measure 8.0.
 
+- [ ] **8.0 A builder for 16 GB machines** (L, several sessions; [plan](dev/builder-memory-plan.md)). Most people cannot give the North America build 44 GiB of RAM. Keep data on disk between stages, as a prototype did at 16.4 GiB in 40 minutes. First in the phase, because the other steps change the same code. Temporary disk grows from 7.6 GiB to about 20 GB. *Done when* all of North America builds under a 13 GiB limit that includes the file cache, in about an hour or less, and the pack is byte-identical.
 - [ ] **8.1 Report what is dropped** (S–M; *data F6*). Per stage and source: read, kept, dropped by reason, with samples, in the build's output and compared with the last build. First, because it shows what the rest of the phase gains and may find more.
 - [ ] **8.2 Builds that cannot go wrong quietly** (S; review 35, *pipeline 3, 4, 8, 9, 11*, *data F9*). Missing water or time zones is an error; hashes are checked early; a full disk is an error; the unused address layer is not read. One script holds the North America build command.
 - [ ] **8.3 Addresses** (M; review 4, 5, 8). Grid house numbers (`N7168`, `28W680`) in the builder, format and query; no more "Cincinnati Ham Oh"; one copy of an address found by two sources. Draw the Ohio address test set again, since it contains the bad names.
@@ -166,7 +167,7 @@ Measure from a cold stick and on the old laptops before and after.
 - **Silent data loss in the builder.** The review found four cases that had gone unnoticed; 8.1 makes them visible.
 - **Address licensing.** Some OpenAddresses sources restrict resale, commercial use or redistribution, and many name no license. That is fine while everyone builds their own maps. Handing out built packs, even free, would need a list of sources to leave out first (review 1); `--exclude-license` only matches license names.
 - **Old hardware.** The E6430 and Windows machines are only tested by hand, so changes to graphics or tile sizes need a check there.
-- **Builder resources.** North America needs about 35 GB of input and 44 GiB of RAM.
+- **Builder resources.** North America needs about 35 GB of input and 44 GiB of RAM, too much for most machines until 8.0 is done.
 
 ## 8. Licensing
 - The app code is dual-licensed `MIT OR Apache-2.0`. CoMaps is Apache-2.0, so its ideas and code can be borrowed.
