@@ -13,7 +13,8 @@
 //! 3. [`addresses_and_streets`], after the bands so their memory is free: the addresses of
 //!    `--addresses` merged per state and province ([`merge`], step 2.4), then the street
 //!    table (`SSTR`, `SGEO`), split where the postal town of its addresses changes, at
-//!    admin 8 boundaries where it has none, and at the length cap. The addresses are placed
+//!    admin 8 boundaries where it has none, and at the length cap. The merged addresses wait
+//!    on disk while the table is built ([`Parked`]). Then they are placed
 //!    on it and written as `ASTR`, `ASUF`, `AUNI`, `ALSE`, `ARNG` and `APCD`
 //!    ([`store`]). The spatial grid (`SGRD`) lists the streets and unattached addresses in
 //!    each z14 cell.
@@ -56,6 +57,7 @@ use omp_core::tile::hilbert;
 use omp_core::tiles::{FrameCompressor, LEVEL, TileWriter};
 use omp_core::whitelist::Whitelist;
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
@@ -69,6 +71,7 @@ use crate::peak_rss_mib;
 use crate::poly::Poly;
 use crate::routing;
 use crate::search::{self, AddressStreet, encode as search_encode};
+use crate::spill::Spill;
 use crate::street::{self, encode as street_encode, grid};
 use crate::tiles::{self, Band, Entry, Store, dict, water};
 use crate::{ch, graph, tz};
@@ -201,6 +204,8 @@ struct Setup {
     /// The chunk files' name: `<file_name>.omp.000`, …
     file_name: String,
     staging: PathBuf,
+    /// For spill files.
+    temp: PathBuf,
     /// The temporary tile store.
     store_path: PathBuf,
     /// West, south, east, north, from the PBF header.
@@ -268,6 +273,11 @@ impl Stages {
 }
 
 impl Setup {
+    /// The path of a spill file.
+    fn spill(&self, what: &str) -> PathBuf {
+        self.temp.join(format!("{}-{what}.spill", self.file_name))
+    }
+
     fn new(args: &BuildArgs, work_dir: &Path) -> Result<Self> {
         ensure!(
             (1..=64).contains(&args.bands),
@@ -358,6 +368,7 @@ impl Setup {
             store_path,
             file_name,
             staging,
+            temp,
             bounds,
             water,
             tz,
@@ -615,6 +626,72 @@ struct Addresses {
     files: Vec<String>,
 }
 
+/// The lists of a merge, on disk while the street table is built. The strings are few but
+/// scattered, and would hold on to gigabytes of the merge's half-empty pages.
+struct Parked {
+    attached: Spill<merge::Attached>,
+    unattached: Spill<merge::Unattached>,
+    units: Spill<(u32, u32)>,
+    ranges: Spill<merge::Range>,
+    postcodes: Spill<Postcode>,
+    /// In [`Parked::strings`]' order.
+    strings: Vec<Spill<String>>,
+}
+
+impl Parked {
+    fn new(m: &mut merge::Merged, setup: &Setup) -> Result<Self> {
+        fn park<T>(setup: &Setup, what: &str, list: &mut Vec<T>) -> Result<Spill<T>>
+        where
+            T: Serialize + DeserializeOwned + Send + Sync,
+        {
+            Spill::write(&setup.spill(what), std::mem::take(list))
+        }
+        Ok(Self {
+            attached: park(setup, "attached", &mut m.attached)?,
+            unattached: park(setup, "unattached", &mut m.unattached)?,
+            units: park(setup, "units", &mut m.units)?,
+            ranges: park(setup, "ranges", &mut m.ranges)?,
+            postcodes: park(setup, "postcodes", &mut m.postcodes)?,
+            strings: Self::strings(m)
+                .into_iter()
+                .enumerate()
+                .map(|(i, list)| park(setup, &format!("strings-{i}"), list))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn strings(m: &mut merge::Merged) -> [&mut Vec<String>; 4] {
+        [
+            &mut m.unit_names.list,
+            &mut m.suffixes.list,
+            &mut m.names.list,
+            &mut m.codes.list,
+        ]
+    }
+
+    fn bytes(&self) -> u64 {
+        self.attached.bytes()
+            + self.unattached.bytes()
+            + self.units.bytes()
+            + self.ranges.bytes()
+            + self.postcodes.bytes()
+            + self.strings.iter().map(Spill::bytes).sum::<u64>()
+    }
+
+    /// Puts the lists back.
+    fn restore(self, m: &mut merge::Merged) -> Result<()> {
+        m.attached = self.attached.read()?;
+        m.unattached = self.unattached.read()?;
+        m.units = self.units.read()?;
+        m.ranges = self.ranges.read()?;
+        m.postcodes = self.postcodes.read()?;
+        for (list, parked) in Self::strings(m).into_iter().zip(self.strings) {
+            *list = parked.read()?;
+        }
+        Ok(())
+    }
+}
+
 /// Merges the addresses, if any, builds the street table with their postal towns, adds its
 /// streets to `search`, and places the addresses on it. The table and the merge are freed
 /// before returning.
@@ -625,7 +702,7 @@ fn addresses_and_streets(
     search: &mut search::Builder,
     t: &mut Timer,
 ) -> Result<Streets> {
-    let (ways, merged) = cache::stage(Stages::at(&setup.stages, |s| &s.addresses), || {
+    let (ways, mut merged) = cache::stage(Stages::at(&setup.stages, |s| &s.addresses), || {
         if setup.addresses.subdivisions.is_empty() {
             return Ok((addr::osm::read_streets(&setup.pbf)?, None));
         }
@@ -635,18 +712,37 @@ fn addresses_and_streets(
         t.stage("addresses merged");
         Ok((ways, Some(m)))
     })?;
-    let table = match &merged {
-        Some(m) => street::Table::build(&ways, admin, &m.votes, &m.cities.list),
-        None => street::Table::build(&ways, admin, &[], &[]),
-    };
-    let way_streets = table.way_streets(&ways);
-    drop(ways);
-    street::print_stats(&table.stats);
-    search.add_streets(&table, admin);
     let loose: Vec<_> = merged
         .as_ref()
         .map(|m| m.unattached.iter().map(|u| u.p).collect())
         .unwrap_or_default();
+    let parked = match &mut merged {
+        Some(m) => {
+            let votes = Spill::write(&setup.spill("votes"), std::mem::take(&mut m.votes))?;
+            let parked = Parked::new(m, setup)?;
+            // The cities are needed for the votes: put back once the rest is freed.
+            let cities = std::mem::take(&mut m.cities.list);
+            let cities = Spill::write(&setup.spill("cities"), cities)?;
+            crate::release_memory();
+            m.cities.list = cities.read()?;
+            eprintln!(
+                "  addresses: {:.0} MiB on disk while the streets are built",
+                mib(votes.bytes() + parked.bytes())
+            );
+            t.stage("addresses parked");
+            Some((votes, parked))
+        }
+        None => None,
+    };
+    let votes = parked
+        .as_ref()
+        .zip(merged.as_ref())
+        .map(|((votes, _), m)| (votes, &m.cities.list[..]));
+    let table = street::Table::build(ways, admin, votes)?;
+    let parked = parked.map(|(_, parked)| parked);
+    let way_streets = table.way_streets();
+    street::print_stats(&table.stats);
+    search.add_streets(&table, admin);
     let (sgrd, sizes) = grid::section(&table, &loose, omp_core::grid::ZOOM, grid::BLOCK)?;
     grid::print_sizes(&sizes);
     if args.measure_blocks {
@@ -658,7 +754,7 @@ fn addresses_and_streets(
     let sections = street_encode::sections(&table, street_encode::BLOCK)?;
     t.stage("streets");
 
-    let Some(mut m) = merged else {
+    let (Some(mut m), Some(parked)) = (merged, parked) else {
         drop(table);
         t.stage("addresses");
         return Ok(Streets {
@@ -670,7 +766,7 @@ fn addresses_and_streets(
             address_streets: Vec::new(),
         });
     };
-    m.votes = Vec::new();
+    parked.restore(&mut m)?;
     let attached = std::mem::take(&mut m.attached);
     let (inp, dropped) = store::place(&table, attached, &m);
     // The table and the attached records are not needed once placed.

@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::attach::How;
-use super::osm::{self, OsmAddresses, StreetWay};
+use super::osm::{self, OsmAddresses, StreetWay, Ways};
 use super::pipeline::{
     Interner, Normalized, SourceOpts, Src, attach_records, clusters, dedup, extract,
     fallback_ranges, normalize, select,
@@ -118,6 +118,9 @@ pub struct SubRow {
     pub secs: f64,
 }
 
+/// `(way, point, city)`: an address record on `way` that names a postal town.
+pub type Vote = (u32, P, u32);
+
 #[derive(Serialize, Deserialize)]
 pub struct Merged {
     pub attached: Vec<Attached>,
@@ -131,9 +134,9 @@ pub struct Merged {
     pub names: Interner,
     pub cities: Interner,
     pub codes: Interner,
-    /// Postal town votes for the street table: `(way, point, city)` for every record that
-    /// attached and names a town.
-    pub votes: Vec<(u32, P, u32)>,
+    /// Postal town votes for the street table, from every record that attached and names a
+    /// town.
+    pub votes: Vec<Vote>,
     pub ranges: Vec<Range>,
     /// Postcode points per state or province, for [`postcodes::combine`].
     pub postcodes: Vec<Postcode>,
@@ -142,8 +145,9 @@ pub struct Merged {
     pub rows: Vec<SubRow>,
 }
 
-/// Merges the addresses of `opts.subdivisions` with the OSM records `all`. Returns the merge and the street ways its addresses refer to.
-pub fn merge(opts: &Options, admin: &Admin, all: OsmAddresses) -> Result<(Merged, Vec<StreetWay>)> {
+/// Merges the addresses of `opts.subdivisions` with the OSM records `all`. Returns the merge
+/// and the street ways its addresses refer to.
+pub fn merge(opts: &Options, admin: &Admin, all: OsmAddresses) -> Result<(Merged, Ways)> {
     let polys: Vec<Poly> = opts
         .subdivisions
         .iter()
@@ -176,6 +180,15 @@ pub fn merge(opts: &Options, admin: &Admin, all: OsmAddresses) -> Result<(Merged
         crate::release_memory();
     }
     m.units.sort_unstable();
+    for names in [
+        &mut m.unit_names,
+        &mut m.suffixes,
+        &mut m.names,
+        &mut m.cities,
+        &mut m.codes,
+    ] {
+        names.freeze();
+    }
     m.files.sort_unstable();
     m.files.dedup();
     Ok((m, ways))
@@ -193,7 +206,7 @@ fn merge_one(
     sub: &Subdivision,
     part: OsmAddresses,
     idx: &[u32],
-    ways: &[StreetWay],
+    ways: &Ways,
     m: &mut Merged,
 ) -> Result<()> {
     let start = Instant::now();
@@ -217,7 +230,7 @@ fn merge_one(
         codes,
         mut keys,
     } = normalize(raws);
-    let local: Vec<StreetWay> = idx.iter().map(|&w| ways[w as usize].clone()).collect();
+    let local: Vec<StreetWay> = idx.iter().map(|&w| ways.get(w as usize)).collect();
     let streets = Streets::build(local, &mut keys);
     attach_records(
         &mut recs,

@@ -285,7 +285,7 @@ pub fn run(args: AdminArgs) -> Result<()> {
         eprintln!(
             "  {lat},{lon}: {}; area town {:?}, nearest place {:?}, nearest major place {:?}",
             names.join(" > "),
-            towns::area_town(&admin, &chain),
+            towns::area_town(&admin, admin.at_level(&chain, 8)),
             towns::place_town(&admin, p, false),
             towns::place_town(&admin, p, true),
         );

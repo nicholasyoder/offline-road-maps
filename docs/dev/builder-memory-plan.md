@@ -21,7 +21,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 |---|---|
 | M1 Tools and a reference pack | **Done** 2026-12-27 |
 | M2 The location file under a tight limit | **Done** 2026-12-27: no location file, join by ranges of nodes |
-| M3 Streets | |
+| M3 Streets | **Done** 2026-12-27: 8.0 GiB, was 32.6 |
 | M4 Routing sections | |
 | M5 Tiles | |
 | M6 Address merge | |
@@ -165,6 +165,22 @@ Prefer positioned reads to a memory map if they are as fast. The workspace denie
 **Done when** a design is chosen and written here, with its time and memory at 13 GiB.
 
 ### M3. Streets
+
+> **Done 2026-12-27**, in the commit that adds `crates/builder/src/spill.rs`.
+>
+> | North America | Before | Now |
+> |---|---:|---:|
+> | Streets, peak of own memory | 32.6 GiB | **8.0 GiB** |
+> | Streets, time | 107 s | 49 s, and 8 s to park the addresses |
+> | Left when the stage ends | 21.9 GiB | 5.6 GiB |
+>
+> North America (tiles, graph and hierarchy reused, addresses merged again) and Ohio, with and without addresses, are byte-identical to the references.
+>
+> - **Spill files** (`spill.rs`): a list in compressed, checksummed chunks, read back whole or chunk by chunk, deleted when dropped. The merge's lists wait in them while the table is built (4.0 GiB on disk, in `--temp`); the votes are read chunk by chunk and counted per piece and city.
+> - **Flat arrays** for the street ways (`osm::Ways`), the pieces, the table and its geometry, with names as indexes. Only the offset where each part starts is stored. Node references are dropped once the touching pieces are known, coordinates once the streets are built.
+> - Building the pieces' ends as a sorted list instead of a map, and the streets in batches, took care of the brief peaks. Built streets did not have to go to disk.
+> - **Small strings that outlive a stage are expensive.** The first version peaked at 12.8 GiB: the merge's surviving strings kept 4.6 GiB of half-empty pages from being freed. A build that reuses the merge does not show this (5.6 GiB at the start of the stage instead of 10.2), so judge a stage by a run that really does the stage before it. M6 should not leave such strings.
+> - **Left open:** the lists are spilled after the merge, not during it (M6), and all read back to place the addresses (26.4 GiB in that stage; M6, M8). The stage has not been run under a 13 GiB limit, since the merge before it does not fit one. The `addresses` cache version went to 3, so the saved merge in `$OMP_WORK/tmp/ramtest/na/cache/` is a new one.
 
 Prototype 15.2 GiB; 13.7 with the streets built, 10.9 for the table alone. Includes the spill file and the compact streets it reads. Ideas, none tried:
 - Compute the running length along a street when it is needed, instead of storing an `f64` per point.

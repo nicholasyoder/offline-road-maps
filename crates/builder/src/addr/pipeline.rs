@@ -140,6 +140,11 @@ impl Interner {
         self.list.push(s.to_owned());
         id
     }
+
+    /// Frees the lookup table: only `list` is used from here on.
+    pub fn freeze(&mut self) {
+        self.map = streets::HashMap::default();
+    }
 }
 
 fn dist_to_line_m(line: &[P], p: P) -> f64 {

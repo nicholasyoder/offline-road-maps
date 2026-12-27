@@ -15,6 +15,7 @@ mod poly;
 mod route;
 mod routing;
 mod search;
+mod spill;
 mod street;
 mod tiles;
 mod tz;

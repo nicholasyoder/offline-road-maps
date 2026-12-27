@@ -40,29 +40,29 @@ pub fn source_code(s: Source) -> u8 {
     }
 }
 
-fn record(s: &Street, out: &mut Vec<u8>) {
+fn record(s: Street, out: &mut Vec<u8>) {
     put(
         out,
-        u64::from(s.class) | u64::from(source_code(s.town_source)) << 5,
+        u64::from(s.class()) | u64::from(source_code(s.town_source())) << 5,
     );
-    put_str(out, &s.name);
-    put_str(out, &s.town);
-    put(out, s.admin.map_or(0, |a| u64::from(a) + 1));
-    put(out, s.along.length_m().round() as u64);
-    put(out, s.alt_names.len() as u64);
-    for a in &s.alt_names {
+    put_str(out, s.name());
+    put_str(out, s.town());
+    put(out, s.admin().map_or(0, |a| u64::from(a) + 1));
+    put(out, s.length_m().round() as u64);
+    put(out, s.alt_names().len() as u64);
+    for a in s.alt_names() {
         put_str(out, a);
     }
-    put(out, s.refs.len() as u64);
-    for r in &s.refs {
+    put(out, s.refs().len() as u64);
+    for r in s.refs() {
         put_str(out, r);
     }
 }
 
 /// Appends a street's parts as deltas from `cur`, in units of 2^[`SHIFT`].
-fn geometry(s: &Street, cur: &mut [i32; 2], out: &mut Vec<u8>) {
-    put(out, s.parts.len() as u64);
-    for part in &s.parts {
+fn geometry(s: Street, cur: &mut [i32; 2], out: &mut Vec<u8>) {
+    put(out, s.parts().len() as u64);
+    for part in s.parts() {
         put(out, part.len() as u64);
         for p in part {
             let q = [(p[0] >> SHIFT) as i32, (p[1] >> SHIFT) as i32];
@@ -128,21 +128,21 @@ pub fn blocked(count: usize, blocks: Blocks, dict_kib: usize) -> Result<(Vec<u8>
 /// Cuts the streets into blocks of about `block` bytes; `enc` appends one street, with a
 /// cursor that starts at (0, 0) in each block.
 fn blocks(
-    streets: &[Street],
+    table: &Table,
     block: usize,
-    enc: impl Fn(&Street, &mut [i32; 2], &mut Vec<u8>),
+    enc: impl Fn(Street, &mut [i32; 2], &mut Vec<u8>),
 ) -> (Blocks, u64) {
     let mut out = Vec::new();
     let (mut cur, mut first, mut raw) = (Vec::new(), 0u32, 0u64);
     let mut cursor = [0i32; 2];
-    for (i, s) in streets.iter().enumerate() {
+    for i in 0..table.len() {
         if cur.len() >= block {
             raw += cur.len() as u64;
             out.push((first, std::mem::take(&mut cur)));
             first = i as u32;
             cursor = [0, 0];
         }
-        enc(s, &mut cursor, &mut cur);
+        enc(table.street(i), &mut cursor, &mut cur);
     }
     if !cur.is_empty() {
         raw += cur.len() as u64;
@@ -153,10 +153,10 @@ fn blocks(
 
 /// The two sections' bytes and their sizes, with blocks of about `block` bytes.
 pub fn sections(table: &Table, block: usize) -> Result<(Vec<u8>, Vec<u8>, Sizes)> {
-    let n = table.streets.len();
-    let (b, sstr_raw) = blocks(&table.streets, block, |s, _, out| record(s, out));
+    let n = table.len();
+    let (b, sstr_raw) = blocks(table, block, |s, _, out| record(s, out));
     let (sstr, sstr_blocks) = blocked(n, b, DICT_KIB)?;
-    let (b, sgeo_raw) = blocks(&table.streets, block, geometry);
+    let (b, sgeo_raw) = blocks(table, block, geometry);
     let (sgeo, sgeo_blocks) = blocked(n, b, 0)?;
     let sizes = Sizes {
         block_kib: block >> 10,

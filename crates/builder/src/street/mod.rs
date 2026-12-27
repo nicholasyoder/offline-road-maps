@@ -8,6 +8,10 @@
 //! addresses give, step 2.1) or, where it has no addresses, at a city boundary (admin 8);
 //! and it is split at about [`STREET_MAX_M`]. Ways are first cut into **pieces** where they
 //! cross an admin 8 boundary and every [`PIECE_MAX_M`], and streets are made of pieces.
+//!
+//! The table, and what building it needs, are flat arrays with names as indexes, so that
+//! North America's ten million streets fit a small machine (docs/dev/builder-memory-plan.md,
+//! M3). Metres along a street are worked out when needed.
 
 pub mod encode;
 pub mod grid;
@@ -23,13 +27,15 @@ use omp_core::normalize::street_key;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::addr::osm::{self, HIGHWAYS, StreetWay};
+use crate::addr::merge::Vote;
+use crate::addr::osm::{self, HIGHWAYS, Names, WayRef, Ways};
 use crate::addr::streets::morton;
-use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source};
+use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::admin::{self, Admin};
 use crate::geom::{self, P};
 use crate::pbf::Pbf;
-use crate::peak_rss_mib;
+use crate::spill::Spill;
+use crate::{peak_rss_mib, release_memory};
 
 /// Ways are cut into pieces at most about this long, so a long way can be split.
 pub const PIECE_MAX_M: f64 = 5_000.0;
@@ -42,90 +48,178 @@ pub const SIMPLIFY_M: f64 = 2.0;
 /// part only. Both are the format's, from `omp_core`.
 pub use omp_core::street::{SHIFT, STEP_M};
 
-pub struct Street {
+/// No admin area, street or other index.
+const NONE: u32 = u32::MAX;
+/// Ways cut by one task.
+const TASK_WAYS: usize = 4096;
+/// Streets built at once, before they are moved into the flat arrays.
+const BATCH_STREETS: usize = 1 << 17;
+
+/// A street's record in [`Table`]; [`Street`] reads it.
+#[derive(Clone, Copy)]
+struct Rec {
+    /// Into [`Table::names`] and [`Table::towns`].
+    name: u32,
+    town: u32,
+    /// Or [`NONE`].
+    admin: u32,
+    /// `alts` alternate names, then `refs` refs, from here in [`Table::more`].
+    more: u32,
+    alts: u32,
+    refs: u32,
+    /// Its first part, and how many.
+    part: u32,
+    parts: u32,
+    class: u8,
+    town_source: Source,
+}
+
+/// A street of a [`Table`].
+#[derive(Clone, Copy)]
+pub struct Street<'a> {
+    table: &'a Table,
+    rec: &'a Rec,
+}
+
+impl<'a> Street<'a> {
     /// The commonest `name` of its ways, by length (or the first alternate or ref).
-    pub name: String,
+    pub fn name(self) -> &'a str {
+        self.table.names.get(self.rec.name)
+    }
+
     /// Other names of its ways whose key differs from `name`'s, sorted.
-    pub alt_names: Vec<String>,
-    pub refs: Vec<String>,
-    /// The most important [`HIGHWAYS`] class of its ways.
-    pub class: u8,
-    pub town: String,
-    pub town_source: Source,
-    /// The deepest admin area holding its middle point.
-    pub admin: Option<u32>,
-    /// Stored points (multiples of 2^[`SHIFT`]); offsets run on from one part to the next.
-    pub parts: Vec<Vec<P>>,
-    pub along: Along,
-}
+    pub fn alt_names(self) -> impl ExactSizeIterator<Item = &'a str> {
+        self.more(self.rec.more, self.rec.alts)
+    }
 
-/// Metres along a street's parts, as the app computes them: segment lengths in world units
-/// times the metres per unit at the street's first point. Part 0 starts at 0; part k + 1 at
-/// `STEP_M × (⌈end of part k / STEP_M⌉ + 1)`.
-pub struct Along {
-    pub mpu: f64,
-    /// Per part, metres from the street's start at each point.
-    pub cum: Vec<Vec<f64>>,
-}
+    /// Sorted.
+    pub fn refs(self) -> impl ExactSizeIterator<Item = &'a str> {
+        self.more(self.rec.more + self.rec.alts, self.rec.refs)
+    }
 
-impl Along {
-    pub fn of(parts: &[Vec<P>]) -> Self {
-        let mpu = parts
-            .first()
-            .and_then(|p| p.first())
-            .map_or(1.0, |&p| geom::metres_per_unit(p));
-        let mut at = 0.0;
-        let cum = parts
+    fn more(self, from: u32, n: u32) -> impl ExactSizeIterator<Item = &'a str> {
+        let t = self.table;
+        t.more[from as usize..(from + n) as usize]
             .iter()
-            .enumerate()
-            .map(|(k, part)| {
-                if k > 0 {
-                    at = STEP_M * ((at / STEP_M).ceil() + 1.0);
-                }
-                let mut c = Vec::with_capacity(part.len());
-                for (i, p) in part.iter().enumerate() {
-                    if i > 0 {
-                        at += dist(part[i - 1], *p) * mpu;
-                    }
-                    c.push(at);
-                }
-                c
-            })
-            .collect();
-        Self { mpu, cum }
+            .map(|&n| t.names.get(n))
     }
 
-    pub fn length_m(&self) -> f64 {
-        self.cum
-            .last()
-            .and_then(|c| c.last())
-            .copied()
-            .unwrap_or(0.0)
+    /// The most important [`HIGHWAYS`] class of its ways.
+    pub fn class(self) -> u8 {
+        self.rec.class
+    }
+
+    pub fn town(self) -> &'a str {
+        &self.table.towns[self.rec.town as usize]
+    }
+
+    pub fn town_source(self) -> Source {
+        self.rec.town_source
+    }
+
+    /// The deepest admin area holding its middle point.
+    pub fn admin(self) -> Option<u32> {
+        (self.rec.admin != NONE).then_some(self.rec.admin)
+    }
+
+    /// Stored points (multiples of 2^[`SHIFT`]) of each part; offsets run on from one part
+    /// to the next.
+    pub fn parts(self) -> impl ExactSizeIterator<Item = &'a [P]> {
+        let geo = &self.table.geo;
+        self.part_ids().map(|k| geo.part(k))
+    }
+
+    fn part_ids(self) -> std::ops::Range<usize> {
+        self.rec.part as usize..(self.rec.part + self.rec.parts) as usize
+    }
+
+    /// Metres per world unit along the street: those at its first point.
+    fn mpu(self) -> f64 {
+        geom::metres_per_unit(self.table.geo.part(self.rec.part as usize)[0])
+    }
+
+    pub fn length_m(self) -> f64 {
+        let k = self.part_ids().end - 1;
+        let part = self.table.geo.part(k);
+        walk(part, self.table.geo.start_m[k], self.mpu(), part.len() - 1)
+    }
+
+    /// The point `m` metres along it, clamped to its ends.
+    pub fn point_at(self, m: f64) -> P {
+        self.table.geo.point_at(self.part_ids(), self.mpu(), m)
     }
 }
 
-/// The point `m` metres along `parts`: on the last part that starts at or before `m`,
-/// clamped to its ends.
-pub fn point_at(parts: &[Vec<P>], along: &Along, m: f64) -> P {
-    let k = along
-        .cum
-        .partition_point(|c| c[0] <= m)
-        .saturating_sub(1)
-        .min(parts.len() - 1);
-    let (part, cum) = (&parts[k], &along.cum[k]);
-    if part.len() == 1 {
-        return part[0];
+/// The geometry of streets, part after part. Offsets along a street are metres as the app
+/// computes them: segment lengths in world units times the metres per unit at the street's
+/// first point. Its part 0 starts at 0; part k + 1 at `STEP_M × (⌈end of part k / STEP_M⌉ + 1)`.
+#[derive(Default)]
+struct Geo {
+    points: Vec<P>,
+    /// Where each part ends in `points`; it starts where the one before ends.
+    end: Vec<u32>,
+    /// The offset each part starts at.
+    start_m: Vec<f64>,
+}
+
+impl Geo {
+    fn part(&self, k: usize) -> &[P] {
+        let from = k.checked_sub(1).map_or(0, |p| self.end[p]);
+        &self.points[from as usize..self.end[k] as usize]
     }
-    let i = cum.partition_point(|&d| d < m).clamp(1, part.len() - 1);
-    let (a, b) = (part[i - 1], part[i]);
-    let seg = cum[i] - cum[i - 1];
-    let t = if seg > 0.0 {
-        ((m - cum[i - 1]) / seg).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let lerp = |a: u32, b: u32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t) as u32;
-    [lerp(a[0], b[0]), lerp(a[1], b[1])]
+
+    /// Appends a street's parts.
+    fn push<'a>(&mut self, parts: impl Iterator<Item = &'a [P]>) {
+        let mut mpu = None;
+        let mut at = 0.0;
+        for part in parts {
+            let mpu = match mpu {
+                Some(m) => {
+                    at = STEP_M * ((at / STEP_M).ceil() + 1.0);
+                    m
+                }
+                None => *mpu.insert(geom::metres_per_unit(part[0])),
+            };
+            self.start_m.push(at);
+            self.points.extend_from_slice(part);
+            self.end
+                .push(u32::try_from(self.points.len()).expect("fewer than 2^32 stored points"));
+            at = walk(part, at, mpu, part.len() - 1);
+        }
+    }
+
+    /// The point `m` metres along the street of parts `parts`: on the last part that starts at
+    /// or before `m`, clamped to its ends.
+    fn point_at(&self, parts: std::ops::Range<usize>, mpu: f64, m: f64) -> P {
+        let before = self.start_m[parts.clone()].partition_point(|&s| s <= m);
+        let k = parts.start + before.saturating_sub(1);
+        let part = self.part(k);
+        let mut from = self.start_m[k];
+        for i in 1..part.len() {
+            let (a, b) = (part[i - 1], part[i]);
+            let to = from + dist(a, b) * mpu;
+            if to >= m || i == part.len() - 1 {
+                let seg = to - from;
+                let t = if seg > 0.0 {
+                    ((m - from) / seg).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let lerp =
+                    |a: u32, b: u32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t) as u32;
+                return [lerp(a[0], b[0]), lerp(a[1], b[1])];
+            }
+            from = to;
+        }
+        part[0]
+    }
+}
+
+/// The offset of point `i` of a part that starts at offset `at`.
+fn walk(part: &[P], at: f64, mpu: f64, i: usize) -> f64 {
+    part[..=i]
+        .windows(2)
+        .fold(at, |at, w| at + dist(w[0], w[1]) * mpu)
 }
 
 /// Which street each piece of a way is in: `(OSM way ID, first vertex, street)`, sorted, so
@@ -148,35 +242,50 @@ impl WayStreets {
 pub struct Spot {
     pub street: u32,
     pub offset_m: f64,
-    pub dist_m: f64,
     /// On the left when walking in the offset direction.
     pub left: bool,
 }
 
-/// Projects `p` onto points `lo..=hi` of `part`, whose cumulative metres are `cum`.
-fn project(part: &[P], cum: &[f64], mpu: f64, lo: usize, hi: usize, p: P) -> (f64, f64, bool) {
+/// A point projected onto one part of a street, before its offset is worked out.
+struct Projected {
+    /// The segment, by its first point, and how far along it (0–1).
+    seg: usize,
+    t: f64,
+    dist_m: f64,
+    left: bool,
+}
+
+/// Projects `p` onto points `lo..=hi` of `part`.
+fn project(part: &[P], mpu: f64, lo: usize, hi: usize, p: P) -> Projected {
     if lo == hi {
-        return (cum[lo], dist(part[lo], p) * mpu, false);
+        return Projected {
+            seg: lo,
+            t: 0.0,
+            dist_m: dist(part[lo], p) * mpu,
+            left: false,
+        };
     }
     let q = geo::xy(p);
-    let mut best = (f64::INFINITY, 0.0, false);
+    let mut best = (f64::INFINITY, lo, 0.0, false);
     for i in lo..hi {
         let (a, b) = (geo::xy(part[i]), geo::xy(part[i + 1]));
         let (t, f) = geo::seg_nearest(q, a, b);
         let d2 = (q[0] - f[0]).powi(2) + (q[1] - f[1]).powi(2);
         if d2 < best.0 {
-            best = (
-                d2,
-                cum[i] + t * (cum[i + 1] - cum[i]),
-                geo::left_of(q, a, b),
-            );
+            best = (d2, i, t, geo::left_of(q, a, b));
         }
     }
-    (best.1, best.0.sqrt() * mpu, best.2)
+    Projected {
+        seg: best.1,
+        t: best.2,
+        dist_m: best.0.sqrt() * mpu,
+        left: best.3,
+    }
 }
 
 /// A run of a way's vertices inside one street part, between stored points `lo..=hi` of the
 /// part.
+#[derive(Clone, Copy)]
 struct Piece {
     /// Its first vertex in its way.
     from: u32,
@@ -217,7 +326,13 @@ pub struct Stats {
 
 /// The street table, with what is needed to place addresses on it.
 pub struct Table {
-    pub streets: Vec<Street>,
+    recs: Vec<Rec>,
+    geo: Geo,
+    /// The ways' names, and the towns' ("" for none).
+    names: Names,
+    towns: Vec<String>,
+    more: Vec<u32>,
+    way_ids: Vec<i64>,
     pieces: Vec<Piece>,
     /// Pieces of way `w`: `way_pieces[way_start[w]..way_start[w + 1]]`.
     way_start: Vec<u32>,
@@ -225,22 +340,33 @@ pub struct Table {
 }
 
 /// A piece before it is in a street.
+#[derive(Clone, Copy)]
 struct Cut {
     way: u32,
     from: u32,
     to: u32,
-    area: Option<u32>,
+    /// Its admin 8 area, or [`NONE`].
+    area: u32,
     length_m: f64,
 }
 
-/// Cuts way `w` where it enters another admin 8 area and every [`PIECE_MAX_M`]; also
-/// returns the number of each kind of cut.
-fn cut_way(w: u32, way: &StreetWay, admin: &Admin) -> (Vec<Cut>, [u64; 2]) {
-    let area8 = |p: P| admin.at_level(&admin.chain(p), 8);
-    let c = &way.coords;
+impl Cut {
+    fn coords<'a>(&self, ways: &'a Ways) -> &'a [P] {
+        &ways.at(self.way as usize).coords[self.from as usize..=self.to as usize]
+    }
+
+    /// Its middle vertex.
+    fn mid(&self, ways: &Ways) -> P {
+        ways.at(self.way as usize).coords[(self.from as usize + self.to as usize) / 2]
+    }
+}
+
+/// Cuts way `w` where it enters another admin 8 area and every [`PIECE_MAX_M`], and adds to
+/// the number of each kind of cut.
+fn cut_way(w: u32, way: WayRef, admin: &Admin, out: &mut Vec<Cut>, counts: &mut [u64; 2]) {
+    let area8 = |p: P| admin.at_level(&admin.chain(p), 8).unwrap_or(NONE);
+    let c = way.coords;
     let mpu = geom::metres_per_unit(c[0]);
-    let mut out = Vec::new();
-    let mut counts = [0; 2];
     let (mut start, mut area, mut len) = (0, area8(c[0]), 0.0);
     for i in 1..c.len() {
         len += dist(c[i - 1], c[i]) * mpu;
@@ -269,12 +395,83 @@ fn cut_way(w: u32, way: &StreetWay, admin: &Admin) -> (Vec<Cut>, [u64; 2]) {
         area,
         length_m: len,
     });
-    (out, counts)
 }
 
-/// One street's geometry: parts of `(piece, reversed)` and the pieces' stored ranges.
+/// Finds the pieces of one key that start or end at a node.
+struct EndIndex {
+    /// `(node, key, piece)`, sorted.
+    ends: Vec<(i64, u32, u32)>,
+    /// `starts[b]` is the first end whose node is in bucket `b` or later; a bucket is
+    /// 2^`shift` node IDs.
+    starts: Vec<u32>,
+    shift: u32,
+}
+
+impl EndIndex {
+    const MAX_BUCKETS: i64 = 1 << 25;
+
+    fn new(mut ends: Vec<(i64, u32, u32)>) -> Self {
+        ends.par_sort_unstable();
+        ends.dedup();
+        // The node sets hold no negative IDs, so no way has one.
+        let max = ends.last().map_or(0, |e| e.0);
+        let mut shift = 0;
+        while max >> shift >= Self::MAX_BUCKETS {
+            shift += 1;
+        }
+        let mut starts = vec![0; (max >> shift) as usize + 2];
+        for e in &ends {
+            starts[(e.0 >> shift) as usize + 1] += 1;
+        }
+        for b in 1..starts.len() {
+            starts[b] += starts[b - 1];
+        }
+        Self {
+            ends,
+            starts,
+            shift,
+        }
+    }
+
+    fn at(&self, node: i64, key: u32) -> impl Iterator<Item = u32> {
+        let b = (node >> self.shift) as usize;
+        let bucket = match self.starts.get(b..b + 2) {
+            Some(s) => &self.ends[s[0] as usize..s[1] as usize],
+            None => &[],
+        };
+        let from = bucket.partition_point(|e| (e.0, e.1) < (node, key));
+        bucket[from..]
+            .iter()
+            .take_while(move |e| (e.0, e.1) == (node, key))
+            .map(|e| e.2)
+    }
+}
+
+/// The pieces of the ways, and which touch.
+struct Pieces {
+    ways: Ways,
+    cuts: Vec<Cut>,
+    /// The nodes each piece starts and ends at.
+    ends: Vec<[i64; 2]>,
+    /// The key of each of the ways' names. Keys are numbered by the first way with them.
+    key_of: Vec<u32>,
+}
+
+impl Pieces {
+    /// The key of a piece's way: that of its `name`.
+    fn key(&self, piece: u32) -> u32 {
+        let way = self.cuts[piece as usize].way;
+        self.key_of[self.ways.at(way as usize).names[0] as usize]
+    }
+}
+
+/// One street built from its pieces, with names as indexes into the ways' names.
 struct Built {
-    street: Street,
+    name: u32,
+    alts: Vec<u32>,
+    refs: Vec<u32>,
+    class: u8,
+    parts: Vec<Vec<P>>,
     /// `(piece, part, lo, hi)`.
     placed: Vec<(u32, u32, u32, u32)>,
     first_way: i64,
@@ -282,14 +479,12 @@ struct Built {
 
 /// Chains the pieces of one street into parts: from a free end (the westmost), on through
 /// the straightest unused piece at each end, until none is left.
-fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u32, bool)>> {
-    let ends = |c: &Cut| {
-        let r = &ways[c.way as usize].refs;
-        (r[c.from as usize], r[c.to as usize])
-    };
+fn chain_parts(pieces: &Pieces, members: &[u32]) -> Vec<Vec<(u32, bool)>> {
+    let ends = |m: u32| pieces.ends[m as usize].into();
+    let coords = |m: u32| pieces.cuts[m as usize].coords(&pieces.ways);
     let mut at: HashMap<i64, Vec<usize>> = HashMap::new();
     for (k, &m) in members.iter().enumerate() {
-        let (a, b) = ends(&cuts[m as usize]);
+        let (a, b) = ends(m);
         at.entry(a).or_default().push(k);
         if b != a {
             at.entry(b).or_default().push(k);
@@ -297,8 +492,7 @@ fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u3
     }
     // The points of piece k from its start (or its end, if reversed).
     let pts = |k: usize, rev: bool| -> Vec<P> {
-        let c = &cuts[members[k] as usize];
-        let s = &ways[c.way as usize].coords[c.from as usize..=c.to as usize];
+        let s = coords(members[k]);
         if rev {
             s.iter().rev().copied().collect()
         } else {
@@ -313,13 +507,9 @@ fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u3
         // Start at a free end if there is one, the westmost; else the westmost start.
         let mut start: Option<(P, usize, bool)> = None;
         for k in (0..members.len()).filter(|&k| !used[k]) {
-            let c = &cuts[members[k] as usize];
-            let (a, b) = ends(c);
-            let coords = &ways[c.way as usize].coords;
-            for (node, p, rev) in [
-                (a, coords[c.from as usize], false),
-                (b, coords[c.to as usize], true),
-            ] {
+            let (a, b) = ends(members[k]);
+            let s = coords(members[k]);
+            for (node, p, rev) in [(a, s[0], false), (b, s[s.len() - 1], true)] {
                 if free(node, &used) == 1 && start.is_none_or(|s| (p, k) < (s.0, s.1)) {
                     start = Some((p, k, rev));
                 }
@@ -328,10 +518,7 @@ fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u3
         let (_, k0, rev0) = start.unwrap_or_else(|| {
             let k = (0..members.len())
                 .filter(|&k| !used[k])
-                .min_by_key(|&k| {
-                    let c = &cuts[members[k] as usize];
-                    (ways[c.way as usize].coords[c.from as usize], k)
-                })
+                .min_by_key(|&k| (coords(members[k])[0], k))
                 .unwrap();
             ([0, 0], k, false)
         });
@@ -341,7 +528,7 @@ fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u3
         // Extend at the tail, then at the head. An oriented piece runs from its start node
         // to its end node.
         let start_end = |k: usize, rev: bool| {
-            let (a, b) = ends(&cuts[members[k] as usize]);
+            let (a, b) = ends(members[k]);
             if rev { (b, a) } else { (a, b) }
         };
         for forward in [true, false] {
@@ -365,7 +552,7 @@ fn chain_parts(ways: &[StreetWay], cuts: &[Cut], members: &[u32]) -> Vec<Vec<(u3
                         continue;
                     }
                     // Forward, the next piece starts at `node`; backward, it ends there.
-                    let (ja, jb) = ends(&cuts[members[j] as usize]);
+                    let (ja, jb) = ends(members[j]);
                     let jrev = if forward { ja != node } else { jb != node };
                     let q = pts(j, jrev);
                     let m = q.len();
@@ -413,8 +600,9 @@ fn angle(a: (P, P), b: (P, P)) -> f64 {
 }
 
 /// Builds one street from its pieces: parts, stored points, names and class.
-fn build_street(ways: &[StreetWay], cuts: &[Cut], members: &[u32], key: &str) -> Built {
-    let chained = chain_parts(ways, cuts, members);
+fn build_street(pieces: &Pieces, members: &[u32]) -> Built {
+    let Pieces { ways, cuts, .. } = pieces;
+    let chained = chain_parts(pieces, members);
     let mut parts = Vec::with_capacity(chained.len());
     let mut placed = Vec::with_capacity(members.len());
     for (pi, pieces) in chained.iter().enumerate() {
@@ -422,8 +610,7 @@ fn build_street(ways: &[StreetWay], cuts: &[Cut], members: &[u32], key: &str) ->
         let mut line: Vec<P> = Vec::new();
         let mut spans = Vec::with_capacity(pieces.len());
         for &(m, rev) in pieces {
-            let c = &cuts[m as usize];
-            let s = &ways[c.way as usize].coords[c.from as usize..=c.to as usize];
+            let s = cuts[m as usize].coords(ways);
             // Each piece after the first shares its first point with the line's last.
             let skip = usize::from(!line.is_empty());
             let start = line.len() - skip;
@@ -464,274 +651,176 @@ fn build_street(ways: &[StreetWay], cuts: &[Cut], members: &[u32], key: &str) ->
     }
 
     // Names: the commonest `name` by length; the others whose key differs, and refs.
-    let mut by_name: HashMap<&str, f64> = HashMap::new();
-    let mut alt: Vec<&str> = Vec::new();
-    let mut refs: Vec<String> = Vec::new();
+    let text = |n: u32| ways.names().get(n);
+    let mut by_name: HashMap<u32, f64> = HashMap::new();
+    let mut alts: Vec<u32> = Vec::new();
+    let mut refs: Vec<u32> = Vec::new();
     let mut class = u8::MAX;
     for &m in members {
         let c = &cuts[m as usize];
-        let w = &ways[c.way as usize];
-        *by_name.entry(&w.names[0]).or_default() += c.length_m;
-        alt.extend(w.names[1..w.nnames.max(1)].iter().map(String::as_str));
-        refs.extend(w.names[w.nnames.max(1)..].iter().cloned());
+        let w = ways.at(c.way as usize);
+        *by_name.entry(w.names[0]).or_default() += c.length_m;
+        alts.extend(&w.names[1..w.nnames.max(1)]);
+        refs.extend(&w.names[w.nnames.max(1)..]);
         if w.nnames == 0 {
             // A way with only refs is named by its first.
-            refs.push(w.names[0].clone());
+            refs.push(w.names[0]);
         }
         class = class.min(w.class);
     }
     let name = by_name
         .iter()
-        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0)))
-        .map(|(n, _)| (*n).to_owned())
+        .max_by(|a, b| a.1.total_cmp(b.1).then(text(*b.0).cmp(text(*a.0))))
+        .map(|(&n, _)| n)
         .unwrap();
-    alt.extend(by_name.keys().copied());
-    alt.sort_unstable();
-    alt.dedup();
-    let alt_names = alt
-        .into_iter()
-        .filter(|a| *a != name && street_key(a) != key)
-        .map(str::to_owned)
-        .collect();
-    refs.sort_unstable();
-    refs.dedup();
-    refs.retain(|r| *r != name);
-    let along = Along::of(&parts);
+    alts.extend(by_name.keys());
+    // The same text has the same index.
+    for list in [&mut alts, &mut refs] {
+        list.sort_unstable_by_key(|&n| text(n));
+        list.dedup();
+        list.retain(|&n| n != name);
+    }
+    let key = pieces.key(members[0]);
+    alts.retain(|&a| pieces.key_of[a as usize] != key);
     let first_way = members
         .iter()
-        .map(|&m| ways[cuts[m as usize].way as usize].id)
+        .map(|&m| ways.at(cuts[m as usize].way as usize).id)
         .min()
         .unwrap();
     Built {
-        street: Street {
-            name,
-            alt_names,
-            refs,
-            class,
-            town: String::new(),
-            town_source: Source::None,
-            admin: None,
-            parts,
-            along,
-        },
+        name,
+        alts,
+        refs,
+        class,
+        parts,
         placed,
         first_way,
     }
 }
 
+/// The town names of the table, each once.
+struct TownNames {
+    list: Vec<String>,
+    ids: HashMap<String, u32>,
+}
+
+impl TownNames {
+    fn new(towns: &[Town]) -> Self {
+        let list: Vec<String> = towns.iter().map(|t| t.name.clone()).collect();
+        // Towns with different keys have different names.
+        let ids = list.iter().cloned().zip(0..).collect();
+        Self { list, ids }
+    }
+
+    fn intern(&mut self, name: String) -> u32 {
+        let n = self.list.len() as u32;
+        *self.ids.entry(name).or_insert_with_key(|name| {
+            self.list.push(name.clone());
+            n
+        })
+    }
+}
+
+/// Postal town votes, and the cities they index.
+pub type Votes<'a> = (&'a Spill<Vote>, &'a [String]);
+
 impl Table {
-    /// `votes`: `(way, point, city)` for each address record on way `way` that names a
-    /// postal town, indexing `cities`.
-    pub fn build(
-        ways: &[StreetWay],
-        admin: &Admin,
-        votes: &[(u32, P, u32)],
-        cities: &[String],
-    ) -> Self {
+    /// Builds the table from all street ways, and the `votes` of the addresses if there are
+    /// any.
+    pub fn build(mut ways: Ways, admin: &Admin, votes: Option<Votes>) -> Result<Self> {
         let start = Instant::now();
         let mut stats = Stats {
             ways: ways.len() as u64,
-            way_vertices: ways.iter().map(|w| w.coords.len() as u64).sum(),
+            way_vertices: ways.points() as u64,
             ..Default::default()
         };
 
-        // Keys of each way's `name`.
-        let key_strs: Vec<String> = ways.par_iter().map(|w| street_key(&w.names[0])).collect();
-        let mut key_ids: HashMap<&str, u32> = HashMap::new();
-        let keys: Vec<u32> = key_strs
-            .iter()
-            .map(|k| {
-                let n = key_ids.len() as u32;
-                *key_ids.entry(k.as_str()).or_insert(n)
-            })
-            .collect();
-
-        // Pieces.
-        let cut: Vec<(Vec<Cut>, [u64; 2])> = ways
-            .par_iter()
-            .enumerate()
-            .map(|(w, way)| cut_way(w as u32, way, admin))
-            .collect();
-        let mut cuts: Vec<Cut> = Vec::new();
-        let mut way_start = Vec::with_capacity(ways.len() + 1);
-        for (c, n) in cut {
-            way_start.push(cuts.len() as u32);
-            cuts.extend(c);
-            stats.cuts_area += n[0];
-            stats.cuts_length += n[1];
-        }
-        way_start.push(cuts.len() as u32);
+        let key_of = name_keys(&ways);
+        let (cuts, way_start) = cut_ways(&ways, admin, &mut stats);
         stats.pieces = cuts.len() as u64;
-        let key_of = |i: usize| keys[cuts[i].way as usize];
-
-        // Pieces with the same key touch where one's end is any vertex of the other.
-        let mut ends: HashMap<(u32, i64), Vec<u32>> = HashMap::new();
-        for (i, c) in cuts.iter().enumerate() {
-            let r = &ways[c.way as usize].refs;
-            for n in [r[c.from as usize], r[c.to as usize]] {
-                let v = ends.entry((key_of(i), n)).or_default();
-                if v.last() != Some(&(i as u32)) {
-                    v.push(i as u32);
-                }
-            }
-        }
-        let mut edges: Vec<(u32, u32)> = (0..cuts.len())
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let c = &cuts[i];
-                let r = &ways[c.way as usize].refs[c.from as usize..=c.to as usize];
-                let k = key_of(i);
-                let mut out = Vec::new();
-                for &n in r {
-                    for &j in ends.get(&(k, n)).into_iter().flatten() {
-                        if j != i as u32 {
-                            out.push((i as u32, j));
-                            out.push((j, i as u32));
-                        }
-                    }
-                }
-                out
-            })
-            .collect();
-        drop(ends);
-        edges.par_sort_unstable();
-        edges.dedup();
-        let mut adj_start = vec![0u32; cuts.len() + 1];
-        for &(a, _) in &edges {
-            adj_start[a as usize + 1] += 1;
-        }
-        for i in 0..cuts.len() {
-            adj_start[i + 1] += adj_start[i];
-        }
-        let adj: Vec<u32> = edges.into_iter().map(|(_, b)| b).collect();
-        let neighbours = |i: usize| &adj[adj_start[i] as usize..adj_start[i + 1] as usize];
-
-        // The postal town of each piece: the town most of its votes resolve to.
-        let nearest_piece = |w: u32, p: P| -> u32 {
-            let (a, b) = (way_start[w as usize], way_start[w as usize + 1]);
-            if b - a == 1 {
-                return a;
-            }
-            let coords = &ways[w as usize].coords;
-            (a..b)
-                .min_by(|&x, &y| {
-                    let d = |i: u32| {
-                        let c = &cuts[i as usize];
-                        coords[c.from as usize..=c.to as usize]
-                            .windows(2)
-                            .map(|s| geo::seg_dist(geo::xy(p), geo::xy(s[0]), geo::xy(s[1])))
-                            .fold(f64::INFINITY, f64::min)
-                    };
-                    d(x).total_cmp(&d(y))
-                })
-                .unwrap()
-        };
-        let mut piece_votes: Vec<(u32, u32)> = votes
+        let ends = cuts
             .par_iter()
-            .filter(|v| !towns::key(&cities[v.2 as usize]).is_empty())
-            .map(|&(w, p, c)| (nearest_piece(w, p), c))
-            .collect();
-        piece_votes.par_sort_unstable();
-        // A town spelling resolves the same way across one deepest admin area.
-        let mid = |i: usize| {
-            let c = &cuts[i];
-            ways[c.way as usize].coords[(c.from as usize + c.to as usize) / 2]
-        };
-        let piece_chain: HashMap<u32, Vec<u32>> = {
-            let mut ps: Vec<u32> = piece_votes.iter().map(|v| v.0).collect();
-            ps.dedup();
-            ps.into_par_iter()
-                .map(|i| (i, admin.chain(mid(i as usize))))
-                .collect()
-        };
-        let mut spellings: Vec<(u32, u32, u32)> = piece_votes
-            .iter()
-            .map(|&(i, c)| (c, piece_chain[&i].last().copied().unwrap_or(u32::MAX), i))
-            .collect();
-        spellings.sort_unstable();
-        spellings.dedup_by_key(|s| (s.0, s.1));
-        let resolved: HashMap<(u32, u32), (String, String)> = spellings
-            .into_par_iter()
-            .map(|(c, deepest, i)| {
-                let name = towns::display(
-                    admin,
-                    &cities[c as usize],
-                    &piece_chain[&i],
-                    mid(i as usize),
-                );
-                ((c, deepest), (towns::key(&name), name))
+            .map(|c| {
+                let r = ways.at(c.way as usize).refs;
+                [r[c.from as usize], r[c.to as usize]]
             })
             .collect();
-        let mut town_ids: HashMap<String, u32> = HashMap::new();
-        let mut town_names: Vec<(String, String)> = Vec::new();
-        let mut postal: Vec<Option<u32>> = vec![None; cuts.len()];
-        for group in piece_votes.chunk_by(|a, b| a.0 == b.0) {
-            let i = group[0].0;
-            let deepest = piece_chain[&i].last().copied().unwrap_or(u32::MAX);
-            let mut counts: HashMap<&str, (u32, &str)> = HashMap::new();
-            for &(_, c) in group {
-                let (k, name) = &resolved[&(c, deepest)];
-                counts.entry(k).or_insert((0, name)).0 += 1;
-            }
-            let (k, (_, name)) = counts
-                .into_iter()
-                .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))
-                .unwrap();
-            let n = town_names.len() as u32;
-            let id = *town_ids.entry(k.to_owned()).or_insert_with(|| {
-                town_names.push((name.to_owned(), k.to_owned()));
-                n
-            });
-            postal[i as usize] = Some(id);
-        }
-        drop((piece_votes, piece_chain, resolved));
+        release_memory();
+        let mut pieces = Pieces {
+            ways,
+            cuts,
+            ends,
+            key_of,
+        };
+        let (adj_start, adj) = touching(&pieces);
+        ways = std::mem::take(&mut pieces.ways);
+        ways.drop_refs();
+        pieces.ways = ways;
+        let neighbours = |i: usize| &adj[adj_start[i] as usize..adj_start[i + 1] as usize];
+        let cuts = &pieces.cuts;
+
+        // The postal town of each piece, as an index into `postal_towns`.
+        let (postal_towns, postal) = match votes {
+            Some(v) => postal_towns(&pieces, &way_start, admin, v)?,
+            None => (Vec::new(), vec![NONE; cuts.len()]),
+        };
+        release_memory();
 
         // Labels: the postal town, spread to touching pieces in the same admin 8 area
         // that have none; else the admin 8 area.
         const AREA: u64 = 1 << 32;
-        let mut label: Vec<Option<u64>> = postal.iter().map(|p| p.map(u64::from)).collect();
-        let mut queue: VecDeque<usize> = (0..cuts.len()).filter(|&i| postal[i].is_some()).collect();
+        const UNLABELLED: u64 = u64::MAX;
+        let mut label: Vec<u64> = postal
+            .iter()
+            .map(|&p| if p == NONE { UNLABELLED } else { p.into() })
+            .collect();
+        drop(postal);
+        let mut queue: VecDeque<u32> = (0..cuts.len() as u32)
+            .filter(|&i| label[i as usize] != UNLABELLED)
+            .collect();
         while let Some(i) = queue.pop_front() {
+            let i = i as usize;
             for &j in neighbours(i) {
-                let j = j as usize;
-                if label[j].is_none() && cuts[j].area == cuts[i].area {
-                    label[j] = label[i];
+                if label[j as usize] == UNLABELLED && cuts[j as usize].area == cuts[i].area {
+                    label[j as usize] = label[i];
                     queue.push_back(j);
                 }
             }
         }
-        let label: Vec<u64> = label
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| l.unwrap_or(AREA | u64::from(cuts[i].area.unwrap_or(u32::MAX))))
-            .collect();
+        for (l, c) in label.iter_mut().zip(cuts) {
+            if *l == UNLABELLED {
+                *l = AREA | u64::from(c.area);
+            }
+        }
 
-        // Streets: touching pieces with the same label, up to the length cap.
-        let mut street_of = vec![u32::MAX; cuts.len()];
-        let mut stamp = vec![u32::MAX; cuts.len()];
-        let mut groups: Vec<Vec<u32>> = Vec::new();
+        // Streets: touching pieces with the same label, up to the length cap. Street `g`'s
+        // pieces are `members[group_start[g]..group_start[g + 1]]`.
+        let mut in_street = vec![false; cuts.len()];
+        let mut stamp = vec![NONE; cuts.len()];
+        let mut members: Vec<u32> = Vec::with_capacity(cuts.len());
+        let mut group_start: Vec<u32> = vec![0];
         for seed in 0..cuts.len() {
-            if street_of[seed] != u32::MAX {
+            if in_street[seed] {
                 continue;
             }
-            let g = groups.len() as u32;
-            let mut members = Vec::new();
+            let g = group_start.len() as u32;
             let mut total = 0.0;
             queue.clear();
-            queue.push_back(seed);
+            queue.push_back(seed as u32);
             stamp[seed] = g;
             while let Some(i) = queue.pop_front() {
                 if total >= STREET_MAX_M {
                     stats.capped += 1;
                     break;
                 }
-                street_of[i] = g;
-                members.push(i as u32);
+                members.push(i);
+                let i = i as usize;
+                in_street[i] = true;
                 total += cuts[i].length_m;
                 for &j in neighbours(i) {
-                    let j = j as usize;
-                    if street_of[j] == u32::MAX && stamp[j] != g && label[j] == label[i] {
-                        stamp[j] = g;
+                    let k = j as usize;
+                    if !in_street[k] && stamp[k] != g && label[k] == label[i] {
+                        stamp[k] = g;
                         queue.push_back(j);
                     }
                 }
@@ -741,109 +830,197 @@ impl Table {
             } else {
                 stats.by_area += 1;
             }
-            groups.push(members);
+            group_start.push(members.len() as u32);
         }
-        drop((stamp, street_of, adj, adj_start));
+        drop((stamp, in_street, queue, adj, adj_start));
+        let count = group_start.len() - 1;
+        let group = |g: usize| &members[group_start[g] as usize..group_start[g + 1] as usize];
 
-        let mut built: Vec<Built> = groups
-            .par_iter()
-            .map(|members| {
-                let k = &key_strs[cuts[members[0] as usize].way as usize];
-                build_street(ways, &cuts, members, k)
-            })
-            .collect();
+        // The streets in the order found, and for each its place in the final order (its
+        // middle point on a Morton curve, its key and its first way) and in the admin areas.
+        let mut recs: Vec<Rec> = Vec::with_capacity(count);
+        let mut geo = Geo::default();
+        let mut more: Vec<u32> = Vec::new();
+        let mut rows: Vec<Located> = Vec::with_capacity(count);
+        let mut sort_keys: Vec<(u64, u32, i64)> = Vec::with_capacity(count);
+        let mut placed = vec![
+            Piece {
+                from: 0,
+                street: NONE,
+                part: 0,
+                lo: 0,
+                hi: 0
+            };
+            cuts.len()
+        ];
+        for from in (0..count).step_by(BATCH_STREETS) {
+            let built: Vec<Built> = (from..count.min(from + BATCH_STREETS))
+                .into_par_iter()
+                .map(|g| build_street(&pieces, group(g)))
+                .collect();
+            for (g, b) in (from..).zip(built) {
+                for (m, part, lo, hi) in b.placed {
+                    placed[m as usize] = Piece {
+                        from: cuts[m as usize].from,
+                        street: g as u32,
+                        part,
+                        lo,
+                        hi,
+                    };
+                }
+                recs.push(Rec {
+                    name: b.name,
+                    town: NONE,
+                    admin: NONE,
+                    more: more.len() as u32,
+                    alts: b.alts.len() as u32,
+                    refs: b.refs.len() as u32,
+                    part: geo.end.len() as u32,
+                    parts: b.parts.len() as u32,
+                    class: b.class,
+                    town_source: Source::None,
+                });
+                more.extend(b.alts.iter().chain(&b.refs));
+                geo.push(b.parts.iter().map(Vec::as_slice));
+                // The point comes below.
+                sort_keys.push((0, pieces.key(group(g)[0]), b.first_way));
+            }
+            let mids: Vec<(P, Located, u32)> = recs[from..]
+                .par_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let parts = r.part as usize..(r.part + r.parts) as usize;
+                    let mpu = geom::metres_per_unit(geo.part(parts.start)[0]);
+                    let last = geo.part(parts.end - 1);
+                    let length_m = walk(last, geo.start_m[parts.end - 1], mpu, last.len() - 1);
+                    let p = geo.point_at(parts, mpu, length_m / 2.0);
+                    let chain = admin.chain(p);
+                    let l = label[group(from + i)[0] as usize];
+                    let postal = (l & AREA == 0).then_some(l as u32);
+                    let deepest = chain.last().copied().unwrap_or(NONE);
+                    (p, Located::new(admin, p, &chain, postal), deepest)
+                })
+                .collect();
+            for (i, (p, row, deepest)) in (from..).zip(mids) {
+                sort_keys[i].0 = morton(p);
+                recs[i].admin = deepest;
+                recs[i].town = row.postal().unwrap_or(NONE);
+                rows.push(row);
+            }
+        }
+        drop((label, members, group_start));
+        let Pieces { ways, .. } = pieces;
+        let (way_ids, names) = ways.into_ids_and_names();
+        release_memory();
 
         // Towns: the postal town, else the fallbacks (decision 4).
-        let rows: Vec<Located> = built
-            .par_iter()
-            .zip(&groups)
-            .map(|(b, members)| {
-                let s = &b.street;
-                let p = point_at(&s.parts, &s.along, s.along.length_m() / 2.0);
-                let chain = admin.chain(p);
-                let postal = postal_of(&label, AREA, members[0]).map(|id| town_names[id].clone());
-                Located { p, chain, postal }
-            })
-            .collect();
-        let fb = Fallbacks::new(admin, &rows);
-        let found: Vec<(String, Source)> = (0..rows.len())
-            .into_par_iter()
-            .map(|i| match &rows[i].postal {
-                Some((name, _)) => (name.clone(), Source::Addresses),
-                None => match fb.first(i, &FALLBACK) {
-                    Some((m, (name, _))) => (name, m.source()),
-                    None => (String::new(), Source::None),
-                },
-            })
-            .collect();
-        for ((b, row), (town, source)) in built.iter_mut().zip(&rows).zip(found) {
-            b.street.town = town;
-            b.street.town_source = source;
-            b.street.admin = row.chain.last().copied();
-        }
-
-        // Street IDs along a Morton curve of their middle points.
-        let mut order: Vec<u32> = (0..built.len() as u32).collect();
-        order.par_sort_unstable_by_key(|&i| {
-            let b = &built[i as usize];
-            (
-                morton(rows[i as usize].p),
-                keys[cuts[groups[i as usize][0] as usize].way as usize],
-                b.first_way,
-            )
-        });
-        drop(rows);
-        let mut slots: Vec<Option<Built>> = built.into_iter().map(Some).collect();
-        let mut streets = Vec::with_capacity(slots.len());
-        let mut pieces: Vec<Option<Piece>> = (0..cuts.len()).map(|_| None).collect();
-        for (id, &i) in order.iter().enumerate() {
-            let b = slots[i as usize].take().unwrap();
-            for (m, part, lo, hi) in b.placed {
-                pieces[m as usize] = Some(Piece {
-                    from: cuts[m as usize].from,
-                    street: id as u32,
-                    part,
-                    lo,
-                    hi,
-                });
+        let mut towns = TownNames::new(&postal_towns);
+        let fb = Fallbacks::new(admin, &rows, &postal_towns);
+        for (b, batch) in recs.chunks_mut(BATCH_STREETS).enumerate() {
+            let found: Vec<Option<(String, Source)>> = batch
+                .par_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (r.town == NONE).then(|| match fb.first(b * BATCH_STREETS + i, &FALLBACK) {
+                        Some((m, name)) => (name, m.source()),
+                        None => (String::new(), Source::None),
+                    })
+                })
+                .collect();
+            for (r, found) in batch.iter_mut().zip(found) {
+                (r.town, r.town_source) = match found {
+                    Some((name, source)) => (towns.intern(name), source),
+                    None => (r.town, Source::Addresses),
+                };
             }
-            streets.push(b.street);
         }
-        let pieces: Vec<Piece> = pieces.into_iter().map(Option::unwrap).collect();
+        drop(fb);
+        drop((rows, postal_towns));
 
-        stats.streets = streets.len() as u64;
-        for s in &streets {
-            let n = s.parts.len() as u64;
-            stats.parts += n;
+        // Street IDs in the final order.
+        let mut order: Vec<u32> = (0..count as u32).collect();
+        order.par_sort_unstable_by_key(|&g| sort_keys[g as usize]);
+        drop(sort_keys);
+        let mut id_of = vec![NONE; count];
+        let mut sorted = Geo {
+            points: Vec::with_capacity(geo.points.len()),
+            end: Vec::with_capacity(geo.end.len()),
+            start_m: Vec::with_capacity(geo.end.len()),
+        };
+        let recs: Vec<Rec> = order
+            .iter()
+            .enumerate()
+            .map(|(id, &g)| {
+                id_of[g as usize] = id as u32;
+                let r = recs[g as usize];
+                let part = sorted.end.len() as u32;
+                sorted.push((r.part..r.part + r.parts).map(|k| geo.part(k as usize)));
+                Rec { part, ..r }
+            })
+            .collect();
+        drop((order, geo));
+        for p in &mut placed {
+            p.street = id_of[p.street as usize];
+        }
+
+        let mut table = Self {
+            recs,
+            geo: sorted,
+            names,
+            towns: towns.list,
+            more,
+            way_ids,
+            pieces: placed,
+            way_start,
+            stats: Stats::default(),
+        };
+        table.count(&mut stats);
+        stats.build_s = start.elapsed().as_secs_f64();
+        table.stats = stats;
+        Ok(table)
+    }
+
+    /// Fills in what [`Stats`] says of the finished streets.
+    fn count(&self, stats: &mut Stats) {
+        stats.streets = self.len() as u64;
+        stats.parts = self.geo.end.len() as u64;
+        stats.stored_points = self.geo.points.len() as u64;
+        for i in 0..self.len() {
+            let s = self.street(i);
+            let n = s.parts().len() as u64;
             stats.multi_part += u64::from(n > 1);
             stats.max_parts = stats.max_parts.max(n);
-            stats.stored_points += s.parts.iter().map(|p| p.len() as u64).sum::<u64>();
-            let len = s.along.length_m();
+            let len = s.length_m();
             stats.length_km += len / 1000.0;
             stats.longest_m = stats.longest_m.max(len);
-            stats.with_alt_names += u64::from(!s.alt_names.is_empty());
-            stats.with_refs += u64::from(!s.refs.is_empty());
-            stats.without_admin += u64::from(s.admin.is_none());
-            *stats.town_by_source.entry(s.town_source).or_default() += 1;
-            let class = HIGHWAYS.get(s.class as usize).copied().unwrap_or("other");
+            stats.with_alt_names += u64::from(s.alt_names().len() > 0);
+            stats.with_refs += u64::from(s.refs().len() > 0);
+            stats.without_admin += u64::from(s.admin().is_none());
+            *stats.town_by_source.entry(s.town_source()).or_default() += 1;
+            let class = HIGHWAYS.get(s.class() as usize).copied().unwrap_or("other");
             *stats.classes.entry(class.to_owned()).or_default() += 1;
-        }
-        stats.build_s = start.elapsed().as_secs_f64();
-        Self {
-            streets,
-            pieces,
-            way_start,
-            stats,
         }
     }
 
-    /// The street of each piece of `ways` (the ways the table was built from), for routing.
-    pub fn way_streets(&self, ways: &[StreetWay]) -> WayStreets {
+    /// The number of streets.
+    pub fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    pub fn street(&self, id: usize) -> Street<'_> {
+        Street {
+            table: self,
+            rec: &self.recs[id],
+        }
+    }
+
+    /// The street of each piece of the ways the table was built from, for routing.
+    pub fn way_streets(&self) -> WayStreets {
         let mut v = Vec::with_capacity(self.pieces.len());
-        for (w, way) in ways.iter().enumerate() {
+        for (w, &way) in self.way_ids.iter().enumerate() {
             let (a, b) = (self.way_start[w], self.way_start[w + 1]);
             for p in &self.pieces[a as usize..b as usize] {
-                v.push((way.id, p.from, p.street));
+                v.push((way, p.from, p.street));
             }
         }
         v.par_sort_unstable();
@@ -854,52 +1031,46 @@ impl Table {
     /// way's pieces, projected onto the stored geometry.
     pub fn locate(&self, w: u32, p: P) -> Option<Spot> {
         let (a, b) = (self.way_start[w as usize], self.way_start[w as usize + 1]);
-        let mut best: Option<Spot> = None;
-        for piece in &self.pieces[a as usize..b as usize] {
-            let s = &self.streets[piece.street as usize];
-            let part = piece.part as usize;
-            let (offset_m, dist_m, left) = project(
-                &s.parts[part],
-                &s.along.cum[part],
-                s.along.mpu,
-                piece.lo as usize,
-                piece.hi as usize,
-                p,
-            );
-            if best.is_none_or(|b| dist_m < b.dist_m) {
-                best = Some(Spot {
-                    street: piece.street,
-                    offset_m,
-                    dist_m,
-                    left,
-                });
+        let mut best: Option<(Piece, Projected)> = None;
+        for &piece in &self.pieces[a as usize..b as usize] {
+            let s = self.street(piece.street as usize);
+            let part = self.geo.part((s.rec.part + piece.part) as usize);
+            let (lo, hi) = (piece.lo as usize, piece.hi as usize);
+            let at = project(part, s.mpu(), lo, hi, p);
+            if best.as_ref().is_none_or(|b| at.dist_m < b.1.dist_m) {
+                best = Some((piece, at));
             }
         }
-        best
+        best.map(|(piece, at)| self.spot(piece.street, piece.part, &at))
     }
 
     /// Where `p` lies on street `s`: projected onto the nearest of its parts.
     pub fn project_onto(&self, s: u32, p: P) -> Spot {
-        let st = &self.streets[s as usize];
-        let mut best = Spot {
-            street: s,
-            offset_m: 0.0,
-            dist_m: f64::INFINITY,
-            left: false,
+        let st = self.street(s as usize);
+        let mpu = st.mpu();
+        let (k, at) = (0..)
+            .zip(st.parts())
+            .map(|(k, part)| (k, project(part, mpu, 0, part.len() - 1, p)))
+            .reduce(|a, b| if b.1.dist_m < a.1.dist_m { b } else { a })
+            .expect("a street has a part");
+        self.spot(s, k, &at)
+    }
+
+    /// `at` on part `part` of street `street`, with its offset.
+    fn spot(&self, street: u32, part: u32, at: &Projected) -> Spot {
+        let s = self.street(street as usize);
+        let k = (s.rec.part + part) as usize;
+        let (part, mpu) = (self.geo.part(k), s.mpu());
+        let from = walk(part, self.geo.start_m[k], mpu, at.seg);
+        let offset_m = match part.get(at.seg + 1) {
+            Some(&next) => from + at.t * (from + dist(part[at.seg], next) * mpu - from),
+            None => from,
         };
-        for (k, part) in st.parts.iter().enumerate() {
-            let (offset_m, dist_m, left) =
-                project(part, &st.along.cum[k], st.along.mpu, 0, part.len() - 1, p);
-            if dist_m < best.dist_m {
-                best = Spot {
-                    street: s,
-                    offset_m,
-                    dist_m,
-                    left,
-                };
-            }
+        Spot {
+            street,
+            offset_m,
+            left: at.left,
         }
-        best
     }
 
     /// The street of each piece, for tests.
@@ -909,10 +1080,196 @@ impl Table {
     }
 }
 
-/// The postal town ID of a street whose first piece is `seed`, if it is labelled by one.
-fn postal_of(label: &[u64], area: u64, seed: u32) -> Option<usize> {
-    let l = label[seed as usize];
-    (l & area == 0).then_some(l as usize)
+/// The key of each of the ways' names, numbered in the order of the ways' first names (the
+/// streets' order depends on it), then the names no way has first.
+fn name_keys(ways: &Ways) -> Vec<u32> {
+    let keys: Vec<String> = (0..ways.names().len() as u32)
+        .into_par_iter()
+        .map(|n| street_key(ways.names().get(n)))
+        .collect();
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let mut key_of = vec![NONE; keys.len()];
+    let first = (0..ways.len()).map(|w| ways.at(w).names[0] as usize);
+    for n in first.chain(0..keys.len()) {
+        if key_of[n] == NONE {
+            let next = ids.len() as u32;
+            key_of[n] = *ids.entry(&keys[n]).or_insert(next);
+        }
+    }
+    key_of
+}
+
+/// The pieces of the ways, in order, and where each way's start, with a last entry for the
+/// end.
+fn cut_ways(ways: &Ways, admin: &Admin, stats: &mut Stats) -> (Vec<Cut>, Vec<u32>) {
+    let tasks: Vec<(Vec<Cut>, [u64; 2])> = (0..ways.len().div_ceil(TASK_WAYS))
+        .into_par_iter()
+        .map(|t| {
+            let from = t * TASK_WAYS;
+            let (mut cuts, mut counts) = (Vec::with_capacity(TASK_WAYS), [0; 2]);
+            for w in from..ways.len().min(from + TASK_WAYS) {
+                cut_way(w as u32, ways.at(w), admin, &mut cuts, &mut counts);
+            }
+            (cuts, counts)
+        })
+        .collect();
+    let mut cuts: Vec<Cut> = Vec::with_capacity(tasks.iter().map(|t| t.0.len()).sum());
+    for (c, n) in tasks {
+        cuts.extend(c);
+        stats.cuts_area += n[0];
+        stats.cuts_length += n[1];
+    }
+    let mut way_start = vec![0; ways.len() + 1];
+    for c in &cuts {
+        way_start[c.way as usize + 1] += 1;
+    }
+    for w in 0..ways.len() {
+        way_start[w + 1] += way_start[w];
+    }
+    (cuts, way_start)
+}
+
+/// The pieces that touch each piece: those of `i` are `adj[start[i]..start[i + 1]]`, as
+/// `(start, adj)`. Pieces with the same key touch where one's end is any vertex of the other.
+fn touching(pieces: &Pieces) -> (Vec<u32>, Vec<u32>) {
+    let n = pieces.cuts.len();
+    let index = EndIndex::new(
+        pieces
+            .ends
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, e)| {
+                let k = pieces.key(i as u32);
+                e.map(|node| (node, k, i as u32))
+            })
+            .collect(),
+    );
+    let mut edges: Vec<(u32, u32)> = (0..n as u32)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let c = &pieces.cuts[i as usize];
+            let k = pieces.key(i);
+            let mut out = Vec::new();
+            for &node in &pieces.ways.at(c.way as usize).refs[c.from as usize..=c.to as usize] {
+                for j in index.at(node, k).filter(|&j| j != i) {
+                    out.push((i, j));
+                    out.push((j, i));
+                }
+            }
+            out
+        })
+        .collect();
+    drop(index);
+    edges.par_sort_unstable();
+    edges.dedup();
+    let mut start = vec![0u32; n + 1];
+    for &(a, _) in &edges {
+        start[a as usize + 1] += 1;
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    (start, edges.iter().map(|e| e.1).collect())
+}
+
+/// The postal towns, and for each piece the one most of its votes resolve to, or [`NONE`].
+fn postal_towns(
+    pieces: &Pieces,
+    way_start: &[u32],
+    admin: &Admin,
+    (votes, cities): Votes,
+) -> Result<(Vec<Town>, Vec<u32>)> {
+    let Pieces { ways, cuts, .. } = pieces;
+    let nearest_piece = |w: u32, p: P| -> u32 {
+        let (a, b) = (way_start[w as usize], way_start[w as usize + 1]);
+        if b - a == 1 {
+            return a;
+        }
+        let d = |i: u32| {
+            cuts[i as usize]
+                .coords(ways)
+                .windows(2)
+                .map(|s| geo::seg_dist(geo::xy(p), geo::xy(s[0]), geo::xy(s[1])))
+                .fold(f64::INFINITY, f64::min)
+        };
+        (a..b).min_by(|&x, &y| d(x).total_cmp(&d(y))).unwrap()
+    };
+    let named: Vec<bool> = cities
+        .par_iter()
+        .map(|c| !towns::key(c).is_empty())
+        .collect();
+    // `(piece, city, votes)`; a piece's votes for a city may be in several.
+    let mut counted: Vec<(u32, u32, u32)> = votes
+        .map(|chunk| {
+            let mut v: Vec<(u32, u32)> = chunk
+                .into_iter()
+                .filter(|v| named[v.2 as usize])
+                .map(|(w, p, city)| (nearest_piece(w, p), city))
+                .collect();
+            v.sort_unstable();
+            v.chunk_by(|a, b| a == b)
+                .map(|g| (g[0].0, g[0].1, g.len() as u32))
+                .collect::<Vec<_>>()
+        })?
+        .concat();
+    counted.par_sort_unstable();
+    let by_piece: Vec<&[(u32, u32, u32)]> = counted.chunk_by(|a, b| a.0 == b.0).collect();
+
+    // A town spelling resolves the same way across one deepest admin area: as for the first
+    // piece there that has it.
+    let chain = |piece: u32| admin.chain(cuts[piece as usize].mid(ways));
+    let deepest: Vec<u32> = by_piece
+        .par_iter()
+        .map(|g| chain(g[0].0).last().copied().unwrap_or(NONE))
+        .collect();
+    let mut spellings: Vec<(u32, u32, u32)> = by_piece
+        .iter()
+        .zip(&deepest)
+        .flat_map(|(g, &d)| g.iter().map(move |&(piece, city, _)| (city, d, piece)))
+        .collect();
+    spellings.par_sort_unstable();
+    spellings.dedup_by_key(|s| (s.0, s.1));
+    let resolved: Vec<Town> = spellings
+        .par_iter()
+        .map(|&(city, _, piece)| {
+            let mid = cuts[piece as usize].mid(ways);
+            let raw = &cities[city as usize];
+            Town::new(towns::display(admin, raw, &chain(piece), mid))
+        })
+        .collect();
+    let spelling_of: HashMap<(u32, u32), u32> =
+        spellings.iter().map(|s| (s.0, s.1)).zip(0..).collect();
+
+    // The winner of each piece, as an index into `resolved`.
+    let winners: Vec<u32> = by_piece
+        .par_iter()
+        .zip(&deepest)
+        .map(|(g, &d)| {
+            let mut counts: HashMap<&str, (u32, u32)> = HashMap::new();
+            for &(_, city, n) in *g {
+                let r = spelling_of[&(city, d)];
+                let key = resolved[r as usize].key.as_str();
+                counts.entry(key).or_insert((0, r)).0 += n;
+            }
+            counts
+                .into_iter()
+                .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))
+                .map(|(_, (_, r))| r)
+                .unwrap()
+        })
+        .collect();
+    let mut town_ids: HashMap<&str, u32> = HashMap::new();
+    let mut towns: Vec<Town> = Vec::new();
+    let mut postal = vec![NONE; cuts.len()];
+    for (g, &r) in by_piece.iter().zip(&winners) {
+        let town = &resolved[r as usize];
+        let id = *town_ids.entry(&town.key).or_insert_with(|| {
+            towns.push(town.clone());
+            towns.len() as u32 - 1
+        });
+        postal[g[0].0 as usize] = id;
+    }
+    Ok((towns, postal))
 }
 
 #[derive(Args)]
@@ -956,8 +1313,7 @@ pub fn run(args: StreetsArgs) -> Result<()> {
         ways.len(),
         peak_rss_mib()
     );
-    let table = Table::build(&ways, &admin, &[], &[]);
-    drop(ways);
+    let table = Table::build(ways, &admin, None)?;
     print_stats(&table.stats);
     let mut sizes = Vec::new();
     for &kib in &args.block_kib {

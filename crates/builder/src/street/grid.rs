@@ -72,13 +72,11 @@ type Cell = (u32, Vec<u32>, bool);
 
 fn cells(table: &Table, loose: &[P], z: u8) -> Vec<Cell> {
     let key = |(x, y): (u32, u32)| hilbert(z, x, y) as u32;
-    let mut pairs: Vec<(u32, u32)> = table
-        .streets
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(s, st)| {
+    let mut pairs: Vec<(u32, u32)> = (0..table.len())
+        .into_par_iter()
+        .flat_map_iter(|s| {
             let mut c = Vec::new();
-            for part in &st.parts {
+            for part in table.street(s).parts() {
                 let shift = 32 - u32::from(z);
                 c.push((part[0][0] >> shift, part[0][1] >> shift));
                 for w in part.windows(2) {

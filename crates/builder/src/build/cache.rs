@@ -20,7 +20,7 @@ pub const ADMIN: u32 = 1;
 /// The band reads and tile cut: the tile store, its entries, and what the bands collect.
 pub const TILES: u32 = 3;
 /// The OSM addresses and street ways, and their merge.
-pub const ADDRESSES: u32 = 1;
+pub const ADDRESSES: u32 = 3;
 /// The car routing graph, with the profile it was built with.
 pub const GRAPH: u32 = 4;
 /// The contraction hierarchy of the graph; its key also holds the graph's version.

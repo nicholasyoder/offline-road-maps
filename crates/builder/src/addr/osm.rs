@@ -10,6 +10,7 @@ use osmpbf::{Element, PrimitiveBlock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::pipeline::Interner;
 use super::tiger::Range;
 use super::{Raw, Src};
 use crate::geom::{self, BBox, P};
@@ -20,7 +21,7 @@ use crate::pbf::{
 use crate::poly::Poly;
 
 /// A named highway way. Addresses attach to these.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct StreetWay {
     pub id: i64,
     /// `name` first, then alternates and each `ref`.
@@ -31,6 +32,147 @@ pub struct StreetWay {
     pub class: u8,
     pub refs: Vec<i64>,
     pub coords: Vec<P>,
+}
+
+/// A list of strings in one piece of text. Millions of small strings that outlive the data
+/// around them would keep the allocator's half-empty pages from going back to the system.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Names {
+    text: String,
+    /// Where each ends in `text`; it starts where the one before ends.
+    end: Vec<u32>,
+}
+
+impl Names {
+    pub fn new(list: &[String]) -> Self {
+        let mut n = Self {
+            text: String::with_capacity(list.iter().map(String::len).sum()),
+            end: Vec::with_capacity(list.len()),
+        };
+        for s in list {
+            n.text.push_str(s);
+            n.end
+                .push(u32::try_from(n.text.len()).expect("under 4 GiB of names"));
+        }
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.end.len()
+    }
+
+    pub fn get(&self, i: u32) -> &str {
+        let i = i as usize;
+        let from = i.checked_sub(1).map_or(0, |p| self.end[p]);
+        &self.text[from as usize..self.end[i] as usize]
+    }
+}
+
+/// Every street way in ID order, in flat arrays with shared names: North America's 16 million
+/// take 3.7 GiB, about half of what a list of [`StreetWay`]s does.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Ways {
+    ids: Vec<i64>,
+    class: Vec<u8>,
+    nnames: Vec<u32>,
+    /// Way `w`'s names: `name_ids[name_end[w - 1]..name_end[w]]`, from 0 for the first way.
+    name_end: Vec<u32>,
+    name_ids: Vec<u32>,
+    /// Its points in `refs` and `coords`, likewise.
+    point_end: Vec<u32>,
+    refs: Vec<i64>,
+    coords: Vec<P>,
+    /// The distinct names and refs.
+    names: Names,
+}
+
+/// One of [`Ways`]; the fields are [`StreetWay`]'s, with names as indexes into
+/// [`Ways::names`].
+#[derive(Clone, Copy)]
+pub struct WayRef<'a> {
+    pub id: i64,
+    pub names: &'a [u32],
+    pub nnames: usize,
+    pub class: u8,
+    /// Empty after [`Ways::drop_refs`].
+    pub refs: &'a [i64],
+    pub coords: &'a [P],
+}
+
+impl Ways {
+    pub fn new(list: Vec<StreetWay>) -> Self {
+        let mut names = Interner::new();
+        let mut w = Self::default();
+        let end = |n: usize| u32::try_from(n).expect("fewer than 2^32 street points and names");
+        for s in list {
+            w.ids.push(s.id);
+            w.class.push(s.class);
+            w.nnames.push(s.nnames as u32);
+            w.name_ids.extend(s.names.iter().map(|n| names.intern(n)));
+            w.name_end.push(end(w.name_ids.len()));
+            w.refs.extend(s.refs);
+            w.coords.extend(s.coords);
+            w.point_end.push(end(w.coords.len()));
+        }
+        w.names = Names::new(&names.list);
+        w
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Points of all ways.
+    pub fn points(&self) -> usize {
+        self.coords.len()
+    }
+
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    pub fn at(&self, w: usize) -> WayRef<'_> {
+        let range = |end: &[u32]| {
+            let from = w.checked_sub(1).map_or(0, |p| end[p]);
+            from as usize..end[w] as usize
+        };
+        let points = range(&self.point_end);
+        WayRef {
+            id: self.ids[w],
+            names: &self.name_ids[range(&self.name_end)],
+            nnames: self.nnames[w] as usize,
+            class: self.class[w],
+            refs: self.refs.get(points.clone()).unwrap_or_default(),
+            coords: &self.coords[points],
+        }
+    }
+
+    /// Way `w` on its own.
+    pub fn get(&self, w: usize) -> StreetWay {
+        let r = self.at(w);
+        StreetWay {
+            id: r.id,
+            names: r
+                .names
+                .iter()
+                .map(|&n| self.names.get(n).to_owned())
+                .collect(),
+            nnames: r.nnames,
+            class: r.class,
+            refs: r.refs.to_vec(),
+            coords: r.coords.to_vec(),
+        }
+    }
+
+    /// Frees the node references, 40% of the memory.
+    pub fn drop_refs(&mut self) {
+        self.refs = Vec::new();
+    }
+
+    /// The way IDs and the names, freeing the rest.
+    pub fn into_ids_and_names(self) -> (Vec<i64>, Names) {
+        (self.ids, self.names)
+    }
 }
 
 /// `highway` values of streets, roughly by importance; anything else is `HIGHWAYS.len()`.
@@ -65,7 +207,7 @@ pub fn highway_class(v: &str) -> u8 {
 pub struct OsmAddresses {
     pub raws: Vec<Raw>,
     pub ranges: Vec<Range>,
-    pub streets: Vec<StreetWay>,
+    pub streets: Ways,
 }
 
 /// Highway values that are not streets an address can be on.
@@ -287,7 +429,7 @@ pub fn split_indexed(
     all: OsmAddresses,
     polys: &[Poly],
     margin_deg: f64,
-) -> (Vec<OsmAddresses>, Vec<Vec<u32>>, Vec<StreetWay>, SplitStats) {
+) -> (Vec<OsmAddresses>, Vec<Vec<u32>>, Ways, SplitStats) {
     let owner = |p: P| polys.iter().position(|poly| poly.contains(p));
     let point_owner: Vec<Option<usize>> = all.raws.par_iter().map(|r| owner(r.p)).collect();
     let range_owner: Vec<Option<usize>> = all
@@ -296,11 +438,10 @@ pub fn split_indexed(
         .map(|r| r.line.first().and_then(|&p| owner(p)))
         .collect();
     let bounds: Vec<BBox> = polys.iter().map(|p| p.bbox(margin_deg)).collect();
-    let street_owners: Vec<Vec<usize>> = all
-        .streets
-        .par_iter()
-        .map(|s| {
-            let b = BBox::of(s.coords.iter().copied());
+    let street_owners: Vec<Vec<usize>> = (0..all.streets.len())
+        .into_par_iter()
+        .map(|w| {
+            let b = BBox::of(all.streets.at(w).coords.iter().copied());
             let rect = [b.min[0], b.min[1], b.max[0], b.max[1]].map(i64::from);
             (0..polys.len())
                 .filter(|&i| geom::bbox_overlaps(&bounds[i], &rect))
@@ -313,7 +454,7 @@ pub fn split_indexed(
         .map(|_| OsmAddresses {
             raws: Vec::new(),
             ranges: Vec::new(),
-            streets: Vec::new(),
+            streets: Ways::default(),
         })
         .collect();
     let mut stats = SplitStats {
@@ -350,7 +491,7 @@ pub fn read(pbf: &Pbf) -> Result<OsmAddresses> {
 
 /// Only the street ways, with their coordinates: for `build --addresses none`, which merges
 /// no addresses, and `omp-builder streets`.
-pub fn read_streets(pbf: &Pbf) -> Result<Vec<StreetWay>> {
+pub fn read_streets(pbf: &Pbf) -> Result<Ways> {
     Ok(read_with(pbf, false)?.streets)
 }
 
@@ -440,7 +581,7 @@ fn read_with(pbf: &Pbf, addresses: bool) -> Result<OsmAddresses> {
     Ok(OsmAddresses {
         raws,
         ranges,
-        streets,
+        streets: Ways::new(streets),
     })
 }
 

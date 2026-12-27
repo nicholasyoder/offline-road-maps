@@ -66,52 +66,82 @@ impl Method {
     }
 }
 
-/// A street for the fallbacks: its middle point, admin chain and postal town (display
-/// name and [`key`]), if its addresses give one.
+/// A postal town: its display name and [`key`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Town {
+    pub name: String,
+    pub key: String,
+}
+
+impl Town {
+    pub fn new(name: String) -> Self {
+        Self {
+            key: key(&name),
+            name,
+        }
+    }
+}
+
+/// A street for the fallbacks.
 pub struct Located {
-    pub p: P,
-    pub chain: Vec<u32>,
-    pub postal: Option<(String, String)>,
+    /// Its middle point.
+    p: P,
+    /// Of the areas holding it, the one at level 8, and the deepest at level 7 or 8.
+    area8: Option<u32>,
+    local: Option<u32>,
+    /// The postal town its addresses give, an index into [`Fallbacks`]' towns.
+    postal: Option<u32>,
+}
+
+impl Located {
+    /// `chain`: `p`'s admin areas.
+    pub fn new(admin: &Admin, p: P, chain: &[u32], postal: Option<u32>) -> Self {
+        let level = |a: u32| admin.areas[a as usize].level;
+        Self {
+            p,
+            area8: admin.at_level(chain, 8),
+            local: chain
+                .iter()
+                .copied()
+                .filter(|&a| matches!(level(a), 7 | 8))
+                .max_by_key(|&a| level(a)),
+            postal,
+        }
+    }
+
+    pub fn postal(&self) -> Option<u32> {
+        self.postal
+    }
 }
 
 /// The fallbacks over a set of streets, whose postal towns are each other's neighbours.
 pub struct Fallbacks<'a> {
     admin: &'a Admin,
     rows: &'a [Located],
+    towns: &'a [Town],
     /// Streets with a postal town, by the ~1 km grid of [`cell`].
-    near: HashMap<(i32, i32), Vec<usize>>,
-    /// The deepest level 7 or 8 area of each street.
-    local: Vec<Option<u32>>,
+    near: HashMap<(i32, i32), Vec<u32>>,
 }
 
 impl<'a> Fallbacks<'a> {
-    pub fn new(admin: &'a Admin, rows: &'a [Located]) -> Self {
-        let mut near: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    pub fn new(admin: &'a Admin, rows: &'a [Located], towns: &'a [Town]) -> Self {
+        let mut near: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         for (i, s) in rows.iter().enumerate() {
             if s.postal.is_some() {
-                near.entry(cell(s.p)).or_default().push(i);
+                near.entry(cell(s.p)).or_default().push(i as u32);
             }
         }
-        let local = rows
-            .iter()
-            .map(|s| {
-                s.chain
-                    .iter()
-                    .copied()
-                    .filter(|&a| matches!(admin.areas[a as usize].level, 7 | 8))
-                    .max_by_key(|&a| admin.areas[a as usize].level)
-            })
-            .collect();
         Self {
             admin,
             rows,
+            towns,
             near,
-            local,
         }
     }
 
-    fn neighbours(&self, i: usize, same_area: bool) -> Option<(String, String)> {
-        if same_area && self.local[i].is_none() {
+    fn neighbours(&self, i: usize, same_area: bool) -> Option<String> {
+        let local = self.rows[i].local;
+        if same_area && local.is_none() {
             return None;
         }
         let (cx, cy) = cell(self.rows[i].p);
@@ -119,11 +149,13 @@ impl<'a> Fallbacks<'a> {
         for x in cx - 1..=cx + 1 {
             for y in cy - 1..=cy + 1 {
                 for &j in self.near.get(&(x, y)).into_iter().flatten() {
-                    if j == i || (same_area && self.local[j] != self.local[i]) {
+                    let row = &self.rows[j as usize];
+                    if j as usize == i || (same_area && row.local != local) {
                         continue;
                     }
-                    if let Some((name, k)) = &self.rows[j].postal {
-                        counts.entry(k).or_insert((0, name)).0 += 1;
+                    if let Some(t) = row.postal {
+                        let t = &self.towns[t as usize];
+                        counts.entry(&t.key).or_insert((0, &t.name)).0 += 1;
                     }
                 }
             }
@@ -131,25 +163,23 @@ impl<'a> Fallbacks<'a> {
         counts
             .into_iter()
             .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))
-            .map(|(k, (_, name))| (name.to_owned(), k.to_owned()))
+            .map(|(_, (_, name))| name.to_owned())
     }
 
-    /// The town `m` names for street `i`, as display name and key.
-    pub fn answer(&self, i: usize, m: Method) -> Option<(String, String)> {
+    /// The display name of the town `m` names for street `i`.
+    pub fn answer(&self, i: usize, m: Method) -> Option<String> {
         let s = &self.rows[i];
-        let name = match m {
-            Method::Area => area_town(self.admin, &s.chain),
-            Method::LocalNeighbours => return self.neighbours(i, true),
-            Method::Neighbours => return self.neighbours(i, false),
+        match m {
+            Method::Area => area_town(self.admin, s.area8),
+            Method::LocalNeighbours => self.neighbours(i, true),
+            Method::Neighbours => self.neighbours(i, false),
             Method::MajorPlace => place_town(self.admin, s.p, true),
             Method::AnyPlace => place_town(self.admin, s.p, false),
-        }?;
-        let k = key(&name);
-        Some((name, k))
+        }
     }
 
     /// The first method in `order` that answers, and its answer.
-    pub fn first(&self, i: usize, order: &[Method]) -> Option<(Method, (String, String))> {
+    pub fn first(&self, i: usize, order: &[Method]) -> Option<(Method, String)> {
         order
             .iter()
             .find_map(|&m| self.answer(i, m).map(|a| (m, a)))
@@ -220,10 +250,9 @@ pub fn display(admin: &Admin, raw: &str, chain: &[u32], p: P) -> String {
     title_case(raw)
 }
 
-/// The admin 8 city, town or village in `chain`.
-pub fn area_town(admin: &Admin, chain: &[u32]) -> Option<String> {
-    admin
-        .at_level(chain, 8)
+/// The name of the admin 8 area `area8` if it is a city, town or village.
+pub fn area_town(admin: &Admin, area8: Option<u32>) -> Option<String> {
+    area8
         .filter(|&a| admin.towns[a as usize])
         .map(|a| admin.areas[a as usize].name.clone())
 }

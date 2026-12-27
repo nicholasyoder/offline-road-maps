@@ -28,10 +28,10 @@ use crate::addr::postcodes::Postcode;
 use crate::addr::streets::morton;
 use crate::admin::Admin;
 use crate::admin::read::{ALT_NAMES, parse_population};
-use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source};
+use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::geom::{Geometry, P};
 use crate::pbf::features::{Feature, KeepTags};
-use crate::street::{self, Table};
+use crate::street::Table;
 use crate::tiles;
 
 /// A token in more entries than this is left out of postings when it is
@@ -390,7 +390,8 @@ pub struct Builder {
     entries: Vec<Entry>,
     towns: HashMap<String, u32>,
     town_list: Vec<String>,
-    /// Streets whose town comes from their addresses, for the neighbour fallbacks.
+    /// Streets whose town comes from their addresses, for the neighbour fallbacks; their
+    /// towns are indexes into `town_list`.
     postal: Vec<Located>,
 }
 
@@ -425,37 +426,38 @@ impl Builder {
 
     /// One entry per street record, at its middle.
     pub fn add_streets(&mut self, table: &Table, admin: &Admin) {
-        let mids: Vec<P> = table
-            .streets
-            .par_iter()
-            .map(|s| street::point_at(&s.parts, &s.along, s.along.length_m() / 2.0))
+        let mids: Vec<(P, f64)> = (0..table.len())
+            .into_par_iter()
+            .map(|id| {
+                let s = table.street(id);
+                let length_m = s.length_m();
+                (s.point_at(length_m / 2.0), length_m)
+            })
             .collect();
-        self.entries.reserve(table.streets.len());
-        for (id, (s, &p)) in table.streets.iter().zip(&mids).enumerate() {
-            let town = self.town(&s.town);
-            let mut alts = s.alt_names.clone();
-            alts.extend(s.refs.iter().cloned());
+        let first = self.entries.len();
+        self.entries.reserve_exact(table.len());
+        for (id, &(p, length_m)) in mids.iter().enumerate() {
+            let s = table.street(id);
+            let town = self.town(s.town());
             self.entries.push(Entry {
                 kind: Kind::Street,
-                class: u16::from(s.class),
-                importance: street_importance(s.class, s.along.length_m()),
-                name: s.name.clone(),
-                alts,
+                class: u16::from(s.class()),
+                importance: street_importance(s.class(), length_m),
+                name: s.name().to_owned(),
+                alts: s.alt_names().chain(s.refs()).map(str::to_owned).collect(),
                 p,
-                admin: s.admin,
+                admin: s.admin(),
                 town,
                 reference: id as u64,
             });
         }
-        let postal: Vec<Located> = table
-            .streets
-            .par_iter()
-            .zip(&mids)
-            .filter(|(s, _)| s.town_source == Source::Addresses)
-            .map(|(s, &p)| Located {
-                p,
-                chain: admin.chain(p),
-                postal: Some((s.town.clone(), towns::key(&s.town))),
+        let entries = &self.entries[first..];
+        let postal: Vec<Located> = (0..table.len())
+            .into_par_iter()
+            .filter(|&id| table.street(id).town_source() == Source::Addresses)
+            .map(|id| {
+                let e = &entries[id];
+                Located::new(admin, e.p, &admin.chain(e.p), e.town.checked_sub(1))
             })
             .collect();
         self.postal.extend(postal);
@@ -537,25 +539,15 @@ impl Builder {
         }
         let mut rows = std::mem::take(&mut self.postal);
         let first = rows.len();
-        rows.extend(needs_town.iter().map(|&i| Located {
-            p: feats[i].p,
-            chain: chains[i].clone(),
-            postal: None,
-        }));
-        rows.extend(postcodes.iter().map(|pc| Located {
-            p: pc.p,
-            chain: admin.chain(pc.p),
-            postal: None,
-        }));
-        rows.extend(address_streets.iter().map(|a| Located {
-            p: a.p,
-            chain: a.chain.clone(),
-            postal: None,
-        }));
-        let fb = Fallbacks::new(admin, &rows);
+        let row = |p: P, chain: &[u32]| Located::new(admin, p, chain, None);
+        rows.extend(needs_town.iter().map(|&i| row(feats[i].p, &chains[i])));
+        rows.extend(postcodes.iter().map(|pc| row(pc.p, &admin.chain(pc.p))));
+        rows.extend(address_streets.iter().map(|a| row(a.p, &a.chain)));
+        let postal_towns: Vec<Town> = self.town_list.par_iter().cloned().map(Town::new).collect();
+        let fb = Fallbacks::new(admin, &rows, &postal_towns);
         let found: Vec<Option<String>> = (first..rows.len())
             .into_par_iter()
-            .map(|r| fb.first(r, &FALLBACK).map(|(_, (name, _))| name))
+            .map(|r| fb.first(r, &FALLBACK).map(|(_, name)| name))
             .collect();
         let (feat_towns, rest) = found.split_at(needs_town.len());
         let (postcode_towns, address_street_towns) = rest.split_at(postcodes.len());
