@@ -236,10 +236,11 @@ fn ways_are_joined_with_their_nodes() {
         assert_eq!(pbf.sorted(), is_sorted);
         for range in [1, 3, 1000] {
             let spilled = Ways::<(i64, usize)>::create(&path).unwrap();
-            for chunk in ways {
+            // Added in any order.
+            for chunk in ways.into_iter().rev() {
                 let recs: Vec<_> = chunk.iter().map(|(id, r)| (*id, r.len())).collect();
                 let refs: Vec<i64> = chunk.iter().flat_map(|(_, r)| r.iter().copied()).collect();
-                spilled.add(&recs, &refs).unwrap();
+                spilled.add(recs[0].0, &recs, &refs).unwrap();
             }
             let blocks_seen = AtomicU64::new(0);
             let located = spilled
@@ -275,6 +276,26 @@ fn ways_are_joined_with_their_nodes() {
                 .map(|(id, r)| (*id, r.iter().map(|&n| (n != 7).then(|| p(n))).collect()))
                 .collect();
             assert_eq!(got, want);
+
+            let mut in_order = Vec::new();
+            located
+                .in_order(
+                    |ways, nodes| Ok((ways, nodes)),
+                    |(ways, nodes)| {
+                        let mut at = nodes.into_iter();
+                        for (id, n) in ways {
+                            in_order.push((id, at.by_ref().take(n).collect::<Vec<_>>()));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let refs = ways.iter().flat_map(|c| c.iter()).map(|w| w.1);
+            for ((got, want), refs) in in_order.iter().zip(&want).zip(refs) {
+                let nodes: Vec<_> = refs.iter().copied().zip(want.1.iter().copied()).collect();
+                assert_eq!(*got, (want.0, nodes));
+            }
+            assert_eq!(in_order.len(), want.len());
             drop(located);
             assert!(!path("way-refs").exists());
         }

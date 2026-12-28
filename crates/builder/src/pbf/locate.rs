@@ -8,7 +8,7 @@
 //! 2. [`Ways::locate`] reads the nodes in file order and fills a table for one range of them
 //!    at a time. When a range is complete, all references are read again, and the locations of
 //!    those in the range go to a third file: for each chunk of ways, one piece per range.
-//! 3. [`Located::for_each`] reads each chunk's ways, references and pieces. A reference's ID
+//! 3. [`Located::for_each`] or [`Located::in_order`] reads each chunk's ways, references and pieces. A reference's ID
 //!    says which piece holds its location.
 //!
 //! Every file is read and written in long runs, so little depends on the file cache.
@@ -37,13 +37,16 @@ const RANGE_NODES: u64 = 400_000_000;
 /// The location of a node that is not in the file: a corner of the world, where none is.
 const MISSING: P = [0, 0];
 
+/// A node reference with its location; `None` if the node is not in the file.
+pub type Node = (i64, Option<P>);
+
 /// Ways of type `W` and their node references, being written.
 pub struct Ways<W> {
     ways: SpillFile,
     refs: SpillFile,
     locations: SpillFile,
-    /// The ways and the references of each [`Ways::add`].
-    chunks: Mutex<Vec<(Chunk, Chunk)>>,
+    /// The `first`, the ways and the references of each [`Ways::add`].
+    chunks: Mutex<Vec<(i64, Chunk, Chunk)>>,
     needed: NodeSet,
     range_nodes: u64,
     kind: PhantomData<fn() -> W>,
@@ -54,6 +57,7 @@ pub struct Located<W> {
     ways: SpillFile,
     refs: SpillFile,
     locations: SpillFile,
+    /// In order of their `first`.
     chunks: Vec<(Chunk, Chunk)>,
     /// The first node ID of each range.
     starts: Vec<i64>,
@@ -77,8 +81,8 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
     }
 
     /// Adds a chunk of ways, such as those of one PBF block, with the node references of all
-    /// of them.
-    pub fn add(&self, ways: &[W], refs: &[i64]) -> Result<()> {
+    /// of them. `first` is the ID of its first way, which puts the chunks in order.
+    pub fn add(&self, first: i64, ways: &[W], refs: &[i64]) -> Result<()> {
         if ways.is_empty() {
             return Ok(());
         }
@@ -89,7 +93,7 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
             deltas.push(id - last);
             last = id;
         }
-        let chunk = (self.ways.add(ways)?, self.refs.add(&deltas)?);
+        let chunk = (first, self.ways.add(ways)?, self.refs.add(&deltas)?);
         self.chunks.lock().unwrap().push(chunk);
         Ok(())
     }
@@ -101,6 +105,8 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
         pbf: &Pbf,
         f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P)) -> Result<()> + Sync,
     ) -> Result<Located<W>> {
+        let mut chunks = self.chunks.into_inner().unwrap();
+        chunks.sort_unstable_by_key(|c| c.0);
         let ranks = NodeRanks::new(self.needed);
         let ranges = ranks.ranges(self.range_nodes);
         let (starts, firsts): (Vec<i64>, Vec<u64>) = ranges.into_iter().unzip();
@@ -118,7 +124,7 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
                 ways: self.ways,
                 refs: self.refs,
                 locations: self.locations,
-                chunks: self.chunks.into_inner().unwrap(),
+                chunks: chunks.into_iter().map(|c| (c.1, c.2)).collect(),
                 starts,
                 pieces: Vec::new(),
                 kind: self.kind,
@@ -309,24 +315,52 @@ impl<W: DeserializeOwned> Located<W> {
     /// `f` of each chunk of ways, in parallel, with the locations of the references of all of
     /// them; `None` for a node that is not in the file.
     pub fn for_each(&self, f: impl Fn(Vec<W>, Vec<Option<P>>) -> Result<()> + Sync) -> Result<()> {
-        let chunks = self.chunks.par_iter().enumerate().with_max_len(1);
-        chunks.try_for_each(|(i, (ways, refs))| {
-            let mut pieces = self
-                .pieces
-                .iter()
-                .map(|range| Ok(self.locations.get::<Deltas>(&range[i])?.0.into_iter()))
-                .collect::<Result<Vec<_>>>()?;
-            let locations = self
-                .ids(refs)?
-                .into_iter()
-                .map(|id| {
-                    let k = self.starts.partition_point(|&s| s <= id) - 1;
-                    let p = pieces[k].next().with_context(|| self.locations.reading())?;
-                    Ok(Some(p).filter(|&p| p != MISSING))
+        let chunks = (0..self.chunks.len()).into_par_iter().with_max_len(1);
+        chunks.try_for_each(|i| {
+            let (ways, nodes) = self.load(i)?;
+            f(ways, nodes.into_iter().map(|n| n.1).collect())
+        })
+    }
+
+    /// `f` of each chunk of ways, in parallel, with the ID and the location of each reference;
+    /// `done` gets the results in the chunks' order, a few in memory at a time.
+    pub fn in_order<T: Send>(
+        &self,
+        f: impl Fn(Vec<W>, Vec<Node>) -> Result<T> + Sync,
+        mut done: impl FnMut(T) -> Result<()>,
+    ) -> Result<()> {
+        let all: Vec<usize> = (0..self.chunks.len()).collect();
+        for batch in all.chunks(4 * rayon::current_num_threads()) {
+            let out: Vec<T> = batch
+                .par_iter()
+                .map(|&i| {
+                    let (ways, nodes) = self.load(i)?;
+                    f(ways, nodes)
                 })
                 .collect::<Result<_>>()?;
-            f(self.ways.get(ways)?, locations)
-        })
+            out.into_iter().try_for_each(&mut done)?;
+        }
+        Ok(())
+    }
+
+    /// Chunk `i`'s ways and its references with their locations.
+    fn load(&self, i: usize) -> Result<(Vec<W>, Vec<Node>)> {
+        let (ways, refs) = &self.chunks[i];
+        let mut pieces = self
+            .pieces
+            .iter()
+            .map(|range| Ok(self.locations.get::<Deltas>(&range[i])?.0.into_iter()))
+            .collect::<Result<Vec<_>>>()?;
+        let nodes = self
+            .ids(refs)?
+            .into_iter()
+            .map(|id| {
+                let k = self.starts.partition_point(|&s| s <= id) - 1;
+                let p = pieces[k].next().with_context(|| self.locations.reading())?;
+                Ok((id, Some(p).filter(|&p| p != MISSING)))
+            })
+            .collect::<Result<_>>()?;
+        Ok((self.ways.get(ways)?, nodes))
     }
 }
 

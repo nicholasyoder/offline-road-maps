@@ -5,6 +5,7 @@
 
 mod attach;
 pub mod merge;
+pub mod names;
 pub mod osm;
 mod pipeline;
 pub mod postcodes;

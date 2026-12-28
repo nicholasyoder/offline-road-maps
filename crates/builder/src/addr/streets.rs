@@ -7,6 +7,7 @@ use omp_core::geo;
 use omp_core::normalize::{is_direction, loose_key, street_key};
 use rayon::prelude::*;
 
+use super::names::Names;
 use super::osm::StreetWay;
 use crate::geom::{self, P};
 
@@ -61,8 +62,8 @@ impl Keys {
     }
 
     /// Keys for many names at once: normalized in parallel, interned in order.
-    pub fn intern_names(&mut self, names: &[String]) -> Vec<u32> {
-        let keys: Vec<String> = names.par_iter().map(|n| street_key(n)).collect();
+    pub fn intern_names(&mut self, names: &Names) -> Vec<u32> {
+        let keys: Vec<String> = names.par_iter().map(street_key).collect();
         keys.into_iter().map(|k| self.intern(k)).collect()
     }
 }
@@ -194,23 +195,38 @@ impl Streets {
             entries.extend(ks.into_iter().map(|k| (wi as u32, k)));
         }
         let mut parent: Vec<u32> = (0..entries.len() as u32).collect();
-        let mut by_node: HashMap<(u32, i64), u32> = HashMap::default();
-        for (ei, &(w, k)) in entries.iter().enumerate() {
-            for &n in &raw[w as usize].refs {
-                match by_node.get(&(k, n)) {
-                    Some(&other) => {
-                        let (a, b) = (find(&mut parent, ei as u32), find(&mut parent, other));
-                        if a != b {
-                            parent[a as usize] = b;
-                        }
-                    }
-                    None => {
-                        by_node.insert((k, n), ei as u32);
-                    }
-                }
-            }
+        // Key by key: a map of the nodes of all of them would take gigabytes for Texas.
+        let mut by_key: Vec<u32> = (0..entries.len() as u32).collect();
+        by_key.par_sort_unstable_by_key(|&e| (entries[e as usize].1, e));
+        let same_key: Vec<&[u32]> = by_key
+            .chunk_by(|&a, &b| entries[a as usize].1 == entries[b as usize].1)
+            .collect();
+        let touching: Vec<(u32, u32)> = same_key
+            .par_iter()
+            .flat_map_iter(|es| {
+                let mut nodes: Vec<(i64, u32)> = es
+                    .iter()
+                    .flat_map(|&e| {
+                        let way = &raw[entries[e as usize].0 as usize];
+                        way.refs.iter().map(move |&n| (n, e))
+                    })
+                    .collect();
+                nodes.sort_unstable();
+                let mut pairs: Vec<(u32, u32)> = nodes
+                    .windows(2)
+                    .filter(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+                    .map(|w| (w[0].1, w[1].1))
+                    .collect();
+                pairs.sort_unstable();
+                pairs.dedup();
+                pairs
+            })
+            .collect();
+        for (a, b) in touching {
+            let (a, b) = (find(&mut parent, a), find(&mut parent, b));
+            parent[a as usize] = b;
         }
-        drop(by_node);
+        drop(by_key);
         let mut groups: HashMap<u32, Vec<u32>> = HashMap::default();
         for ei in 0..entries.len() as u32 {
             groups.entry(find(&mut parent, ei)).or_default().push(ei);

@@ -10,6 +10,7 @@
 use omp_core::normalize::{is_generic, loose_key, street_key, street_tokens};
 use rayon::prelude::*;
 
+use super::names::Names;
 use super::pipeline::Rec;
 use super::streets::{Hit, Keys, Streets};
 use crate::admin::Admin;
@@ -26,72 +27,68 @@ pub enum How {
 /// Admin areas whose names may be dropped from a street name: level 5 (Quebec regions) and up.
 const ALIAS_MIN_LEVEL: u8 = 5;
 
-/// Attaches each record within `attach_m`: the hit for each, with the key it was found
+/// Finds the street of a record within `attach_m`: the hit, with the key it was found
 /// under. The loose key is looked for only when the strict one finds nothing within
 /// `loose_from`. `names` and `cities` are the records' street names and postal towns.
-#[allow(clippy::too_many_arguments)]
-pub fn attach(
-    recs: &[Rec],
-    names: &[String],
-    cities: &[String],
-    streets: &Streets,
-    keys: &Keys,
-    admin: &Admin,
+pub fn attach<'a>(
+    names: &'a Names,
+    cities: &Names,
+    streets: &'a Streets,
+    keys: &'a Keys,
+    admin: &'a Admin,
     attach_m: f64,
     loose_from: f64,
-) -> Vec<Option<(Hit, u32, How)>> {
+) -> impl Fn(&Rec) -> Option<(Hit, u32, How)> + Sync + 'a {
     let area_tokens: Vec<Vec<String>> = admin
         .areas
         .par_iter()
         .map(|a| street_tokens(&a.name))
         .collect();
-    let city_tokens: Vec<Vec<String>> = cities.par_iter().map(|c| street_tokens(c)).collect();
-    recs.par_iter()
-        .map(|r| {
-            let near = |k: u32, loose: bool| {
-                streets
-                    .nearest(k, loose, r.p)
-                    .filter(|h| h.dist_m <= attach_m)
-            };
-            let hs = streets.nearest(r.key, false, r.p);
-            let strict_m = hs.map_or(f64::INFINITY, |h| h.dist_m);
-            let lk = keys.loose[r.key as usize];
-            let hl = if strict_m > loose_from {
-                streets.nearest(lk, true, r.p)
-            } else {
-                None
-            };
-            let loose_m = hl.map_or(f64::INFINITY, |h| h.dist_m);
-            if strict_m <= attach_m {
-                hs.map(|h| (h, r.key, How::Strict))
-            } else if loose_m <= attach_m {
-                hl.map(|h| (h, lk, How::Loose))
-            } else {
-                let mut aliases: Vec<&[String]> = Vec::new();
-                if r.city != 0 {
-                    aliases.push(&city_tokens[r.city as usize]);
-                }
-                for a in admin.chain(r.p) {
-                    if admin.areas[a as usize].level >= ALIAS_MIN_LEVEL {
-                        aliases.push(&area_tokens[a as usize]);
-                    }
-                }
-                alias_keys(&names[r.street as usize], &aliases)
-                    .into_iter()
-                    .find_map(|k| {
-                        let strict = keys.get(&k).and_then(|id| Some((near(id, false)?, id)));
-                        strict.or_else(|| {
-                            let id = keys.get(&loose_key(&k))?;
-                            Some((near(id, true)?, id))
-                        })
-                    })
-                    .map(|(h, k)| (h, k, How::Alias))
-                    .or_else(|| {
-                        fuzzy(streets, keys, r.key, r.p, attach_m).map(|(h, k)| (h, k, How::Fuzzy))
-                    })
+    let city_tokens: Vec<Vec<String>> = cities.par_iter().map(street_tokens).collect();
+    move |r| {
+        let near = |k: u32, loose: bool| {
+            streets
+                .nearest(k, loose, r.p)
+                .filter(|h| h.dist_m <= attach_m)
+        };
+        let hs = streets.nearest(r.key, false, r.p);
+        let strict_m = hs.map_or(f64::INFINITY, |h| h.dist_m);
+        let lk = keys.loose[r.key as usize];
+        let hl = if strict_m > loose_from {
+            streets.nearest(lk, true, r.p)
+        } else {
+            None
+        };
+        let loose_m = hl.map_or(f64::INFINITY, |h| h.dist_m);
+        if strict_m <= attach_m {
+            hs.map(|h| (h, r.key, How::Strict))
+        } else if loose_m <= attach_m {
+            hl.map(|h| (h, lk, How::Loose))
+        } else {
+            let mut aliases: Vec<&[String]> = Vec::new();
+            if r.city != 0 {
+                aliases.push(&city_tokens[r.city as usize]);
             }
-        })
-        .collect()
+            for a in admin.chain(r.p) {
+                if admin.areas[a as usize].level >= ALIAS_MIN_LEVEL {
+                    aliases.push(&area_tokens[a as usize]);
+                }
+            }
+            alias_keys(names.get(r.street), &aliases)
+                .into_iter()
+                .find_map(|k| {
+                    let strict = keys.get(&k).and_then(|id| Some((near(id, false)?, id)));
+                    strict.or_else(|| {
+                        let id = keys.get(&loose_key(&k))?;
+                        Some((near(id, true)?, id))
+                    })
+                })
+                .map(|(h, k)| (h, k, How::Alias))
+                .or_else(|| {
+                    fuzzy(streets, keys, r.key, r.p, attach_m).map(|(h, k)| (h, k, How::Fuzzy))
+                })
+        }
+    }
 }
 
 /// The keys of `name` with an alias dropped from its start or end: the longest run of its

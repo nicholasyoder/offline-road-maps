@@ -1,21 +1,21 @@
 //! The stages of the address merge, run by [`super::merge`] once per state and province:
-//! [`select`] the files, [`extract`] their records, [`normalize`] them, [`attach_records`]
-//! to OSM streets, [`dedup`] across sources, gather each merged address's units and
-//! postcode ([`clusters`]), and keep the interpolation ranges with no point in them
-//! ([`fallback_ranges`]). They were `addr-spike`'s (phase 0 step 0.4, phase 2 steps
-//! 2.1–2.4), which also measured them; the spike was retired in refactor step R3.
+//! [`select`] the files, [`extract`] their records, normalized as they are read
+//! ([`Records`]), [`attach_records`] to OSM streets, [`dedup`] across sources, gather each
+//! merged address's units and postcode ([`clusters`]), and keep the interpolation ranges with
+//! no point in them ([`fallback_ranges`]). They were `addr-spike`'s (phase 0 step 0.4, phase 2
+//! steps 2.1–2.4), which also measured them; the spike was retired in refactor step R3.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use omp_core::geo;
-use omp_core::normalize::{HouseNumber, house_number, postcode};
+use omp_core::normalize::{house_number, postcode};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
 use super::attach::{self, How};
+use super::names::{Interner, Names};
+use super::osm::Point;
 use super::sources;
 use super::streets::{self, Streets, cell};
 use super::tiger;
@@ -23,6 +23,7 @@ use crate::admin::Admin;
 use crate::fetch::manifest::Manifest;
 use crate::fetch::regions::Subdivision;
 use crate::geom::{self, P};
+use crate::poly::Poly;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Input {
@@ -53,17 +54,17 @@ impl Src {
 }
 
 /// One address record as read, before normalization.
-pub struct Raw {
+pub struct Raw<'a> {
     pub src: Src,
-    pub number: String,
-    pub street: String,
-    pub unit: String,
+    pub number: &'a str,
+    pub street: &'a str,
+    pub unit: &'a str,
     /// The postal town the source gives (OpenAddresses `city`, NAR `MAIL_MUN_NAME`, ODA
     /// `city`, OSM `addr:city`); empty if none.
-    pub city: String,
+    pub city: &'a str,
     /// The postal code as the source gives it (OpenAddresses `postcode`, NAR
     /// `MAIL_POSTAL_CODE`, ODA `postal_code`, OSM `addr:postcode`); empty if none.
-    pub postcode: String,
+    pub postcode: &'a str,
     pub p: P,
 }
 
@@ -116,35 +117,6 @@ pub struct Rec {
     pub postcode: u32,
     pub p: P,
     pub att: Option<Att>,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub struct Interner {
-    map: streets::HashMap<String, u32>,
-    pub list: Vec<String>,
-}
-
-impl Interner {
-    pub fn new() -> Self {
-        let mut i = Self::default();
-        i.intern("");
-        i
-    }
-
-    pub fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.map.get(s) {
-            return id;
-        }
-        let id = self.list.len() as u32;
-        self.map.insert(s.to_owned(), id);
-        self.list.push(s.to_owned());
-        id
-    }
-
-    /// Frees the lookup table: only `list` is used from here on.
-    pub fn freeze(&mut self) {
-        self.map = streets::HashMap::default();
-    }
 }
 
 fn dist_to_line_m(line: &[P], p: P) -> f64 {
@@ -283,106 +255,131 @@ pub fn select(args: &SourceOpts, inputs: &Path, subs: &[Subdivision]) -> Result<
     Ok(sel)
 }
 
-/// Reads the selected files, after the OSM records `raws`. Returns the records and the
-/// TIGER ranges.
-pub fn extract(sel: &Selected, mut raws: Vec<Raw>) -> Result<(Vec<Raw>, Vec<tiger::Range>)> {
-    if !sel.openaddresses.is_empty() {
-        raws.append(&mut sources::openaddresses(&sel.openaddresses)?);
-    }
-    if let Some((path, codes)) = &sel.nar {
-        raws.append(&mut sources::nar(path, codes)?);
-    }
-    for (path, abbr, code) in &sel.oda {
-        raws.append(&mut sources::oda(path, abbr, code)?);
-    }
-    let ranges = match sel.tiger.is_empty() {
-        true => Vec::new(),
-        false => tiger::read(&sel.tiger)?,
-    };
-    Ok((raws, ranges))
-}
-
-/// Records with a house number and a street, their strings interned and their street keys
-/// in `keys`.
-pub struct Normalized {
+/// Records with a house number and a street, their strings as indexes in lists of their own.
+/// Each source file, or part of one, is read into a `Records`; appended in order, they are the
+/// same as if all had been read into one.
+pub struct Records {
     pub recs: Vec<Rec>,
     pub street_names: Interner,
     pub suffixes: Interner,
     pub units: Interner,
     pub cities: Interner,
     pub codes: Interner,
-    pub keys: streets::Keys,
 }
 
-pub fn normalize(raws: Vec<Raw>) -> Normalized {
-    let parsed: Vec<Option<HouseNumber>> =
-        raws.par_iter().map(|r| house_number(&r.number)).collect();
-    let mut street_names = Interner::new();
-    let mut suffixes = Interner::new();
-    let mut units = Interner::new();
-    let mut cities = Interner::new();
-    let mut codes = Interner::new();
-    let mut recs: Vec<Rec> = Vec::with_capacity(raws.len());
-    for (r, hn) in raws.into_iter().zip(parsed) {
-        // No number, one that does not parse, or 0 (OpenAddresses' "unknown"), or no street.
-        let Some(hn) = hn.filter(|hn| hn.number != 0) else {
-            continue;
-        };
-        if r.street.is_empty() {
-            continue;
+impl Records {
+    pub fn new() -> Self {
+        Self {
+            recs: Vec::new(),
+            street_names: Interner::new(),
+            suffixes: Interner::new(),
+            units: Interner::new(),
+            cities: Interner::new(),
+            codes: Interner::new(),
         }
-        let code = postcode(&r.postcode);
-        recs.push(Rec {
+    }
+
+    /// Adds `r`, unless it is outside `clip`, has no street, or no number, one that does not
+    /// parse, or 0 (OpenAddresses' "unknown").
+    pub fn push(&mut self, r: Raw, clip: Option<&Poly>) {
+        if r.street.is_empty() || clip.is_some_and(|c| !c.contains(r.p)) {
+            return;
+        }
+        let Some(hn) = house_number(r.number).filter(|hn| hn.number != 0) else {
+            return;
+        };
+        self.recs.push(Rec {
             src: r.src,
             num: hn.number,
-            suffix: suffixes.intern(&hn.suffix),
-            street: street_names.intern(&r.street),
+            suffix: self.suffixes.intern(&hn.suffix),
+            street: self.street_names.intern(r.street),
             key: NONE,
-            unit: units.intern(&r.unit),
-            city: cities.intern(&r.city),
-            postcode: code.map_or(0, |c| codes.intern(&c)),
+            unit: self.units.intern(r.unit),
+            city: self.cities.intern(r.city),
+            postcode: postcode(r.postcode).map_or(0, |c| self.codes.intern(&c)),
             p: r.p,
             att: None,
         });
     }
-    let mut keys = streets::Keys::default();
-    let street_keys = keys.intern_names(&street_names.list);
-    for r in &mut recs {
-        r.key = street_keys[r.street as usize];
+
+    pub fn append(&mut self, other: Records) {
+        let suffixes = self.suffixes.intern_all(&other.suffixes.names);
+        let streets = self.street_names.intern_all(&other.street_names.names);
+        let units = self.units.intern_all(&other.units.names);
+        let cities = self.cities.intern_all(&other.cities.names);
+        let codes = self.codes.intern_all(&other.codes.names);
+        self.recs.extend(other.recs.into_iter().map(|r| Rec {
+            suffix: suffixes[r.suffix as usize],
+            street: streets[r.street as usize],
+            unit: units[r.unit as usize],
+            city: cities[r.city as usize],
+            postcode: codes[r.postcode as usize],
+            ..r
+        }));
     }
-    Normalized {
-        recs,
-        street_names,
-        suffixes,
-        units,
-        cities,
-        codes,
-        keys,
+
+    /// Fills in the records' street keys, which it returns.
+    pub fn set_keys(&mut self) -> streets::Keys {
+        let mut keys = streets::Keys::default();
+        let ids = keys.intern_names(&self.street_names.names);
+        for r in &mut self.recs {
+            r.key = ids[r.street as usize];
+        }
+        keys
     }
+}
+
+/// OSM points read into one [`Records`].
+const OSM_PART: usize = 1 << 15;
+
+/// Reads the selected files, after the OSM records `osm`. Returns the records and the TIGER
+/// ranges, those inside `clip` if there is one.
+pub fn extract(
+    sel: &Selected,
+    osm: Vec<Point>,
+    clip: Option<&Poly>,
+) -> Result<(Records, Vec<tiger::Range>)> {
+    let mut all = Records::new();
+    let mut add = |parts: Vec<Records>| parts.into_iter().for_each(|p| all.append(p));
+    add(osm
+        .par_chunks(OSM_PART)
+        .map(|points| {
+            let mut part = Records::new();
+            for p in points {
+                part.push(p.raw(), clip);
+            }
+            part
+        })
+        .collect());
+    drop(osm);
+    add(sources::openaddresses(&sel.openaddresses, clip)?);
+    if let Some((path, codes)) = &sel.nar {
+        add(sources::nar(path, codes, clip)?);
+    }
+    for (path, abbr, code) in &sel.oda {
+        add(vec![sources::oda(path, abbr, code, clip)?]);
+    }
+    let mut ranges = tiger::read(&sel.tiger)?;
+    if let Some(clip) = clip {
+        ranges.retain(|r| clip.meets(&r.line));
+    }
+    Ok((all, ranges))
 }
 
 /// Attaches the records within `attach_m` ([`attach::attach`]).
 pub fn attach_records(
     recs: &mut [Rec],
-    names: &Interner,
-    cities: &Interner,
+    names: &Names,
+    cities: &Names,
     streets: &Streets,
     keys: &streets::Keys,
     admin: &Admin,
     attach_m: f64,
 ) {
-    let found = attach::attach(
-        recs,
-        &names.list,
-        &cities.list,
-        streets,
-        keys,
-        admin,
-        attach_m,
-        LOOSE_FROM_M.min(attach_m),
-    );
-    for (r, hit) in recs.iter_mut().zip(found) {
-        r.att = hit.and_then(|(h, k, how)| {
+    let loose_from = LOOSE_FROM_M.min(attach_m);
+    let find = attach::attach(names, cities, streets, keys, admin, attach_m, loose_from);
+    recs.par_iter_mut().for_each(|r| {
+        r.att = find(r).and_then(|(h, k, how)| {
             let (comp, _) = streets.locate(&h, k)?;
             Some(Att {
                 comp,
@@ -390,7 +387,7 @@ pub fn attach_records(
                 how,
             })
         });
-    }
+    });
 }
 
 /// The merge at the dedup distance.
@@ -473,20 +470,20 @@ pub fn fallback_ranges(
     let range_keys = {
         let mut uniq = Interner::new();
         let ids: Vec<u32> = ranges.iter().map(|r| uniq.intern(&r.street)).collect();
-        let strict = keys.intern_names(&uniq.list);
+        let strict = keys.intern_names(&uniq.names);
         ids.into_iter()
             .map(|i| strict[i as usize])
             .collect::<Vec<u32>>()
     };
-    let mut by_cell: HashMap<(u32, i32, i32), Vec<u32>> = HashMap::new();
-    for (c, &r) in reps.iter().enumerate() {
-        let rec = &recs[r as usize];
-        let (x, y) = cell(rec.p);
-        by_cell
-            .entry((keys.loose[rec.key as usize], x, y))
-            .or_default()
-            .push(c as u32);
-    }
+    // `(loose key, cell, record)`, sorted.
+    let mut by_cell: Vec<(u32, (i32, i32), u32)> = reps
+        .par_iter()
+        .map(|&r| {
+            let rec = &recs[r as usize];
+            (keys.loose[rec.key as usize], cell(rec.p), r)
+        })
+        .collect();
+    by_cell.par_sort_unstable();
     let hits: Vec<bool> = ranges
         .par_iter()
         .zip(&range_keys)
@@ -495,12 +492,15 @@ pub fn fallback_ranges(
             let b = geom::BBox::of(t.line.iter().copied());
             let (lo, hi) = (cell(b.min), cell(b.max));
             for x in lo.0 - 1..=hi.0 + 1 {
-                for y in lo.1 - 1..=hi.1 + 1 {
-                    for &c in by_cell.get(&(lk, x, y)).into_iter().flatten() {
-                        let rec = &recs[reps[c as usize] as usize];
-                        if t.contains(rec.num) && dist_to_line_m(&t.line, rec.p) <= TIGER_NEAR_M {
-                            return true;
-                        }
+                // The cells of a column follow each other.
+                let from = by_cell.partition_point(|c| (c.0, c.1) < (lk, (x, lo.1 - 1)));
+                let column = by_cell[from..]
+                    .iter()
+                    .take_while(|c| (c.0, c.1) <= (lk, (x, hi.1 + 1)));
+                for &(_, _, r) in column {
+                    let rec = &recs[r as usize];
+                    if t.contains(rec.num) && dist_to_line_m(&t.line, rec.p) <= TIGER_NEAR_M {
+                        return true;
                     }
                 }
             }

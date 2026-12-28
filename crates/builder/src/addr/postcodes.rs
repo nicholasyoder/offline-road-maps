@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::names::Names;
 use super::pipeline::Rec;
 use crate::geom::{self, P};
 
@@ -27,7 +28,7 @@ pub(super) fn points(
     recs: &[Rec],
     reps: &[u32],
     rep_codes: &[u32],
-    codes: &[String],
+    codes: &Names,
 ) -> Vec<Postcode> {
     let mut by_code: Vec<(u32, P)> = reps
         .iter()
@@ -42,7 +43,7 @@ pub(super) fn points(
         .map(|g| {
             let (p, radius_m) = geom::spread(g.iter().map(|x| x.1));
             Postcode {
-                code: codes[g[0].0 as usize].clone(),
+                code: codes.get(g[0].0).to_owned(),
                 addresses: g.len() as u64,
                 p,
                 radius_m,

@@ -3,16 +3,20 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
+use zip::ZipArchive;
+use zip::read::{ArchiveOffset, Config};
 
+use super::pipeline::Records;
 use super::{Raw, Src};
 use crate::geom::{self, P};
+use crate::poly::Poly;
 
 #[derive(Deserialize)]
 struct OaFeature {
@@ -53,39 +57,84 @@ fn point(geometry: &Option<Value>) -> Option<P> {
         .then(|| geom::project(lat, lon))
 }
 
+/// Bytes of a GeoJSON file in one [`Records`], about.
+const LINES_BLOCK: u64 = 4 << 20;
+
+/// A text in blocks of whole lines. Ends at the first error.
+struct LineBlocks<R> {
+    /// `None` at the end.
+    text: Option<R>,
+}
+
+impl<R: BufRead> Iterator for LineBlocks<R> {
+    type Item = std::io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.text.as_mut()?;
+        let mut block = Vec::new();
+        let read = text
+            .take(LINES_BLOCK)
+            .read_to_end(&mut block)
+            .and_then(|_| text.read_until(b'\n', &mut block));
+        if read.is_err() || block.is_empty() {
+            self.text = None;
+        }
+        match read {
+            Ok(_) => (!block.is_empty()).then_some(Ok(block)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
 /// One gzipped GeoJSON-lines file per path. Lines that do not parse, and features with no
-/// point, are skipped.
-pub fn openaddresses(files: &[std::path::PathBuf]) -> Result<Vec<Raw>> {
-    let parts: Vec<Vec<Raw>> = files
+/// point, are skipped. The records of the files are in order, in one or more [`Records`] per
+/// file: the big files are parsed on several threads.
+pub fn openaddresses(files: &[PathBuf], clip: Option<&Poly>) -> Result<Vec<Records>> {
+    let files: Vec<Vec<Records>> = files
         .par_iter()
         .map(|path| {
             let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-            let mut raws = Vec::new();
-            for line in BufReader::new(GzDecoder::new(f)).lines() {
-                let line = line.with_context(|| format!("read {}", path.display()))?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(feat) = serde_json::from_str::<OaFeature>(&line) else {
-                    continue;
-                };
-                let Some(p) = point(&feat.geometry) else {
-                    continue;
-                };
-                raws.push(Raw {
-                    src: Src::OpenAddresses,
-                    number: text(&feat.properties.number),
-                    street: text(&feat.properties.street),
-                    unit: text(&feat.properties.unit),
-                    city: text(&feat.properties.city),
-                    postcode: text(&feat.properties.postcode),
-                    p,
-                });
-            }
-            Ok(raws)
+            let blocks = LineBlocks {
+                text: Some(BufReader::new(GzDecoder::new(f))),
+            };
+            let mut parts: Vec<(usize, Records)> = blocks
+                .enumerate()
+                .par_bridge()
+                .map(|(i, block)| {
+                    let block = block?;
+                    Ok((i, features(std::str::from_utf8(&block)?, clip)))
+                })
+                .collect::<Result<_>>()
+                .with_context(|| format!("read {}", path.display()))?;
+            parts.sort_unstable_by_key(|p| p.0);
+            Ok(parts.into_iter().map(|p| p.1).collect())
         })
         .collect::<Result<_>>()?;
-    Ok(parts.into_iter().flatten().collect())
+    Ok(files.into_iter().flatten().collect())
+}
+
+/// The addresses in lines of GeoJSON features.
+fn features(lines: &str, clip: Option<&Poly>) -> Records {
+    let mut out = Records::new();
+    for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(feat) = serde_json::from_str::<OaFeature>(line) else {
+            continue;
+        };
+        let Some(p) = point(&feat.geometry) else {
+            continue;
+        };
+        let raw = Raw {
+            src: Src::OpenAddresses,
+            number: &text(&feat.properties.number),
+            street: &text(&feat.properties.street),
+            unit: &text(&feat.properties.unit),
+            city: &text(&feat.properties.city),
+            postcode: &text(&feat.properties.postcode),
+            p,
+        };
+        out.push(raw, clip);
+    }
+    out
 }
 
 /// Column indexes by header name (a UTF-8 BOM on the first header is ignored).
@@ -114,18 +163,26 @@ fn csv_reader<R: Read>(r: R) -> csv::Reader<R> {
     csv::ReaderBuilder::new().flexible(true).from_reader(r)
 }
 
-fn zip_entries(zip: &Path) -> Result<Vec<String>> {
+/// Opens a zip that starts at the start of the file. Left to find that out, the zip crate
+/// searches all of it: 1.6 GB for NAR.
+fn open_zip(zip: &Path) -> Result<ZipArchive<File>> {
     let f = File::open(zip).with_context(|| format!("open {}", zip.display()))?;
-    let z = zip::ZipArchive::new(f).with_context(|| format!("read {}", zip.display()))?;
-    Ok(z.file_names()
+    let config = Config {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    ZipArchive::with_config(config, f).with_context(|| format!("read {}", zip.display()))
+}
+
+fn zip_entries(zip: &Path) -> Result<Vec<String>> {
+    Ok(open_zip(zip)?
+        .file_names()
         .filter_map(|n| n.ok().map(|n| n.into_owned()))
         .collect())
 }
 
 /// Opens one zip entry and passes a reader over it to `f`.
 fn with_entry<T>(zip: &Path, name: &str, f: impl FnOnce(&mut dyn Read) -> Result<T>) -> Result<T> {
-    let file = File::open(zip).with_context(|| format!("open {}", zip.display()))?;
-    let mut z = zip::ZipArchive::new(file)?;
+    let mut z = open_zip(zip)?;
     let mut entry = z
         .by_name(name)
         .with_context(|| format!("{name} in {}", zip.display()))?;
@@ -189,8 +246,9 @@ fn civic(no: &str, suffix: &str) -> String {
 type Loc = (P, bool);
 
 /// The NAR rows of the provinces with these SGC codes (e.g. "35" Ontario, "24" Quebec).
-/// Each address row takes its location's building point, else the blockface point.
-pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
+/// Each address row takes its location's building point, else the blockface point. One
+/// [`Records`] per file in the zip.
+pub fn nar(zip: &Path, codes: &[&str], clip: Option<&Poly>) -> Result<Vec<Records>> {
     let entries = zip_entries(zip)?;
     let pick = |dir: &str, stem: &str| -> Vec<String> {
         entries
@@ -248,7 +306,7 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
         locs.extend(p);
     }
 
-    let parts: Vec<Vec<Raw>> = addr_files
+    addr_files
         .par_iter()
         .map(|name| {
             with_entry(zip, name, |r| {
@@ -268,7 +326,7 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
                     ],
                     name,
                 )?;
-                let mut raws = Vec::new();
+                let mut out = Records::new();
                 let quebec = name.contains("_24");
                 for rec in rdr.records() {
                     let Ok(rec) = rec else {
@@ -279,34 +337,34 @@ pub fn nar(zip: &Path, codes: &[&str]) -> Result<Vec<Raw>> {
                     let Some((p, building)) = loc else {
                         continue;
                     };
-                    raws.push(Raw {
+                    let raw = Raw {
                         src: if building {
                             Src::Nar
                         } else {
                             Src::NarBlockface
                         },
-                        number: civic(field(&rec, no), field(&rec, suffix)),
-                        street: compose_street(
+                        number: &civic(field(&rec, no), field(&rec, suffix)),
+                        street: &compose_street(
                             field(&rec, street),
                             field(&rec, ty),
                             field(&rec, dir),
                             quebec,
                         ),
-                        unit: field(&rec, apt).trim().to_owned(),
-                        city: field(&rec, mun).trim().to_owned(),
-                        postcode: field(&rec, postal).trim().to_owned(),
+                        unit: field(&rec, apt).trim(),
+                        city: field(&rec, mun).trim(),
+                        postcode: field(&rec, postal).trim(),
                         p,
-                    });
+                    };
+                    out.push(raw, clip);
                 }
-                Ok(raws)
+                Ok(out)
             })
         })
-        .collect::<Result<_>>()?;
-    Ok(parts.into_iter().flatten().collect())
+        .collect()
 }
 
 /// One ODA province zip; keeps rows whose `pruid` is the province's SGC code.
-pub fn oda(zip: &Path, abbr: &str, code: &str) -> Result<Vec<Raw>> {
+pub fn oda(zip: &Path, abbr: &str, code: &str, clip: Option<&Poly>) -> Result<Records> {
     let name = format!("ODA_{abbr}_v1.csv");
     with_entry(zip, &name, |r| {
         let mut rdr = csv_reader(r);
@@ -339,7 +397,7 @@ pub fn oda(zip: &Path, abbr: &str, code: &str) -> Result<Vec<Raw>> {
             ],
             &name,
         )?;
-        let mut raws = Vec::new();
+        let mut out = Records::new();
         for rec in rdr.records() {
             let Ok(rec) = rec else {
                 continue;
@@ -351,26 +409,27 @@ pub fn oda(zip: &Path, abbr: &str, code: &str) -> Result<Vec<Raw>> {
                 continue;
             };
             let full = field(&rec, street).trim();
-            raws.push(Raw {
+            let composed = match full.is_empty() {
+                true => compose_street(
+                    field(&rec, str_name),
+                    field(&rec, str_type),
+                    field(&rec, str_dir),
+                    code == "24",
+                ),
+                false => String::new(),
+            };
+            let raw = Raw {
                 src: Src::Oda,
-                number: field(&rec, no).trim().to_owned(),
-                street: if full.is_empty() {
-                    compose_street(
-                        field(&rec, str_name),
-                        field(&rec, str_type),
-                        field(&rec, str_dir),
-                        code == "24",
-                    )
-                } else {
-                    full.to_owned()
-                },
-                unit: field(&rec, unit).trim().to_owned(),
-                city: field(&rec, city).trim().to_owned(),
-                postcode: field(&rec, postal).trim().to_owned(),
+                number: field(&rec, no).trim(),
+                street: if full.is_empty() { &composed } else { full },
+                unit: field(&rec, unit).trim(),
+                city: field(&rec, city).trim(),
+                postcode: field(&rec, postal).trim(),
                 p,
-            });
+            };
+            out.push(raw, clip);
         }
-        Ok(raws)
+        Ok(out)
     })
 }
 
@@ -408,8 +467,54 @@ mod tests {
                    45.0,-75.0,14\n";
         std::io::Write::write_all(&mut w, csv.as_bytes()).unwrap();
         w.finish().unwrap();
-        let raws = oda(&path, "ON", "35").unwrap();
-        assert_eq!(raws.len(), 1);
-        assert_eq!((&*raws[0].number, &*raws[0].city), ("12", "Ottawa"));
+        let got = oda(&path, "ON", "35", None).unwrap();
+        assert_eq!(got.recs.len(), 1);
+        let r = &got.recs[0];
+        assert_eq!((r.num, got.cities.names.get(r.city)), (12, "Ottawa"));
+    }
+
+    #[test]
+    fn records_are_the_same_in_parts() {
+        let line = |i: usize| {
+            format!(
+                r#"{{"properties":{{"number":"{}","street":"{} St","unit":"{}","city":"C{}","postcode":"4{:04}"}},"geometry":{{"type":"Point","coordinates":[-82.{i},40.1]}}}}"#,
+                i % 50,
+                i * 7 % 1000,
+                i % 3,
+                i % 11,
+                i % 9000
+            )
+        };
+        // A few blocks' worth, the last line without its end.
+        let lines: Vec<String> = (0..60_000).map(line).collect();
+        let whole = lines.join("\n");
+        assert!(whole.len() as u64 > 2 * LINES_BLOCK);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.geojson.gz");
+        let mut gz =
+            flate2::write::GzEncoder::new(File::create(&path).unwrap(), Default::default());
+        std::io::Write::write_all(&mut gz, whole.as_bytes()).unwrap();
+        gz.finish().unwrap();
+
+        let parts = openaddresses(&[path.clone(), path], None).unwrap();
+        assert!(parts.len() >= 6, "{}", parts.len());
+        let mut got = Records::new();
+        parts.into_iter().for_each(|p| got.append(p));
+        let want = features(&format!("{whole}\n{whole}"), None);
+        // Numbers 0 are left out.
+        assert_eq!(want.recs.len(), 2 * 58_800);
+        assert_eq!(got.recs.len(), want.recs.len());
+        for (g, w) in got.recs.iter().zip(&want.recs) {
+            assert_eq!(
+                (g.num, g.suffix, g.street, g.unit, g.city, g.postcode, g.p),
+                (w.num, w.suffix, w.street, w.unit, w.city, w.postcode, w.p)
+            );
+        }
+        assert!(
+            got.street_names
+                .names
+                .iter()
+                .eq(want.street_names.names.iter())
+        );
     }
 }

@@ -123,7 +123,7 @@ fn main() -> anyhow::Result<()> {
         Command::Here(args) => find::here(args)?,
         Command::Route(args) => route::run(args)?,
         Command::Admin(args) => admin::run(args)?,
-        Command::Streets(args) => street::run(args)?,
+        Command::Streets(args) => street::run(args, &dir)?,
         Command::Graph(args) => graph::run(args)?,
         Command::Ch(args) => ch::check::run(args)?,
     }

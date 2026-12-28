@@ -17,7 +17,7 @@ pub mod encode;
 pub mod grid;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -28,7 +28,8 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::addr::merge::Vote;
-use crate::addr::osm::{self, HIGHWAYS, Names, WayRef, Ways};
+use crate::addr::names::Names;
+use crate::addr::osm::{self, HIGHWAYS, WayRef, Ways};
 use crate::addr::streets::morton;
 use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::admin::{self, Admin};
@@ -722,7 +723,7 @@ impl TownNames {
 }
 
 /// Postal town votes, and the cities they index.
-pub type Votes<'a> = (&'a Spill<Vote>, &'a [String]);
+pub type Votes<'a> = (&'a Spill<Vote>, &'a Names);
 
 impl Table {
     /// Builds the table from all street ways, and the `votes` of the addresses if there are
@@ -1233,7 +1234,7 @@ fn postal_towns(
         .par_iter()
         .map(|&(city, _, piece)| {
             let mid = cuts[piece as usize].mid(ways);
-            let raw = &cities[city as usize];
+            let raw = cities.get(city);
             Town::new(towns::display(admin, raw, &chain(piece), mid))
         })
         .collect();
@@ -1301,12 +1302,14 @@ struct Report {
 
 /// `omp-builder streets`: the street table of a PBF without addresses (streets split at
 /// admin 8 boundaries and the length cap only), with its section sizes.
-pub fn run(args: StreetsArgs) -> Result<()> {
+pub fn run(args: StreetsArgs, work_dir: &Path) -> Result<()> {
     let start = Instant::now();
     let pbf = Pbf::open(&args.input)?;
     let admin = admin::load(&pbf)?;
     let t = Instant::now();
-    let ways = osm::read_streets(&pbf)?;
+    let temp = work_dir.join("tmp");
+    std::fs::create_dir_all(&temp).with_context(|| format!("create {}", temp.display()))?;
+    let ways = osm::read_streets(&pbf, &|what| temp.join(format!("streets-{what}.spill")))?;
     let read_s = t.elapsed().as_secs_f64();
     eprintln!(
         "  streets: {} ways read in {read_s:.1} s, peak RSS {:.0} MiB",

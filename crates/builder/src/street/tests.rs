@@ -88,7 +88,7 @@ fn ways() -> Vec<StreetWay> {
 }
 
 fn table(ways: &[StreetWay], admin: &Admin) -> Table {
-    Table::build(Ways::new(ways.to_vec()), admin, None).unwrap()
+    Table::build(ways.iter().cloned().collect(), admin, None).unwrap()
 }
 
 fn streets(t: &Table) -> impl Iterator<Item = Street<'_>> {
@@ -113,7 +113,7 @@ fn ways_come_back_from_the_flat_arrays() {
     list[2].names = vec!["CR 5".into(), "SR 1".into()];
     list[2].nnames = 0;
     list[3].names.push("Main Street".into());
-    let flat = Ways::new(list.clone());
+    let flat: Ways = list.iter().cloned().collect();
     assert_eq!(flat.len(), list.len());
     assert_eq!(
         flat.points(),
@@ -199,7 +199,7 @@ fn streets_split_by_town_and_length() {
 #[test]
 fn postal_town_joins_across_the_boundary() {
     let (admin, ways) = (admin(), ways());
-    let cities = vec!["SPRINGFIELD".to_owned(), String::new()];
+    let cities = ["SPRINGFIELD", ""].into_iter().collect();
     let votes = [
         (0, ways[0].coords[3], 0),
         (0, ways[0].coords[18], 0),
@@ -208,7 +208,7 @@ fn postal_town_joins_across_the_boundary() {
     ];
     let dir = tempfile::tempdir().unwrap();
     let votes = Spill::write(&dir.path().join("votes"), votes.to_vec()).unwrap();
-    let flat = Ways::new(ways.clone());
+    let flat = ways.iter().cloned().collect();
     let t = Table::build(flat, &admin, Some((&votes, &cities))).unwrap();
     let main = named(&t, "Main Street");
     assert_eq!(main.len(), 1);

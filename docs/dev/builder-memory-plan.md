@@ -24,7 +24,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M3 Streets | **Done** 2026-12-27: 8.0 GiB, was 32.6 |
 | M4 Routing sections | **Done** 2026-12-27: 8.7 GiB, was 24.2 |
 | M5 Tiles | **Done** 2026-12-27: 6.9 GiB, was 41.1 |
-| M6 Address merge | |
+| M6 Address merge | **Done** 2026-12-27: 9.8 GiB, was 38.3 |
 | M7 Graph and hierarchy | |
 | M8 Search, address tables, finished sections | In progress: finished sections wait on disk (done in M4) |
 | M9 The whole build under the limit | |
@@ -247,6 +247,27 @@ Reading ways and nodes once, with [M2's design](#m2-the-location-file-under-a-ti
 
 ### M6. Address merge
 
+> **Done 2026-12-27**, in the commit that adds `addr/names.rs`.
+>
+> | North America | Before | Now | Now, 13 GiB limit |
+> |---|---:|---:|---:|
+> | Read, peak of own memory | 38.3 GiB | 7.0 GiB | 6.7 GiB |
+> | Merge, peak (during Texas) | 34.9 GiB | **9.8 GiB** | **9.5 GiB** |
+> | Read and merge, time | 893 s | 449 s | 462 s |
+> | Whole build | 2,853 s, 41.1 GiB | 1,850 s, 29.5 GiB | killed in the address tables (M8) |
+>
+> The full North America build without reused stages, and Ohio with and without addresses, and saving and reusing its stages, are byte-identical to the references. "Before" is M1's build; M3 to M5 made part of the whole build's gain.
+>
+> - **Reading:** the streets, addressed buildings and interpolation lines are joined with their nodes by `pbf::locate`, like the tiles. OSM address points go to disk split by state (0.55 GiB).
+> - **Records are normalized as they are read** (`Records`): each source file, or 4 MiB of one, gets its own lists of strings, and the parts are appended in order, which gives the same numbering as before. Big files are now parsed on several threads.
+> - **A state's results go to disk before the next state** (`Merged` holds spill files, 4.0 GiB in all). They are no longer parked after the merge. With `--reuse-stages` these files are the cache's, beside the `.bin`. The `addresses` cache version went to 4.
+> - **Strings that outlive a state are in one piece of text** (`addr::names`), so they no longer keep freed pages; M3 had found this.
+> - The first version peaked at 12.4 GiB. Handing back freed memory after a state's files are read, and joining touching streets one name at a time instead of with a map of all nodes, took off 2.6.
+> - The zip crate searched all 1.6 GB of the NAR file three times per province, about 5 s each. It is now told where the archive starts.
+> - States are still merged one at a time; it was fast enough without the memory budget the prototype needed.
+> - The 13 GiB run started cold, includes the cache, and also shows M3's stage fits: streets peaked at 6.8 GiB and took as long as without the limit.
+> - **Left open:** all street ways stay in memory through the merge (3.7 GiB with their node references). Placing the addresses peaks at 21.1 GiB (26.9 before), for M8.
+
 Prototype 13.8 GiB, during Texas. Ideas:
 - Normalize source files one by one, so a state's raw records are never all in memory.
 - Better estimates of a state's memory (record counts from the last build, or uncompressed size), with the big states alone.
@@ -268,6 +289,7 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 
 - Address tables: 13.2 GiB in the prototype. An `Entry` smaller than 28 bytes, or tables built part by part.
 - The self-check counts while streaming.
+- Placing the addresses reads the merged ones back a batch at a time since M6; the entries it makes, the units and the unattached addresses are still whole in memory (21.1 GiB at the peak).
 - ~~Finished sections go to disk until the pack is written.~~ Done in M4.
 
 **Done when** every remaining stage peaks at 11 GiB or less.

@@ -17,7 +17,8 @@ use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use super::merge::{APPROX, Attached, Merged, OSM, UNATTACHED};
+use super::merge::{APPROX, Merged, OSM, UNATTACHED, Unattached};
+use super::names::Names;
 use super::streets::morton;
 use crate::geom::P;
 use crate::street::encode::{Blocks, DICT_KIB, blocked, read_blocks, string};
@@ -82,10 +83,10 @@ pub struct Input<'a> {
     pub suffixes: Vec<&'a str>,
     /// Sorted; the postcode with rank `r` is `codes[r - 1]`.
     pub codes: Vec<&'a str>,
-    pub names: &'a [String],
-    pub unit_names: &'a [String],
+    pub names: &'a Names,
+    pub unit_names: &'a Names,
     /// `(addr, unit)`, sorted.
-    pub units: &'a [(u32, u32)],
+    pub units: Vec<(u32, u32)>,
 }
 
 pub struct Sections {
@@ -144,9 +145,9 @@ impl Sizes {
 
 /// The indexes `keep` lets through, sorted by their strings in `list`, and each index's
 /// rank among them (0 for the others).
-fn ranks(list: &[String], keep: impl Fn(u32) -> bool + Sync) -> (Vec<u32>, Vec<u32>) {
+fn ranks(list: &Names, keep: impl Fn(u32) -> bool + Sync) -> (Vec<u32>, Vec<u32>) {
     let mut order: Vec<u32> = (0..list.len() as u32).filter(|&i| keep(i)).collect();
-    order.par_sort_unstable_by(|&a, &b| list[a as usize].cmp(&list[b as usize]));
+    order.par_sort_unstable_by(|&a, &b| list.get(a).cmp(list.get(b)));
     let mut rank = vec![0; list.len()];
     for (r, &i) in order.iter().enumerate() {
         rank[i as usize] = r as u32;
@@ -154,29 +155,38 @@ fn ranks(list: &[String], keep: impl Fn(u32) -> bool + Sync) -> (Vec<u32>, Vec<u
     (order, rank)
 }
 
-/// Places the merged addresses (`attached`, taken out of `m` so it is freed here) and
-/// ranges on `table`.
-pub fn place<'a>(table: &Table, attached: Vec<Attached>, m: &'a Merged) -> (Input<'a>, u64) {
-    let (suf_order, suf_rank) = ranks(&m.suffixes.list, |_| true);
+/// Places the merged addresses and ranges on `table`. `unattached`: [`Merged::unattached`],
+/// read back. Also returns the number of ranges dropped.
+pub fn place<'a>(
+    table: &Table,
+    unattached: &[Unattached],
+    m: &'a Merged,
+) -> Result<(Input<'a>, u64)> {
+    let (suf_order, suf_rank) = ranks(&m.suffixes.names, |_| true);
     // Interner ID 0 is the empty string, which sorts first.
     debug_assert!(suf_order[0] == 0);
     // Only the postcodes an address shows; ID 0 (none) is left out, so ranks start at 1.
-    let mut used = vec![false; m.codes.list.len()];
-    for c in attached
-        .iter()
-        .map(|a| a.code)
-        .chain(m.unattached.iter().map(|u| u.code))
-    {
+    let mut used = vec![false; m.codes.names.len()];
+    for c in unattached.iter().map(|u| u.code) {
         used[c as usize] = true;
     }
-    let (code_order, mut code_rank) = ranks(&m.codes.list, |i| i != 0 && used[i as usize]);
+    for codes in m.attached.map(|chunk| {
+        let mut codes: Vec<u32> = chunk.iter().map(|a| a.code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+    })? {
+        codes.into_iter().for_each(|c| used[c as usize] = true);
+    }
+    let (code_order, mut code_rank) = ranks(&m.codes.names, |i| i != 0 && used[i as usize]);
     for &i in &code_order {
         code_rank[i as usize] += 1;
     }
-    let mut entries: Vec<Entry> = attached
-        .par_iter()
-        .enumerate()
-        .filter_map(|(i, a)| {
+    let mut entries: Vec<Entry> = Vec::with_capacity(m.attached.len());
+    let mut first = 0;
+    for batch in m.attached.batches() {
+        let batch = batch?;
+        entries.par_extend(batch.par_iter().enumerate().filter_map(|(i, a)| {
             let s = table.locate(a.way, a.p)?;
             Some(Entry {
                 street: s.street,
@@ -187,14 +197,13 @@ pub fn place<'a>(table: &Table, attached: Vec<Attached>, m: &'a Merged) -> (Inpu
                 osm: a.flags & OSM != 0,
                 approx: a.flags & APPROX != 0,
                 code: code_rank[a.code as usize],
-                addr: i as u32,
+                addr: first + i as u32,
             })
-        })
-        .collect();
-    drop(attached);
+        }));
+        first += batch.len() as u32;
+    }
     entries.par_sort_unstable_by_key(|e| (e.street, e.num, e.suffix, e.off, e.addr));
-    let points = m
-        .unattached
+    let points = unattached
         .iter()
         .enumerate()
         .map(|(i, u)| Point {
@@ -210,6 +219,7 @@ pub fn place<'a>(table: &Table, attached: Vec<Attached>, m: &'a Merged) -> (Inpu
         .collect();
     let placed: Vec<Option<RangeRec>> = m
         .ranges
+        .to_vec()?
         .par_iter()
         .map(|r| {
             let mid = table.locate(r.way, r.mid)?;
@@ -245,19 +255,13 @@ pub fn place<'a>(table: &Table, attached: Vec<Attached>, m: &'a Merged) -> (Inpu
         entries,
         points,
         ranges,
-        suffixes: suf_order
-            .iter()
-            .map(|&i| m.suffixes.list[i as usize].as_str())
-            .collect(),
-        codes: code_order
-            .iter()
-            .map(|&i| m.codes.list[i as usize].as_str())
-            .collect(),
-        names: &m.names.list,
-        unit_names: &m.unit_names.list,
-        units: &m.units,
+        suffixes: suf_order.iter().map(|&i| m.suffixes.names.get(i)).collect(),
+        codes: code_order.iter().map(|&i| m.codes.names.get(i)).collect(),
+        names: &m.names.names,
+        unit_names: &m.unit_names.names,
+        units: m.units.to_vec()?,
     };
-    (input, dropped)
+    Ok((input, dropped))
 }
 
 fn strip_zeros(s: &[u8]) -> &[u8] {
@@ -296,7 +300,7 @@ impl Input<'_> {
         let hi = self.units.partition_point(|u| u.0 <= addr);
         let mut v: Vec<&str> = self.units[lo..hi]
             .iter()
-            .map(|u| self.unit_names[u.1 as usize].as_str())
+            .map(|u| self.unit_names.get(u.1))
             .collect();
         v.sort_by(|a, b| natural(a, b));
         v
@@ -417,7 +421,7 @@ fn point_blocks(inp: &Input, block: usize) -> Blocks {
     let encode = |members: &[u32]| -> Vec<u8> {
         let mut names: Vec<&str> = members
             .iter()
-            .map(|&i| inp.names[inp.points[i as usize].name as usize].as_str())
+            .map(|&i| inp.names.get(inp.points[i as usize].name))
             .collect();
         names.sort_unstable();
         names.dedup();
@@ -433,7 +437,7 @@ fn point_blocks(inp: &Input, block: usize) -> Blocks {
             put(&mut out, zigzag(q[0] - cur[0]));
             put(&mut out, zigzag(q[1] - cur[1]));
             cur = q;
-            let name = inp.names[pt.name as usize].as_str();
+            let name = inp.names.get(pt.name);
             put(&mut out, names.binary_search(&name).unwrap() as u64);
             put(
                 &mut out,
@@ -830,15 +834,10 @@ mod tests {
 
     #[test]
     fn sections_round_trip() {
-        let mut names = vec!["".to_string(), "Kuup Tukia".into(), "Rue A".into()];
+        let mut names: Names = ["", "Kuup Tukia", "Rue A"].into_iter().collect();
         // Many names in one block: late points' name indexes exceed the bytes left.
-        names.extend((0..300).map(|i| format!("Rue {i}")));
-        let unit_names = vec![
-            "".to_string(),
-            "Apt 10".into(),
-            "Apt 2".into(),
-            "Unit 1".into(),
-        ];
+        (0..300).for_each(|i| names.push(&format!("Rue {i}")));
+        let unit_names = ["", "Apt 10", "Apt 2", "Unit 1"].into_iter().collect();
         // Addresses 1 and 4 (attached) and unattached point 1 have units.
         let units = vec![(1, 1), (1, 2), (4, 3), (1 | UNATTACHED, 3)];
         let mut entries = vec![
@@ -909,7 +908,7 @@ mod tests {
             codes: vec!["45201", "K7L 3N6"],
             names: &names,
             unit_names: &unit_names,
-            units: &units,
+            units,
         };
         for block in [16, 1 << 20] {
             let (s, sizes) = sections(&inp, block).unwrap();

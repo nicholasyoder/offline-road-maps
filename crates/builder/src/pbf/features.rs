@@ -450,7 +450,8 @@ pub fn read(
         |block, ()| {
             let mut out = Block::default();
             ways_block(&ctx, block, &mut out, &index);
-            ways.add(&out.way_recs, &out.refs)
+            let first = out.way_recs.first().map_or(0, |w| w.id);
+            ways.add(first, &out.way_recs, &out.refs)
         },
     )?;
     let route_names = std::mem::take(&mut index.routes);

@@ -2,10 +2,12 @@
 //! state and province, against one list of OSM street ways. Each merged
 //! address keeps the way it attached to; once the street table is built with the postal
 //! town votes gathered here, [`crate::street::Table::locate`] turns it into a street and an
-//! offset ([`super::store`]).
+//! offset ([`super::store`]). What a subdivision gives goes to disk before the next one, so the
+//! memory needed is that of the largest.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -14,20 +16,23 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::attach::How;
+use super::names::Interner;
 use super::osm::{self, OsmAddresses, StreetWay, Ways};
 use super::pipeline::{
-    Interner, Normalized, SourceOpts, Src, attach_records, clusters, dedup, extract,
-    fallback_ranges, normalize, select,
+    Records, SourceOpts, Src, attach_records, clusters, dedup, extract, fallback_ranges, select,
 };
 use super::postcodes::{self, Postcode};
 use super::store;
 use super::streets::Streets;
+use super::tiger;
 use crate::admin::{Admin, towns};
 use crate::fetch::regions::Subdivision;
 use crate::geom::{self, P};
-use crate::peak_rss_mib;
+use crate::pbf::Pbf;
 use crate::poly::Poly;
 use crate::search::AddressStreet;
+use crate::spill::Spill;
+use crate::{mib, peak_rss_mib, rss_mib};
 
 /// Attach and dedup distances (phase 0 decision 10).
 pub const ATTACH_M: f64 = 200.0;
@@ -121,13 +126,14 @@ pub struct SubRow {
 /// `(way, point, city)`: an address record on `way` that names a postal town.
 pub type Vote = (u32, P, u32);
 
+/// The merged addresses. The long lists are on disk; [`Merged::keep`] leaves them there.
 #[derive(Serialize, Deserialize)]
 pub struct Merged {
-    pub attached: Vec<Attached>,
-    pub unattached: Vec<Unattached>,
+    pub attached: Spill<Attached>,
+    pub unattached: Spill<Unattached>,
     /// `(address, unit)`: an index into `attached`, or into `unattached` with
     /// [`UNATTACHED`] set; sorted.
-    pub units: Vec<(u32, u32)>,
+    pub units: Spill<(u32, u32)>,
     pub unit_names: Interner,
     pub suffixes: Interner,
     /// Street names of unattached addresses.
@@ -136,50 +142,107 @@ pub struct Merged {
     pub codes: Interner,
     /// Postal town votes for the street table, from every record that attached and names a
     /// town.
-    pub votes: Vec<Vote>,
-    pub ranges: Vec<Range>,
+    pub votes: Spill<Vote>,
+    pub ranges: Spill<Range>,
     /// Postcode points per state or province, for [`postcodes::combine`].
-    pub postcodes: Vec<Postcode>,
+    pub postcodes: Spill<Postcode>,
     /// Manifest paths of the address files read (OSM is the input itself).
     pub files: Vec<String>,
     pub rows: Vec<SubRow>,
 }
 
-/// Merges the addresses of `opts.subdivisions` with the OSM records `all`. Returns the merge
-/// and the street ways its addresses refer to.
-pub fn merge(opts: &Options, admin: &Admin, all: OsmAddresses) -> Result<(Merged, Ways)> {
+/// Items per chunk of the lists on disk.
+const CHUNK: usize = 1 << 16;
+
+impl Merged {
+    fn create(path: &dyn Fn(&str) -> PathBuf) -> Result<Self> {
+        Ok(Self {
+            attached: Spill::create(&path("attached"), CHUNK)?,
+            unattached: Spill::create(&path("unattached"), CHUNK)?,
+            units: Spill::create(&path("units"), CHUNK)?,
+            unit_names: Interner::new(),
+            suffixes: Interner::new(),
+            names: Interner::new(),
+            cities: Interner::new(),
+            codes: Interner::new(),
+            votes: Spill::create(&path("votes"), CHUNK)?,
+            ranges: Spill::create(&path("ranges"), CHUNK)?,
+            postcodes: Spill::create(&path("postcodes"), CHUNK)?,
+            files: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /// Leaves the lists on disk, for a saved stage.
+    pub fn keep(&mut self) {
+        self.attached.keep();
+        self.unattached.keep();
+        self.units.keep();
+        self.votes.keep();
+        self.ranges.keep();
+        self.postcodes.keep();
+    }
+
+    /// Bytes on disk.
+    pub fn bytes(&self) -> u64 {
+        self.attached.bytes()
+            + self.unattached.bytes()
+            + self.units.bytes()
+            + self.votes.bytes()
+            + self.ranges.bytes()
+            + self.postcodes.bytes()
+    }
+}
+
+/// The OSM addresses and streets of `pbf` for [`merge`]. `path`: the path of a spill file by
+/// its name.
+pub fn read_osm(opts: &Options, pbf: &Pbf, path: &dyn Fn(&str) -> PathBuf) -> Result<OsmAddresses> {
     let polys: Vec<Poly> = opts
         .subdivisions
         .iter()
         .map(|s| Poly::read(&opts.inputs.join(format!("poly/{}.poly", s.iso()))))
         .collect::<Result<_>>()?;
-    let (parts, owned, ways, split) = osm::split_indexed(all, &polys, STREET_MARGIN_DEG);
+    let osm = osm::read(pbf, &polys, STREET_MARGIN_DEG, path)?;
     eprintln!(
-        "  addresses: OSM {} points, {} ranges, {} street ways; {} points and {} ranges in no \
-         subdivision",
-        split.points, split.ranges, split.streets, split.points_outside, split.ranges_outside
+        "  addresses: OSM {} points ({:.0} MiB on disk), {} ranges, {} street ways; {} points \
+         and {} ranges in no subdivision",
+        osm.points.count.load(Relaxed),
+        mib(osm.points.bytes()),
+        osm.all_ranges,
+        osm.streets.len(),
+        osm.points.outside.load(Relaxed),
+        osm.ranges_outside
     );
-    let mut m = Merged {
-        attached: Vec::new(),
-        unattached: Vec::new(),
-        units: Vec::new(),
-        unit_names: Interner::new(),
-        suffixes: Interner::new(),
-        names: Interner::new(),
-        cities: Interner::new(),
-        codes: Interner::new(),
-        votes: Vec::new(),
-        ranges: Vec::new(),
-        postcodes: Vec::new(),
-        files: Vec::new(),
-        rows: Vec::new(),
-    };
-    for ((sub, part), idx) in opts.subdivisions.iter().zip(parts).zip(owned) {
-        merge_one(opts, admin, sub, part, &idx, &ways, &mut m)?;
+    Ok(osm)
+}
+
+/// Merges the addresses of `opts.subdivisions` with the OSM records `osm`. Returns the merge
+/// and the street ways its addresses refer to.
+pub fn merge(
+    opts: &Options,
+    admin: &Admin,
+    osm: OsmAddresses,
+    path: &dyn Fn(&str) -> PathBuf,
+) -> Result<(Merged, Ways)> {
+    let mut m = Merged::create(path)?;
+    let mut units = Vec::new();
+    let OsmAddresses {
+        streets: ways,
+        points,
+        ranges,
+        owned,
+        ..
+    } = osm;
+    for (i, ((sub, ranges), idx)) in opts.subdivisions.iter().zip(ranges).zip(owned).enumerate() {
+        let points = || points.load(i);
+        merge_one(
+            opts, admin, sub, points, ranges, &idx, &ways, &mut m, &mut units,
+        )?;
         // The 66 North American subdivisions would otherwise pile their freed records up.
         crate::release_memory();
     }
-    m.units.sort_unstable();
+    units.par_sort_unstable();
+    m.units.push(&units)?;
     for names in [
         &mut m.unit_names,
         &mut m.suffixes,
@@ -194,48 +257,47 @@ pub fn merge(opts: &Options, admin: &Admin, all: OsmAddresses) -> Result<(Merged
     Ok((m, ways))
 }
 
-/// The global IDs of an interner's strings.
-fn translate(from: &Interner, to: &mut Interner) -> Vec<u32> {
-    from.list.iter().map(|s| to.intern(s)).collect()
-}
-
+/// Merges one subdivision into `m`; its units go to `units`, as [`Merged::units`] unsorted.
+/// `points` and `osm_ranges` are its OSM records, and `idx` its streets among `ways`.
 #[allow(clippy::too_many_arguments)]
 fn merge_one(
     opts: &Options,
     admin: &Admin,
     sub: &Subdivision,
-    part: OsmAddresses,
+    points: impl FnOnce() -> Result<Vec<osm::Point>>,
+    osm_ranges: Vec<tiger::Range>,
     idx: &[u32],
     ways: &Ways,
     m: &mut Merged,
+    units: &mut Vec<(u32, u32)>,
 ) -> Result<()> {
     let start = Instant::now();
     let sel = select(&opts.sources, &opts.inputs, std::slice::from_ref(sub))?;
-    let (osm_raws, osm_ranges) = match sel.osm {
-        true => (part.raws, part.ranges),
-        false => (Vec::new(), Vec::new()),
-    };
-    let (mut raws, mut ranges) = extract(&sel, osm_raws)?;
-    ranges.extend(osm_ranges);
-    if let Some(clip) = &opts.clip {
-        raws.retain(|r| clip.contains(r.p));
-        ranges.retain(|r| clip.meets(&r.line));
+    let clip = opts.clip.as_ref();
+    let osm_points = if sel.osm { points()? } else { Vec::new() };
+    let (mut records, mut ranges) = extract(&sel, osm_points, clip)?;
+    if sel.osm {
+        let inside = |r: &tiger::Range| clip.is_none_or(|c| c.meets(&r.line));
+        ranges.extend(osm_ranges.into_iter().filter(inside));
     }
-    let Normalized {
+    let mut keys = records.set_keys();
+    let Records {
         mut recs,
         street_names,
         suffixes,
-        units,
+        units: unit_names,
         cities,
         codes,
-        mut keys,
-    } = normalize(raws);
-    let local: Vec<StreetWay> = idx.iter().map(|&w| ways.get(w as usize)).collect();
+    } = records;
+    // The parts the records were read in, as much again as the records.
+    crate::release_memory();
+    let read_s = start.elapsed().as_secs_f64();
+    let local: Vec<StreetWay> = idx.par_iter().map(|&w| ways.get(w as usize)).collect();
     let streets = Streets::build(local, &mut keys);
     attach_records(
         &mut recs,
-        &street_names,
-        &cities,
+        &street_names.names,
+        &cities.names,
         &streets,
         &keys,
         admin,
@@ -251,17 +313,18 @@ fn merge_one(
         &streets,
         opts.attach_m,
     );
-    m.postcodes.extend(postcodes::points(
+    m.postcodes.push(&postcodes::points(
         &recs,
         &merge.reps,
         &cluster_codes,
-        &codes.list,
-    ));
+        &codes.names,
+    ))?;
 
-    let city = translate(&cities, &mut m.cities);
-    let suffix = translate(&suffixes, &mut m.suffixes);
-    let code = translate(&codes, &mut m.codes);
-    let unit = translate(&units, &mut m.unit_names);
+    // This subdivision's string numbers as those of all.
+    let city = m.cities.intern_all(&cities.names);
+    let suffix = m.suffixes.intern_all(&suffixes.names);
+    let code = m.codes.intern_all(&codes.names);
+    let unit = m.unit_names.intern_all(&unit_names.names);
     let mut row = SubRow {
         iso: sub.iso(),
         records: recs.len() as u64,
@@ -271,9 +334,9 @@ fn merge_one(
         fallback_ranges: fallbacks.len() as u64,
         ..Default::default()
     };
+    drop(ranges);
     row.unattached_records = row.records;
-    for r in &recs {
-        let Some(a) = r.att else { continue };
+    for a in recs.iter().filter_map(|r| r.att) {
         let k = match a.how {
             How::Strict => 0,
             How::Loose => 1,
@@ -282,56 +345,69 @@ fn merge_one(
         };
         row.by[k] += 1;
         row.unattached_records -= 1;
-        if r.city != 0 {
-            m.votes
-                .push((idx[a.way as usize], r.p, city[r.city as usize]));
-        }
     }
+    m.votes.extend(recs.iter().filter_map(|r| {
+        let a = r.att.filter(|_| r.city != 0)?;
+        Some((idx[a.way as usize], r.p, city[r.city as usize]))
+    }))?;
+
+    let rep = |c: usize| &recs[merge.reps[c] as usize];
+    let near: Vec<bool> = (0..merge.reps.len())
+        .into_par_iter()
+        .map(|c| {
+            let r = rep(c);
+            r.att.is_none() && streets.nearest(r.key, false, r.p).is_some()
+        })
+        .collect();
+    drop(streets);
+    let flags = |c: usize| {
+        let src = rep(c).src;
+        let set = |on: bool, flag: u8| if on { flag } else { 0 };
+        set(src == Src::Osm, OSM) | set(src.approx(), APPROX) | set(near[c], NEAR)
+    };
+    // Each merged address's place in `m`'s lists.
     let mut slot = Vec::with_capacity(merge.reps.len());
-    for (c, &ri) in merge.reps.iter().enumerate() {
-        let r = &recs[ri as usize];
-        let mut flags = 0;
-        if r.src == Src::Osm {
-            flags |= OSM;
-        }
-        if r.src.approx() {
-            flags |= APPROX;
-            row.approximate += 1;
-        }
-        let (suffix, code) = (suffix[r.suffix as usize], code[cluster_codes[c] as usize]);
-        match r.att {
-            Some(a) => {
-                slot.push(m.attached.len() as u32);
-                m.attached.push(Attached {
-                    way: idx[a.way as usize],
-                    p: r.p,
-                    num: r.num,
-                    suffix,
-                    code,
-                    flags,
-                });
-                row.attached += 1;
-            }
-            None => {
-                if streets.nearest(r.key, false, r.p).is_some() {
-                    flags |= NEAR;
-                }
-                slot.push(m.unattached.len() as u32 | UNATTACHED);
-                m.unattached.push(Unattached {
-                    p: r.p,
-                    num: r.num,
-                    suffix,
-                    code,
-                    name: m.names.intern(&street_names.list[r.street as usize]),
-                    city: city[r.city as usize],
-                    flags,
-                });
-            }
-        }
+    let (mut attached, mut unattached) = (m.attached.len() as u32, m.unattached.len() as u32);
+    for c in 0..merge.reps.len() {
+        let next = match rep(c).att {
+            Some(_) => &mut attached,
+            None => &mut unattached,
+        };
+        slot.push(*next | if rep(c).att.is_some() { 0 } else { UNATTACHED });
+        *next += 1;
+        row.approximate += u64::from(rep(c).src.approx());
     }
-    for (c, u) in cluster_units {
-        m.units.push((slot[c as usize], unit[u as usize]));
-    }
+    row.attached = u64::from(attached) - m.attached.len() as u64;
+    m.attached.extend((0..merge.reps.len()).filter_map(|c| {
+        let r = rep(c);
+        Some(Attached {
+            way: idx[r.att?.way as usize],
+            p: r.p,
+            num: r.num,
+            suffix: suffix[r.suffix as usize],
+            code: code[cluster_codes[c] as usize],
+            flags: flags(c),
+        })
+    }))?;
+    let names = &mut m.names;
+    let loose = (0..merge.reps.len()).filter(|&c| rep(c).att.is_none());
+    m.unattached.extend(loose.map(|c| {
+        let r = rep(c);
+        Unattached {
+            p: r.p,
+            num: r.num,
+            suffix: suffix[r.suffix as usize],
+            code: code[cluster_codes[c] as usize],
+            name: names.intern(street_names.names.get(r.street)),
+            city: city[r.city as usize],
+            flags: flags(c),
+        }
+    }))?;
+    units.extend(
+        cluster_units
+            .into_iter()
+            .map(|(c, u)| (slot[c as usize], unit[u as usize])),
+    );
     m.ranges.extend(fallbacks.into_iter().map(|f| Range {
         way: idx[f.way as usize],
         start: f.start,
@@ -341,12 +417,13 @@ fn merge_one(
         to: f.to,
         parity: f.parity,
         right: f.right,
-    }));
+    }))?;
     m.files.extend(sel.files);
     row.secs = start.elapsed().as_secs_f64();
     eprintln!(
         "  addresses {}: {} records ({} strict, {} loose, {} alias, {} fuzzy, {} unattached) → \
-         {} addresses, {:.2}% attached, {} units, {} of {} ranges kept; {:.1} s, peak RSS {:.0} MiB",
+         {} addresses, {:.2}% attached, {} units, {} of {} ranges kept; {:.1} s ({read_s:.1} \
+         reading), RSS {:.0} MiB, peak {:.0}",
         row.iso,
         row.records,
         row.by[0],
@@ -360,6 +437,7 @@ fn merge_one(
         row.fallback_ranges,
         row.ranges,
         row.secs,
+        rss_mib(),
         peak_rss_mib()
     );
     m.rows.push(row);
@@ -369,9 +447,9 @@ fn merge_one(
 /// The streets known only from unattached addresses with no OSM way of their key near
 /// ([`NEAR`] unset): one per street key and deepest admin area, at the median of its
 /// addresses, named by the commonest spelling (one in mixed case if any) and the postal town
-/// most of them give.
-pub fn address_streets(m: &Merged, admin: &Admin) -> Vec<AddressStreet> {
-    let name_keys: Vec<String> = m.names.list.par_iter().map(|n| street_key(n)).collect();
+/// most of them give. `unattached`: [`Merged::unattached`], read back.
+pub fn address_streets(m: &Merged, unattached: &[Unattached], admin: &Admin) -> Vec<AddressStreet> {
+    let name_keys: Vec<String> = m.names.names.par_iter().map(street_key).collect();
     let mut key_ids: HashMap<&str, u32> = HashMap::new();
     let key_of: Vec<u32> = name_keys
         .iter()
@@ -381,8 +459,7 @@ pub fn address_streets(m: &Merged, admin: &Admin) -> Vec<AddressStreet> {
         })
         .collect();
     // By key and z14 cell first, so the admin chain is looked up once per cell.
-    let mut pts: Vec<(u32, u32, u32)> = m
-        .unattached
+    let mut pts: Vec<(u32, u32, u32)> = unattached
         .par_iter()
         .enumerate()
         .filter(|(_, u)| u.flags & NEAR == 0 && !name_keys[u.name as usize].is_empty())
@@ -394,7 +471,7 @@ pub fn address_streets(m: &Merged, admin: &Admin) -> Vec<AddressStreet> {
         .par_iter()
         .flat_map_iter(|g| {
             let deepest = admin
-                .chain(m.unattached[g[0].2 as usize].p)
+                .chain(unattached[g[0].2 as usize].p)
                 .last()
                 .copied()
                 .unwrap_or(u32::MAX);
@@ -408,7 +485,7 @@ pub fn address_streets(m: &Merged, admin: &Admin) -> Vec<AddressStreet> {
     groups
         .par_iter()
         .map(|g| {
-            let us: Vec<&Unattached> = g.iter().map(|x| &m.unattached[x.2 as usize]).collect();
+            let us: Vec<&Unattached> = g.iter().map(|x| &unattached[x.2 as usize]).collect();
             let (p, radius_m) = geom::spread(us.iter().map(|u| u.p));
             let commonest = |ids: &mut dyn Iterator<Item = u32>| {
                 let mut counts: HashMap<u32, u32> = HashMap::new();
@@ -420,15 +497,15 @@ pub fn address_streets(m: &Merged, admin: &Admin) -> Vec<AddressStreet> {
                     .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
                     .map(|c| c.0)
             };
-            let mixed = |id: &u32| m.names.list[*id as usize].chars().any(char::is_lowercase);
+            let mixed = |id: &u32| m.names.names.get(*id).chars().any(char::is_lowercase);
             let name = commonest(&mut us.iter().map(|u| u.name).filter(mixed))
                 .or_else(|| commonest(&mut us.iter().map(|u| u.name)))
                 .unwrap();
             let chain = admin.chain(p);
             let postal = commonest(&mut us.iter().map(|u| u.city).filter(|&c| c != 0))
-                .map(|c| towns::display(admin, &m.cities.list[c as usize], &chain, p));
+                .map(|c| towns::display(admin, m.cities.names.get(c), &chain, p));
             AddressStreet {
-                name: m.names.list[name as usize].clone(),
+                name: m.names.names.get(name).to_owned(),
                 p,
                 chain,
                 radius_m,

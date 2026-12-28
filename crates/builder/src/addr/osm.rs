@@ -1,8 +1,12 @@
 //! OSM address records, interpolation ranges and the named street ways addresses attach
 //! to. Two passes: ways (streets, addressed buildings, interpolation lines), then nodes
-//! (address points and the locations the ways need).
+//! (address points and the locations the ways need), joined on disk ([`locate`]). The address
+//! points go to disk too, split by state and province.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Result;
 use omp_core::normalize::{NumberKind, house_number};
@@ -10,15 +14,13 @@ use osmpbf::{Element, PrimitiveBlock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::pipeline::Interner;
+use super::names::{Interner, Names};
 use super::tiger::Range;
 use super::{Raw, Src};
 use crate::geom::{self, BBox, P};
-use crate::pbf::{
-    Kinds, Pbf,
-    nodes::{NodeSet, RankedLocations},
-};
+use crate::pbf::{Kinds, Pbf, locate};
 use crate::poly::Poly;
+use crate::spill::{Chunk, SpillFile};
 
 /// A named highway way. Addresses attach to these.
 #[derive(Clone)]
@@ -32,40 +34,6 @@ pub struct StreetWay {
     pub class: u8,
     pub refs: Vec<i64>,
     pub coords: Vec<P>,
-}
-
-/// A list of strings in one piece of text. Millions of small strings that outlive the data
-/// around them would keep the allocator's half-empty pages from going back to the system.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Names {
-    text: String,
-    /// Where each ends in `text`; it starts where the one before ends.
-    end: Vec<u32>,
-}
-
-impl Names {
-    pub fn new(list: &[String]) -> Self {
-        let mut n = Self {
-            text: String::with_capacity(list.iter().map(String::len).sum()),
-            end: Vec::with_capacity(list.len()),
-        };
-        for s in list {
-            n.text.push_str(s);
-            n.end
-                .push(u32::try_from(n.text.len()).expect("under 4 GiB of names"));
-        }
-        n
-    }
-
-    pub fn len(&self) -> usize {
-        self.end.len()
-    }
-
-    pub fn get(&self, i: u32) -> &str {
-        let i = i as usize;
-        let from = i.checked_sub(1).map_or(0, |p| self.end[p]);
-        &self.text[from as usize..self.end[i] as usize]
-    }
 }
 
 /// Every street way in ID order, in flat arrays with shared names: North America's 16 million
@@ -100,24 +68,6 @@ pub struct WayRef<'a> {
 }
 
 impl Ways {
-    pub fn new(list: Vec<StreetWay>) -> Self {
-        let mut names = Interner::new();
-        let mut w = Self::default();
-        let end = |n: usize| u32::try_from(n).expect("fewer than 2^32 street points and names");
-        for s in list {
-            w.ids.push(s.id);
-            w.class.push(s.class);
-            w.nnames.push(s.nnames as u32);
-            w.name_ids.extend(s.names.iter().map(|n| names.intern(n)));
-            w.name_end.push(end(w.name_ids.len()));
-            w.refs.extend(s.refs);
-            w.coords.extend(s.coords);
-            w.point_end.push(end(w.coords.len()));
-        }
-        w.names = Names::new(&names.list);
-        w
-    }
-
     pub fn len(&self) -> usize {
         self.ids.len()
     }
@@ -175,6 +125,59 @@ impl Ways {
     }
 }
 
+impl FromIterator<StreetWay> for Ways {
+    fn from_iter<I: IntoIterator<Item = StreetWay>>(list: I) -> Self {
+        let mut b = WaysBuilder::new();
+        for way in list {
+            b.push(way);
+        }
+        b.finish()
+    }
+}
+
+/// [`Ways`] being filled, a way at a time.
+struct WaysBuilder {
+    ways: Ways,
+    names: Interner,
+}
+
+impl WaysBuilder {
+    fn new() -> Self {
+        Self {
+            ways: Ways::default(),
+            names: Interner::new(),
+        }
+    }
+
+    fn push(&mut self, s: StreetWay) {
+        let end = |n: usize| u32::try_from(n).expect("fewer than 2^32 street points and names");
+        let w = &mut self.ways;
+        w.ids.push(s.id);
+        w.class.push(s.class);
+        w.nnames.push(s.nnames as u32);
+        w.name_ids
+            .extend(s.names.iter().map(|n| self.names.intern(n)));
+        w.name_end.push(end(w.name_ids.len()));
+        w.refs.extend(s.refs);
+        w.coords.extend(s.coords);
+        w.point_end.push(end(w.coords.len()));
+    }
+
+    /// The ways, put in ID order if they did not come in it (from an unsorted file).
+    fn finish(self) -> Ways {
+        let ways = Ways {
+            names: self.names.names,
+            ..self.ways
+        };
+        if ways.ids.is_sorted() {
+            return ways;
+        }
+        let mut order: Vec<usize> = (0..ways.len()).collect();
+        order.sort_unstable_by_key(|&w| ways.ids[w]);
+        order.into_iter().map(|w| ways.get(w)).collect()
+    }
+}
+
 /// `highway` values of streets, roughly by importance; anything else is `HIGHWAYS.len()`.
 pub const HIGHWAYS: &[&str] = &[
     "motorway",
@@ -204,10 +207,20 @@ pub fn highway_class(v: &str) -> u8 {
         .unwrap_or(HIGHWAYS.len()) as u8
 }
 
+/// What a PBF has for the merge, by subdivision.
 pub struct OsmAddresses {
-    pub raws: Vec<Raw>,
-    pub ranges: Vec<Range>,
+    /// Every street way.
     pub streets: Ways,
+    /// The address points, on disk.
+    pub points: Points,
+    /// The interpolation ranges, by their first vertex.
+    pub ranges: Vec<Vec<Range>>,
+    /// Indexes in `streets` of those whose bounds touch the subdivision's, which are grown by
+    /// a margin, in order.
+    pub owned: Vec<Vec<u32>>,
+    /// Ranges in all, and those in no subdivision.
+    pub all_ranges: usize,
+    pub ranges_outside: usize,
 }
 
 /// Highway values that are not streets an address can be on.
@@ -244,6 +257,7 @@ fn get<'a>(tags: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
 }
 
 /// An `addr:*` tag set on a node or way.
+#[derive(Serialize, Deserialize)]
 struct Tagged {
     numbers: String,
     street: String,
@@ -271,50 +285,174 @@ fn tagged(tags: &[(&str, &str)]) -> Option<Tagged> {
     })
 }
 
+/// An address record on its way to its subdivision, its strings in one allocation. Ordered by
+/// place, then by its strings.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Point {
+    p: P,
+    /// Where the number, street, unit and city end in `text`; the postcode is the rest.
+    ends: [u32; 4],
+    text: Box<str>,
+}
+
+impl Point {
+    fn new(number: &str, t: &Tagged, p: P) -> Self {
+        let fields = [number, &t.street, &t.unit, &t.city, &t.postcode];
+        let mut ends = [0; 4];
+        let mut at = 0;
+        for (end, f) in ends.iter_mut().zip(fields) {
+            at += f.len() as u32;
+            *end = at;
+        }
+        Self {
+            p,
+            ends,
+            text: fields.concat().into(),
+        }
+    }
+
+    fn fields(&self) -> [&str; 5] {
+        let [a, b, c, d] = self.ends.map(|e| e as usize);
+        let t = &self.text;
+        [&t[..a], &t[a..b], &t[b..c], &t[c..d], &t[d..]]
+    }
+
+    pub fn raw(&self) -> Raw<'_> {
+        let [number, street, unit, city, postcode] = self.fields();
+        Raw {
+            src: Src::Osm,
+            number,
+            street,
+            unit,
+            city,
+            postcode,
+            p: self.p,
+        }
+    }
+}
+
 /// One record per number of a list like "12;14".
-fn push_raws(t: Tagged, p: P, out: &mut Vec<Raw>) {
+fn push_points(t: &Tagged, p: P, out: &mut Vec<Point>) {
     let parts = t
         .numbers
         .split([';', ','])
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    for n in parts {
-        out.push(Raw {
-            src: Src::Osm,
-            number: n.to_owned(),
-            street: t.street.clone(),
-            unit: t.unit.clone(),
-            city: t.city.clone(),
-            postcode: t.postcode.clone(),
-            p,
-        });
+    out.extend(parts.map(|n| Point::new(n, t, p)));
+}
+
+/// Points of one subdivision kept back until there are enough for a chunk.
+const POINTS_CHUNK: usize = 1 << 14;
+
+/// Address points on disk, split by the first polygon that contains each.
+pub struct Points {
+    file: SpillFile,
+    parts: Vec<Mutex<Part>>,
+    pub count: AtomicU64,
+    /// In no subdivision's boundary (other countries, open water).
+    pub outside: AtomicU64,
+}
+
+#[derive(Default)]
+struct Part {
+    waiting: Vec<Point>,
+    chunks: Vec<Chunk>,
+}
+
+impl Points {
+    fn create(path: PathBuf, parts: usize) -> Result<Self> {
+        Ok(Self {
+            file: SpillFile::create(&path)?,
+            parts: (0..parts).map(|_| Mutex::default()).collect(),
+            count: AtomicU64::new(0),
+            outside: AtomicU64::new(0),
+        })
+    }
+
+    fn add(&self, polys: &[Poly], points: Vec<Point>) -> Result<()> {
+        self.count.fetch_add(points.len() as u64, Relaxed);
+        for pt in points {
+            let Some(i) = owner(polys, pt.p) else {
+                self.outside.fetch_add(1, Relaxed);
+                continue;
+            };
+            let full = {
+                let mut part = self.parts[i].lock().unwrap();
+                part.waiting.push(pt);
+                match part.waiting.len() {
+                    POINTS_CHUNK => std::mem::take(&mut part.waiting),
+                    _ => continue,
+                }
+            };
+            let chunk = self.file.add(&full)?;
+            self.parts[i].lock().unwrap().chunks.push(chunk);
+        }
+        Ok(())
+    }
+
+    /// Writes what is still waiting. Nothing may be read before.
+    fn flush(&self) -> Result<()> {
+        self.parts.par_iter().try_for_each(|part| {
+            let mut part = part.lock().unwrap();
+            let rest = std::mem::take(&mut part.waiting);
+            let chunk = self.file.add(&rest)?;
+            part.chunks.push(chunk);
+            Ok(())
+        })
+    }
+
+    /// The points of a subdivision. Blocks arrive in any order: sorted on everything, so the
+    /// merge is the same every run.
+    pub fn load(&self, part: usize) -> Result<Vec<Point>> {
+        let part = self.parts[part].lock().unwrap();
+        let read: Vec<Vec<Point>> = part
+            .chunks
+            .par_iter()
+            .map(|c| self.file.get(c))
+            .collect::<Result<_>>()?;
+        let mut all: Vec<Point> = read.into_iter().flatten().collect();
+        all.par_sort_unstable_by(|a, b| (a.p, a.fields()).cmp(&(b.p, b.fields())));
+        Ok(all)
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.file.bytes()
     }
 }
 
+/// The first of `polys` that contains `p`.
+fn owner(polys: &[Poly], p: P) -> Option<usize> {
+    polys.iter().position(|poly| poly.contains(p))
+}
+
+/// An interpolation line; its street if it names one.
+#[derive(Serialize, Deserialize)]
 struct Interp {
-    id: i64,
-    refs: Vec<i64>,
     step: Option<u32>,
     parity: Option<u32>,
     street: Option<String>,
 }
 
-#[derive(Default)]
-struct WayBlock {
-    streets: Vec<StreetWay>,
-    addr_ways: Vec<(Vec<i64>, Tagged)>,
-    interps: Vec<Interp>,
+/// A way that is a street, has an address or is an interpolation line, on disk until its
+/// nodes are located. A street may be one of the others too.
+#[derive(Serialize, Deserialize)]
+struct WayRec {
+    id: i64,
+    /// How many node references it has; they are kept apart.
+    refs: usize,
+    /// Its names, how many of them are not refs, and its class.
+    street: Option<(Vec<String>, usize, u8)>,
+    interp: Option<Interp>,
+    address: Option<Tagged>,
 }
 
-#[derive(Default)]
-struct NodeBlock {
-    raws: Vec<Raw>,
-    /// Numbered nodes on interpolation ways: `(id, number, addr:street)`.
-    endpoints: Vec<(i64, String, String)>,
-}
+/// Numbered nodes on interpolation ways: ID → number and `addr:street`.
+type Endpoints = HashMap<i64, (String, String)>;
 
-/// `addresses`: also collect addressed ways and interpolation lines, not only streets.
-fn ways_block(block: &PrimitiveBlock, out: &mut WayBlock, addresses: bool) {
+/// The ways of a block that matter, and the node references of all of them. `addresses`: also
+/// addressed ways and interpolation lines, not only streets.
+fn ways_block(block: &PrimitiveBlock, addresses: bool) -> (Vec<WayRec>, Vec<i64>) {
+    let (mut out, mut refs) = (Vec::new(), Vec::new());
     let mut tags = Vec::new();
     for el in block.elements() {
         let Element::Way(w) = el else {
@@ -322,6 +460,13 @@ fn ways_block(block: &PrimitiveBlock, out: &mut WayBlock, addresses: bool) {
         };
         tags.clear();
         tags.extend(w.tags());
+        let mut rec = WayRec {
+            id: w.id(),
+            refs: 0,
+            street: None,
+            interp: None,
+            address: None,
+        };
         if let Some(h) = get(&tags, "highway")
             && !NOT_STREETS.contains(&h)
         {
@@ -338,50 +483,49 @@ fn ways_block(block: &PrimitiveBlock, out: &mut WayBlock, addresses: bool) {
             let nnames = names.len();
             names.extend(split(&mut get(&tags, "ref").into_iter()));
             if !names.is_empty() {
-                out.streets.push(StreetWay {
-                    id: w.id(),
-                    names,
-                    nnames,
-                    class: highway_class(h),
-                    refs: w.refs().collect(),
-                    coords: Vec::new(),
-                });
+                rec.street = Some((names, nnames, highway_class(h)));
             }
         }
-        if !addresses {
-            continue;
+        if addresses {
+            if let Some(kind) = get(&tags, "addr:interpolation") {
+                let (step, parity) = match kind {
+                    "odd" => (Some(2), Some(1)),
+                    "even" => (Some(2), Some(0)),
+                    "all" => (Some(1), None),
+                    n => (n.parse().ok().filter(|&s| s > 0), None),
+                };
+                rec.interp = Some(Interp {
+                    step,
+                    parity,
+                    street: get(&tags, "addr:street").map(str::to_owned),
+                });
+            } else {
+                rec.address = tagged(&tags);
+            }
         }
-        if let Some(kind) = get(&tags, "addr:interpolation") {
-            let (step, parity) = match kind {
-                "odd" => (Some(2), Some(1)),
-                "even" => (Some(2), Some(0)),
-                "all" => (Some(1), None),
-                n => (n.parse().ok().filter(|&s| s > 0), None),
-            };
-            out.interps.push(Interp {
-                id: w.id(),
-                refs: w.refs().collect(),
-                step,
-                parity,
-                street: get(&tags, "addr:street").map(str::to_owned),
-            });
-        } else if let Some(t) = tagged(&tags) {
-            out.addr_ways.push((w.refs().collect(), t));
+        if rec.street.is_some() || rec.interp.is_some() || rec.address.is_some() {
+            let start = refs.len();
+            refs.extend(w.refs());
+            rec.refs = refs.len() - start;
+            out.push(rec);
         }
     }
+    (out, refs)
 }
 
+/// Hands every node of a block to `node`. With `addresses`, returns its address points, and
+/// its numbered nodes among `endpoints`.
 fn nodes_block(
     block: &PrimitiveBlock,
-    out: &mut NodeBlock,
-    locs: &RankedLocations,
+    node: &dyn Fn(i64, P),
     endpoints: &HashSet<i64>,
     addresses: bool,
-) {
+) -> (Vec<Point>, Endpoints) {
+    let (mut points, mut numbered) = (Vec::new(), Endpoints::new());
     let mut tags = Vec::new();
-    let visit = |out: &mut NodeBlock, id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
+    let mut visit = |id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
         let p = geom::project_e7(lat, lon);
-        locs.set(id, p);
+        node(id, p);
         if tags.is_empty() || !addresses {
             return;
         }
@@ -389,10 +533,10 @@ fn nodes_block(
             && let Some(n) = get(tags, "addr:housenumber")
         {
             let street = get(tags, "addr:street").unwrap_or_default();
-            out.endpoints.push((id, n.to_owned(), street.to_owned()));
+            numbered.insert(id, (n.to_owned(), street.to_owned()));
         }
         if let Some(t) = tagged(tags) {
-            push_raws(t, p, &mut out.raws);
+            push_points(&t, p, &mut points);
         }
     };
     for el in block.elements() {
@@ -400,212 +544,183 @@ fn nodes_block(
         match el {
             Element::DenseNode(n) => {
                 tags.extend(n.tags());
-                visit(out, n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
+                visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
             }
             Element::Node(n) => {
                 tags.extend(n.tags());
-                visit(out, n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
+                visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
             }
             _ => {}
         }
     }
+    (points, numbered)
 }
 
-/// What [`split_indexed`] did with the points, ranges and streets.
-pub struct SplitStats {
-    pub points: u64,
-    pub ranges: u64,
-    pub streets: u64,
-    /// In no subdivision's boundary (other countries, open water).
-    pub points_outside: u64,
-    pub ranges_outside: u64,
-}
+/// The path of a spill file by its name.
+type Paths<'a> = &'a dyn Fn(&str) -> PathBuf;
 
-/// Splits `all` by `polys`: each address point and interpolation range (by its first
-/// vertex) goes to the first polygon that contains it, and each street to every polygon
-/// whose bounds, grown by `margin_deg`, its bounds touch. The streets stay in one list
-/// (returned): each part gets the indexes of its streets instead, in order.
-pub fn split_indexed(
-    all: OsmAddresses,
-    polys: &[Poly],
-    margin_deg: f64,
-) -> (Vec<OsmAddresses>, Vec<Vec<u32>>, Ways, SplitStats) {
-    let owner = |p: P| polys.iter().position(|poly| poly.contains(p));
-    let point_owner: Vec<Option<usize>> = all.raws.par_iter().map(|r| owner(r.p)).collect();
-    let range_owner: Vec<Option<usize>> = all
-        .ranges
+/// Reads the streets and the addresses, split by `polys`: each address point and interpolation
+/// range goes to the first that contains it, each street to every one whose bounds, grown by
+/// `margin_deg`, its own touch.
+pub fn read(pbf: &Pbf, polys: &[Poly], margin_deg: f64, path: Paths) -> Result<OsmAddresses> {
+    let points = Points::create(path("address-points"), polys.len())?;
+    let (streets, all) = read_with(pbf, path, Some((polys, &points)))?;
+    crate::release_memory();
+    points.flush()?;
+
+    let owners: Vec<Option<usize>> = all
         .par_iter()
-        .map(|r| r.line.first().and_then(|&p| owner(p)))
+        .map(|r| r.line.first().and_then(|&p| owner(polys, p)))
         .collect();
-    let bounds: Vec<BBox> = polys.iter().map(|p| p.bbox(margin_deg)).collect();
-    let street_owners: Vec<Vec<usize>> = (0..all.streets.len())
+    let mut ranges: Vec<Vec<Range>> = polys.iter().map(|_| Vec::new()).collect();
+    let (all_ranges, mut ranges_outside) = (all.len(), 0);
+    for (r, o) in all.into_iter().zip(owners) {
+        match o {
+            Some(i) => ranges[i].push(r),
+            None => ranges_outside += 1,
+        }
+    }
+
+    let bounds: Vec<[i64; 4]> = (0..streets.len())
         .into_par_iter()
         .map(|w| {
-            let b = BBox::of(all.streets.at(w).coords.iter().copied());
-            let rect = [b.min[0], b.min[1], b.max[0], b.max[1]].map(i64::from);
-            (0..polys.len())
-                .filter(|&i| geom::bbox_overlaps(&bounds[i], &rect))
+            let b = BBox::of(streets.at(w).coords.iter().copied());
+            [b.min[0], b.min[1], b.max[0], b.max[1]].map(i64::from)
+        })
+        .collect();
+    let owned = polys
+        .par_iter()
+        .map(|poly| {
+            let area = poly.bbox(margin_deg);
+            (0..streets.len() as u32)
+                .filter(|&w| geom::bbox_overlaps(&area, &bounds[w as usize]))
                 .collect()
         })
         .collect();
-
-    let mut parts: Vec<OsmAddresses> = polys
-        .iter()
-        .map(|_| OsmAddresses {
-            raws: Vec::new(),
-            ranges: Vec::new(),
-            streets: Ways::default(),
-        })
-        .collect();
-    let mut stats = SplitStats {
-        points: all.raws.len() as u64,
-        ranges: all.ranges.len() as u64,
-        streets: all.streets.len() as u64,
-        points_outside: 0,
-        ranges_outside: 0,
-    };
-    for (r, o) in all.raws.into_iter().zip(point_owner) {
-        match o {
-            Some(i) => parts[i].raws.push(r),
-            None => stats.points_outside += 1,
-        }
-    }
-    for (r, o) in all.ranges.into_iter().zip(range_owner) {
-        match o {
-            Some(i) => parts[i].ranges.push(r),
-            None => stats.ranges_outside += 1,
-        }
-    }
-    let mut owned: Vec<Vec<u32>> = vec![Vec::new(); polys.len()];
-    for (s, owners) in street_owners.iter().enumerate() {
-        for &i in owners {
-            owned[i].push(s as u32);
-        }
-    }
-    (parts, owned, all.streets, stats)
-}
-
-pub fn read(pbf: &Pbf) -> Result<OsmAddresses> {
-    read_with(pbf, true)
+    Ok(OsmAddresses {
+        streets,
+        points,
+        ranges,
+        owned,
+        all_ranges,
+        ranges_outside,
+    })
 }
 
 /// Only the street ways, with their coordinates: for `build --addresses none`, which merges
 /// no addresses, and `omp-builder streets`.
-pub fn read_streets(pbf: &Pbf) -> Result<Ways> {
-    Ok(read_with(pbf, false)?.streets)
+pub fn read_streets(pbf: &Pbf, path: Paths) -> Result<Ways> {
+    Ok(read_with(pbf, path, None)?.0)
 }
 
-fn read_with(pbf: &Pbf, addresses: bool) -> Result<OsmAddresses> {
-    let mut streets = Vec::new();
-    let mut addr_ways = Vec::new();
-    let mut interps = Vec::new();
-    for mut b in pbf.pass(
+/// The streets, and with `addresses`, the interpolation ranges; address points are added to
+/// the [`Points`].
+fn read_with(
+    pbf: &Pbf,
+    path: Paths,
+    addresses: Option<(&[Poly], &Points)>,
+) -> Result<(Ways, Vec<Range>)> {
+    let ways = locate::Ways::create(path)?;
+    let endpoint_ids = Mutex::new(HashSet::new());
+    pbf.pass(
         "address ways",
         Kinds::WAYS,
-        WayBlock::default,
-        |block, out| {
-            ways_block(block, out, addresses);
-            Ok(())
-        },
-    )? {
-        streets.append(&mut b.streets);
-        addr_ways.append(&mut b.addr_ways);
-        interps.append(&mut b.interps);
-    }
-    streets.sort_unstable_by_key(|s| s.id);
-
-    let needed = NodeSet::new();
-    let all_refs = streets
-        .iter()
-        .flat_map(|s| &s.refs)
-        .chain(addr_ways.iter().flat_map(|(r, _)| r))
-        .chain(interps.iter().flat_map(|i| &i.refs));
-    for &id in all_refs {
-        needed.insert(id)?;
-    }
-    let endpoint_ids: HashSet<i64> = interps.iter().flat_map(|i| i.refs.clone()).collect();
-
-    let locs = RankedLocations::new(needed);
-    let mut raws = Vec::new();
-    let mut endpoints: HashMap<i64, (String, String)> = HashMap::new();
-    for mut b in pbf.pass(
-        "address nodes",
-        Kinds::NODES,
-        NodeBlock::default,
-        |block, out| {
-            nodes_block(block, out, &locs, &endpoint_ids, addresses);
-            Ok(())
-        },
-    )? {
-        raws.append(&mut b.raws);
-        endpoints.extend(b.endpoints.into_iter().map(|(id, n, s)| (id, (n, s))));
-    }
-
-    for s in &mut streets {
-        let refs = std::mem::take(&mut s.refs);
-        for id in refs {
-            if let Some(p) = locs.get(id) {
-                s.refs.push(id);
-                s.coords.push(p);
+        || (),
+        |block, ()| {
+            let (recs, refs) = ways_block(block, addresses.is_some());
+            let mut at = 0;
+            for rec in &recs {
+                if rec.interp.is_some() {
+                    let ids = &refs[at..at + rec.refs];
+                    endpoint_ids.lock().unwrap().extend(ids);
+                }
+                at += rec.refs;
             }
+            ways.add(recs.first().map_or(0, |r| r.id), &recs, &refs)
+        },
+    )?;
+    let endpoint_ids = endpoint_ids.into_inner().unwrap();
+
+    let endpoints = Mutex::new(Endpoints::new());
+    let ways = ways.locate(pbf, |block, node| {
+        let (found, numbered) = nodes_block(block, node, &endpoint_ids, addresses.is_some());
+        if !numbered.is_empty() {
+            endpoints.lock().unwrap().extend(numbered);
         }
-    }
-    streets.retain(|s| s.coords.len() >= 2);
+        match addresses {
+            Some((polys, points)) => points.add(polys, found),
+            None => Ok(()),
+        }
+    })?;
+    drop(endpoint_ids);
+    let endpoints = endpoints.into_inner().unwrap();
+    crate::release_memory();
 
-    for (refs, t) in addr_ways {
-        let coords: Vec<P> = refs.iter().filter_map(|&id| locs.get(id)).collect();
-        let p = match geom::closed_way_ring(&coords, true) {
-            Some(ring) => geom::centroid(&[ring]),
-            None if !coords.is_empty() => coords[coords.len() / 2],
-            None => continue,
-        };
-        push_raws(t, p, &mut raws);
-    }
-
-    interps.sort_unstable_by_key(|i| i.id);
-    let mut ranges = Vec::new();
-    for i in interps {
-        interpolate(&i, &locs, &endpoints, &mut ranges);
-    }
-    // Blocks arrive in any order: sort on everything, so the merge is the same every run.
-    raws.sort_unstable_by(|a, b| {
-        (a.p, &a.number, &a.street, &a.unit, &a.city, &a.postcode).cmp(&(
-            b.p,
-            &b.number,
-            &b.street,
-            &b.unit,
-            &b.city,
-            &b.postcode,
-        ))
-    });
-    Ok(OsmAddresses {
-        raws,
-        ranges,
-        streets: Ways::new(streets),
-    })
+    let mut streets = WaysBuilder::new();
+    let mut ranges: Vec<(i64, Vec<Range>)> = Vec::new();
+    ways.in_order(
+        |recs, nodes| {
+            let (mut streets, mut ranges, mut found) = (Vec::new(), Vec::new(), Vec::new());
+            let mut at = 0;
+            for rec in recs {
+                let nodes = &nodes[at..at + rec.refs];
+                at += rec.refs;
+                if let Some(i) = &rec.interp {
+                    ranges.push((rec.id, interpolate(i, nodes, &endpoints)));
+                }
+                let (refs, coords): (Vec<i64>, Vec<P>) =
+                    nodes.iter().filter_map(|&(id, p)| Some((id, p?))).collect();
+                if let Some(t) = &rec.address
+                    && !coords.is_empty()
+                {
+                    let p = match geom::closed_way_ring(&coords, true) {
+                        Some(ring) => geom::centroid(&[ring]),
+                        None => coords[coords.len() / 2],
+                    };
+                    push_points(t, p, &mut found);
+                }
+                if let Some((names, nnames, class)) = rec.street
+                    && coords.len() >= 2
+                {
+                    streets.push(StreetWay {
+                        id: rec.id,
+                        names,
+                        nnames,
+                        class,
+                        refs,
+                        coords,
+                    });
+                }
+            }
+            if let Some((polys, points)) = addresses {
+                points.add(polys, found)?;
+            }
+            Ok((streets, ranges))
+        },
+        |(found, mut lines)| {
+            for s in found {
+                streets.push(s);
+            }
+            ranges.append(&mut lines);
+            Ok(())
+        },
+    )?;
+    ranges.sort_unstable_by_key(|r| r.0);
+    let ranges = ranges.into_iter().flat_map(|r| r.1).collect();
+    Ok((streets.finish(), ranges))
 }
 
 /// One range per pair of consecutive numbered nodes of an `addr:interpolation` way. The
 /// numbered nodes themselves are already address points.
-fn interpolate(
-    i: &Interp,
-    locs: &RankedLocations,
-    endpoints: &HashMap<i64, (String, String)>,
-    out: &mut Vec<Range>,
-) {
-    let Some(coords) = i
-        .refs
-        .iter()
-        .map(|&id| locs.get(id))
-        .collect::<Option<Vec<P>>>()
-    else {
-        return;
+fn interpolate(i: &Interp, nodes: &[locate::Node], endpoints: &Endpoints) -> Vec<Range> {
+    let mut out = Vec::new();
+    let Some(coords) = nodes.iter().map(|n| n.1).collect::<Option<Vec<P>>>() else {
+        return out;
     };
-    let numbered: Vec<(usize, &String, &String)> = i
-        .refs
+    let numbered: Vec<(usize, &String, &String)> = nodes
         .iter()
         .enumerate()
-        .filter_map(|(k, id)| endpoints.get(id).map(|(n, s)| (k, n, s)))
+        .filter_map(|(k, (id, _))| endpoints.get(id).map(|(n, s)| (k, n, s)))
         .collect();
     for pair in numbered.windows(2) {
         let (ka, na, sa) = pair[0];
@@ -639,5 +754,103 @@ fn interpolate(
             line: coords[ka..=kb].to_vec(),
         };
         out.push(range);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(w: i32) -> Poly {
+        let (e, name) = (w + 1, w);
+        Poly::parse(&format!(
+            "{name}\n1\n{w} 40\n{e} 40\n{e} 41\n{w} 41\nEND\nEND\n"
+        ))
+        .unwrap()
+    }
+
+    fn tags(numbers: &str, street: &str) -> Tagged {
+        Tagged {
+            numbers: numbers.into(),
+            street: street.into(),
+            unit: String::new(),
+            city: "Élan".into(),
+            postcode: "45201".into(),
+        }
+    }
+
+    #[test]
+    fn points_are_split_and_sorted() {
+        let polys = [square(-80), square(-79)];
+        let mut points = Vec::new();
+        let n = 3 * POINTS_CHUNK;
+        for i in 0..n {
+            let p = geom::project(40.5, -79.9 + (i * 7919 % n) as f64 * 1e-6);
+            push_points(&tags("12; 14,", "Rue É"), p, &mut points);
+        }
+        push_points(&tags("3", "A"), geom::project(40.5, -78.5), &mut points);
+        push_points(&tags("3", "A"), geom::project(10.0, -78.5), &mut points);
+        let dir = tempfile::tempdir().unwrap();
+        let split = Points::create(dir.path().join("points"), polys.len()).unwrap();
+        points
+            .par_chunks(1000)
+            .for_each(|c| split.add(&polys, c.to_vec()).unwrap());
+        split.flush().unwrap();
+        assert_eq!(split.count.load(Relaxed), 2 * n as u64 + 2);
+        assert_eq!(split.outside.load(Relaxed), 1);
+        assert_eq!(split.load(1).unwrap().len(), 1);
+        let first = split.load(0).unwrap();
+        assert_eq!(first.len(), 2 * n);
+        for (k, pair) in first.chunks(2).enumerate() {
+            assert!(k == 0 || pair[0].p >= first[2 * k - 1].p);
+            let [a, b] = [pair[0].raw(), pair[1].raw()];
+            assert_eq!((a.number, b.number, a.p == b.p), ("12", "14", true));
+            assert_eq!((a.street, a.unit, a.city), ("Rue É", "", "Élan"));
+            assert_eq!(a.postcode, "45201");
+        }
+    }
+
+    #[test]
+    fn ways_are_put_in_order() {
+        let way = |id: i64| StreetWay {
+            id,
+            names: vec![format!("Street {id}"), "Main".into()],
+            nnames: 1,
+            class: 3,
+            refs: vec![id, id + 1],
+            coords: vec![[id as u32, 0], [id as u32, 1]],
+        };
+        let sorted: Ways = [2, 5, 9].map(way).into_iter().collect();
+        let unsorted: Ways = [9, 2, 5].map(way).into_iter().collect();
+        for w in 0..3 {
+            let (a, b) = (sorted.at(w), unsorted.at(w));
+            assert_eq!((a.id, a.names, a.refs), (b.id, b.names, b.refs));
+            assert_eq!(a.coords, b.coords);
+            assert_eq!(unsorted.get(w).names[0], format!("Street {}", a.id));
+        }
+    }
+
+    #[test]
+    fn interpolation_ranges() {
+        let line = |step, parity| Interp {
+            step,
+            parity,
+            street: None,
+        };
+        let nodes: Vec<locate::Node> = (1..=4).map(|i| (i, Some([i as u32, 0]))).collect();
+        let ends: Endpoints = [(1, "2"), (3, "10"), (4, "13")]
+            .map(|(id, n)| (id, (n.to_owned(), "Main".to_owned())))
+            .into();
+        // 10 to 13 is no run of even numbers.
+        let got = interpolate(&line(Some(2), Some(0)), &nodes, &ends);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].from, got[0].to, got[0].parity), (2, 10, b'E'));
+        assert_eq!((got[0].line.len(), &*got[0].street), (3, "Main"));
+        assert_eq!(interpolate(&line(Some(1), None), &nodes, &ends).len(), 2);
+        // A line with a node missing is left out.
+        let mut cut = nodes;
+        cut[1].1 = None;
+        assert!(interpolate(&line(Some(2), Some(0)), &cut, &ends).is_empty());
     }
 }
