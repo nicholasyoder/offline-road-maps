@@ -20,6 +20,7 @@
 mod tests;
 
 use std::io;
+use std::ops::Range;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
@@ -57,7 +58,8 @@ const SEGMENT_BATCH: usize = 1 << 20;
 pub struct Params {
     /// Nodes per `RCHE` block.
     pub block_nodes: u32,
-    /// The top of the hierarchy, stored first: about this many MiB of `RCHE`.
+    /// The top of the hierarchy, stored first: about this many MiB of `RCHE`'s blocks before
+    /// compression.
     pub top_mib: f64,
 }
 
@@ -65,7 +67,7 @@ impl Default for Params {
     fn default() -> Self {
         Params {
             block_nodes: 32,
-            top_mib: 32.0,
+            top_mib: 20.0,
         }
     }
 }
@@ -365,12 +367,9 @@ fn order_with_top(coords: &[P], small: &[bool], h: &Ch, p: &Params) -> Order {
         let bytes: u64 = (0..blocks)
             .into_par_iter()
             .map(|b| {
-                let (mut out, mut seg) = (Vec::new(), 0u32);
                 let first = b * p.block_nodes;
-                for new in first..(first + p.block_nodes).min(n) {
-                    encode_node(small, h, &o, new, &mut seg, &mut out);
-                }
-                out.len() as u64
+                let nodes = first..(first + p.block_nodes).min(n);
+                NodeColumns::block(small, h, &o, nodes).len() as u64
             })
             .sum();
         let ratio = budget / bytes.max(1) as f64;
@@ -388,34 +387,117 @@ fn ch_flags(f: u8) -> u8 {
     f & AVOID | if f & ch::SHORTCUT != 0 { SHORTCUT } else { 0 }
 }
 
-/// One node's `RCHE` record. Each edge carries its middle node (a shortcut's, as a delta
-/// from the node) or its segment direction (a base edge's, as a delta from the block's
-/// previous one, `seg`), so unpacking reads only the middle nodes. The base edges of `h`
-/// have their segment direction as `mid` ([`name_segments`]).
-fn encode_node(small: &[bool], h: &Ch, o: &Order, new: u32, seg: &mut u32, out: &mut Vec<u8>) {
-    let v = o.order[new as usize];
-    let lists = [h.up.at(v), h.down.at(v)];
-    put(
-        out,
-        (lists[0].len() as u64) << 1 | u64::from(small[v as usize]),
-    );
-    put(out, lists[1].len() as u64);
-    for list in lists {
-        let mut edges: Vec<(u32, &ch::ChEdge)> =
-            list.iter().map(|e| (o.id[e.other as usize], e)).collect();
-        edges.sort_unstable_by_key(|(t, e)| (*t, e.weight, e.flags));
+/// A block of `RCHE` being filled: its columns, in order (`docs/format.md`).
+#[derive(Default)]
+struct NodeColumns {
+    heads: Vec<u8>,
+    twins: Vec<u8>,
+    differences: Vec<u8>,
+    targets: Vec<u8>,
+    kinds: Vec<u8>,
+    weights: Vec<u8>,
+    middles: Vec<u8>,
+    segments: Vec<u8>,
+    /// The last segment direction stored.
+    seg: u32,
+}
+
+impl NodeColumns {
+    /// The block of the nodes `new`.
+    fn block(small: &[bool], h: &Ch, o: &Order, new: Range<u32>) -> Vec<u8> {
+        let mut c = NodeColumns::default();
+        for v in new {
+            c.node(small, h, o, v);
+        }
+        [
+            c.heads,
+            c.twins,
+            c.differences,
+            c.targets,
+            c.kinds,
+            c.weights,
+            c.middles,
+            c.segments,
+        ]
+        .concat()
+    }
+
+    /// Adds node `new`. Each edge carries its middle node (a shortcut's) or its segment
+    /// direction (a base edge's), so unpacking reads only the middle nodes. The base edges of
+    /// `h` have their segment direction as `mid` ([`name_segments`]).
+    fn node(&mut self, small: &[bool], h: &Ch, o: &Order, new: u32) {
+        let v = o.order[new as usize];
+        let [up, down] = [h.up.at(v), h.down.at(v)].map(|list| {
+            let mut edges: Vec<core::ChEdge> = list
+                .iter()
+                .map(|e| core::ChEdge {
+                    other: o.id[e.other as usize],
+                    weight: e.weight,
+                    flags: ch_flags(e.flags),
+                    mid: match e.flags & ch::SHORTCUT {
+                        0 => e.mid,
+                        _ => o.id[e.mid as usize],
+                    },
+                })
+                .collect();
+            edges.sort_by_key(|e| (e.other, e.weight, e.flags));
+            edges
+        });
+        let turned = up.len() == down.len() && up.iter().zip(&down).all(|(u, d)| u.turned() == *d);
+        put(
+            &mut self.heads,
+            (up.len() as u64) << 2
+                | if turned { core::TURNED } else { 0 }
+                | if small[v as usize] { core::SMALL } else { 0 },
+        );
         let mut prev = new;
-        for (t, e) in edges {
-            put(out, zigzag(t as i32 - prev as i32));
-            put(out, u64::from(e.weight) << 3 | u64::from(ch_flags(e.flags)));
-            prev = t;
-            match e.flags & ch::SHORTCUT {
-                0 => {
-                    put(out, zigzag(e.mid as i32 - *seg as i32));
-                    *seg = e.mid;
+        for e in &up {
+            self.edge(new, prev, e);
+            prev = e.other;
+        }
+        if turned {
+            return;
+        }
+        put(&mut self.heads, down.len() as u64);
+        let mut prev = new;
+        let mut left = &up[..];
+        for e in &down {
+            let twin = left.iter().position(|u| {
+                let t = u.turned();
+                (t.other, t.flags, t.mid) == (e.other, e.flags, e.mid)
+            });
+            match twin {
+                Some(i) => {
+                    let differs = left[i].weight != e.weight;
+                    put(&mut self.twins, (i as u64 + 1) << 1 | u64::from(differs));
+                    if differs {
+                        let d = e.weight.wrapping_sub(left[i].weight);
+                        put(&mut self.differences, zigzag(d as i32));
+                    }
+                    left = &left[i + 1..];
                 }
-                _ => put(out, zigzag(o.id[e.mid as usize] as i32 - new as i32)),
+                None => {
+                    put(&mut self.twins, 0);
+                    self.edge(new, prev, e);
+                }
             }
+            prev = e.other;
+        }
+    }
+
+    /// An edge of node `new` stored in full, after one to `prev` in the same list.
+    fn edge(&mut self, new: u32, prev: u32, e: &core::ChEdge) {
+        put(&mut self.targets, zigzag(e.other as i32 - prev as i32));
+        let bytes = (32 - e.weight.leading_zeros()).div_ceil(8) as usize;
+        self.kinds.push((bytes as u8) << 3 | e.flags);
+        self.weights
+            .extend_from_slice(&e.weight.to_le_bytes()[..bytes]);
+        match e.flags & SHORTCUT {
+            0 => {
+                put(&mut self.segments, zigzag(e.mid as i32 - self.seg as i32));
+                self.seg = e.mid;
+            }
+            _ => put(&mut self.middles, zigzag(e.mid as i32 - new as i32)),
         }
     }
 }
@@ -451,11 +533,8 @@ fn hierarchy<'a>(
         let blocks: Vec<(u32, Vec<u8>)> = starts
             .par_iter()
             .map(|&first| {
-                let (mut out, mut seg) = (Vec::new(), 0u32);
-                for new in first..(first + block_nodes).min(n) {
-                    encode_node(small, h, o, new, &mut seg, &mut out);
-                }
-                (first / block_nodes, out)
+                let nodes = first..(first + block_nodes).min(n);
+                (first / block_nodes, NodeColumns::block(small, h, o, nodes))
             })
             .collect();
         w.push(&blocks)?;

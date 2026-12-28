@@ -39,6 +39,7 @@ pub fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 /// Reads varints and raw bytes from a borrowed buffer.
+#[derive(Clone, Copy)]
 pub struct Reader<'a> {
     pub b: &'a [u8],
     pub i: usize,
@@ -88,6 +89,23 @@ impl<'a> Reader<'a> {
         Ok(n as usize)
     }
 
+    /// A reader of the next `n` varints alone, which this one then is past: a column whose
+    /// length in bytes is not stored.
+    pub fn column(&mut self, n: usize) -> io::Result<Self> {
+        let rest = &self.b[self.i..];
+        let mut left = n;
+        let mut len = 0;
+        while left > 0 {
+            // A varint ends with the byte below 0x80, so `left` bytes hold at most `left`.
+            let step = rest
+                .get(len..len + left)
+                .ok_or_else(|| invalid("truncated column"))?;
+            len += left;
+            left -= step.iter().filter(|&&b| b < 0x80).count();
+        }
+        Ok(Self::new(self.bytes(len)?))
+    }
+
     pub fn at_end(&self) -> bool {
         self.i == self.b.len()
     }
@@ -110,6 +128,15 @@ mod tests {
             assert_eq!(r.varint().unwrap(), v);
         }
         assert!(r.at_end() && r.varint().is_err());
+        // As two columns.
+        let mut r = Reader::new(&out);
+        let (mut a, mut b) = (r.column(5).unwrap(), r.column(2).unwrap());
+        assert!(r.at_end() && r.column(1).is_err() && r.column(0).unwrap().at_end());
+        for (i, v) in vals.into_iter().enumerate() {
+            let c = if i < 5 { &mut a } else { &mut b };
+            assert_eq!(c.varint().unwrap(), v);
+        }
+        assert!(a.at_end() && b.at_end());
         for v in [0, -1, 1, i32::MIN, i32::MAX] {
             assert_eq!(unzigzag(zigzag(v)), v);
         }

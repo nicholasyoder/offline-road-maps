@@ -443,24 +443,26 @@ mod tests {
 
     use super::*;
     use crate::pack::{Info, Pack, Writer};
-    use crate::route::{Header, RCHE, RCPY, RGEO, RGRD, RHDR, RJCT, RNAM};
+    use crate::route::{Header, RCHE, RCPY, RGEO, RGRD, RHDR, RJCT, RNAM, TURNED};
     use crate::varint::{put, zigzag};
 
     /// Nodes 0 to 2 with the shortcut 0 → 2 through 1, whose half 0 → 1 is a shortcut
     /// through 1 again (1 → 1 weighs nothing): a damaged `RCHE` that never bottoms out.
     fn looping(dir: &std::path::Path) -> Routing {
         let mut block = Vec::new();
-        put(&mut block, 0); // node 0: no edges
+        // Node 0 has no edges, 1 two up and one down, 2 none.
+        for head in [TURNED, 2 << 2, 1, TURNED] {
+            put(&mut block, head);
+        }
+        // The down edge has no twin: `target`, `kind`, `weight` and `mid` of three edges.
         put(&mut block, 0);
-        put(&mut block, 2 << 1); // node 1: two up edges, one down
-        put(&mut block, 1);
-        for (delta, weight, flags, mid) in [(1, 5, 0, 0), (-1, 0, 0, 0), (-1, 5, SHORTCUT, 0)] {
-            put(&mut block, zigzag(delta));
-            put(&mut block, weight << 3 | u64::from(flags));
+        for target in [1, -1, -1] {
+            put(&mut block, zigzag(target));
+        }
+        block.extend([1 << 3, 0, 1 << 3 | SHORTCUT, 5, 5]);
+        for mid in [0, 0, 0] {
             put(&mut block, zigzag(mid));
         }
-        put(&mut block, 0); // node 2
-        put(&mut block, 0);
         let block = crate::zframe::block_compressor(3, &[])
             .unwrap()
             .compress(&block)

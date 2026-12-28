@@ -126,6 +126,17 @@ pub struct ChEdge {
     pub mid: u32,
 }
 
+impl ChEdge {
+    /// The same road or shortcut driven the other way, in the node's other list.
+    pub fn turned(&self) -> Self {
+        let reversed = u32::from(self.flags & SHORTCUT == 0);
+        ChEdge {
+            mid: self.mid ^ reversed,
+            ..*self
+        }
+    }
+}
+
 struct NodeRec {
     /// Its edges in the block's list: up edges `start..start + up`, then down edges to `end`.
     start: u32,
@@ -743,53 +754,129 @@ fn node_at(first: u32, delta: i32, nodes: u32) -> io::Result<u32> {
     }
 }
 
-/// An `RCHE` block of `n` nodes from `first`.
+/// Bits of the varint an `RCHE` node starts with, below its count of up edges: `small`, and
+/// that its down edges are its up edges turned round.
+pub const SMALL: u64 = 1;
+pub const TURNED: u64 = 2;
+
+/// An `RCHE` block of `n` nodes from `first`: columns, one after another, each as long as
+/// those before it say.
 pub fn decode_nodes(raw: &[u8], first: u32, n: u32, nodes: u32) -> io::Result<NodeBlock> {
     let mut r = Reader::new(raw);
-    let mut recs = Vec::with_capacity(n as usize);
-    let mut edges = Vec::new();
-    // Base edges' segment directions are deltas from the block's previous one.
-    let mut seg = 0u32;
-    for k in 0..n {
-        let v = first + k;
+    // How many edges the columns hold. Every up edge, and every down edge of a node that is
+    // not `TURNED`, takes a byte or more, so `raw` bounds both counts.
+    let mut heads = r;
+    let (mut ups, mut downs) = (0u64, 0u64);
+    let mut edge_count = 0u64;
+    for _ in 0..n {
         let head = r.varint()?;
-        let (up, down) = (head >> 1, r.varint()?);
-        if up + down > raw.len() as u64 {
+        let up = head >> 2;
+        let down = match head & TURNED {
+            0 => r.varint()?,
+            _ => up,
+        };
+        if up > raw.len() as u64 || down > raw.len() as u64 {
             return Err(invalid("RCHE edge count larger than the data"));
         }
-        let start = edges.len() as u32;
-        for count in [up, down] {
+        ups += up;
+        downs += if head & TURNED == 0 { down } else { 0 };
+        edge_count += up + down;
+    }
+    if ups + downs > raw.len() as u64 {
+        return Err(invalid("RCHE edge count larger than the data"));
+    }
+    let mut twins = r;
+    let (mut own, mut differ) = (ups as usize, 0);
+    for _ in 0..downs {
+        match r.varint()? {
+            0 => own += 1,
+            t => differ += (t & 1) as usize,
+        }
+    }
+    let mut differences = r.column(differ)?;
+    let mut targets = r.column(own)?;
+    let kinds = r.bytes(own)?;
+    let mut kinds_left = kinds.iter();
+    let mut weights = Reader::new(r.bytes(kinds.iter().map(|k| usize::from(k >> 3)).sum())?);
+    let shortcuts = kinds.iter().filter(|&k| k & SHORTCUT != 0).count();
+    let mut middles = r.column(shortcuts)?;
+    let mut segments = r.column(own - shortcuts)?;
+    if !r.at_end() {
+        return Err(invalid("RCHE block has trailing bytes"));
+    }
+
+    let mut recs = Vec::with_capacity(n as usize);
+    let mut edges: Vec<ChEdge> = Vec::with_capacity(edge_count as usize);
+    // Base edges' segment directions are deltas from the last one stored in the block.
+    let mut seg = 0u32;
+    let mut stored = |v: u32, prev: u32| -> io::Result<ChEdge> {
+        let other = node_at(prev, targets.zvarint()?, nodes)?;
+        let kind = kinds_left.next().ok_or_else(|| invalid("RCHE edges"))?;
+        let mut weight = [0; 4];
+        weight
+            .get_mut(..usize::from(kind >> 3))
+            .ok_or_else(|| invalid("RCHE weight"))?
+            .copy_from_slice(weights.bytes(usize::from(kind >> 3))?);
+        let flags = kind & 7;
+        let mid = match flags & SHORTCUT {
+            0 => {
+                seg = seg.wrapping_add(segments.zvarint()? as u32);
+                seg
+            }
+            _ => node_at(v, middles.zvarint()?, nodes)?,
+        };
+        Ok(ChEdge {
+            other,
+            weight: u32::from_le_bytes(weight),
+            flags,
+            mid,
+        })
+    };
+    for v in first..first + n {
+        let head = heads.varint()?;
+        let up = (head >> 2) as usize;
+        let start = edges.len();
+        let mut prev = v;
+        for _ in 0..up {
+            let e = stored(v, prev)?;
+            prev = e.other;
+            edges.push(e);
+        }
+        if head & TURNED != 0 {
+            for i in start..start + up {
+                edges.push(edges[i].turned());
+            }
+        } else {
             let mut prev = v;
-            for _ in 0..count {
-                let other = node_at(prev, r.zvarint()?, nodes)?;
-                let wf = r.varint()?;
-                let flags = (wf & 7) as u8;
-                let mid = match flags & SHORTCUT {
-                    0 => {
-                        seg = seg.wrapping_add(r.zvarint()? as u32);
-                        seg
+            // Up edges before this one have had their twins.
+            let mut next = start;
+            for _ in 0..heads.varint()? {
+                let e = match twins.varint()? {
+                    0 => stored(v, prev)?,
+                    t => {
+                        let twin = usize::try_from((t >> 1).wrapping_sub(1))
+                            .ok()
+                            .and_then(|skip| next.checked_add(skip))
+                            .filter(|&i| i < start + up)
+                            .ok_or_else(|| invalid("RCHE twin out of range"))?;
+                        next = twin + 1;
+                        let mut e = edges[twin].turned();
+                        if t & 1 != 0 {
+                            e.weight = e.weight.wrapping_add(differences.zvarint()? as u32);
+                        }
+                        e
                     }
-                    _ => node_at(v, r.zvarint()?, nodes)?,
                 };
-                edges.push(ChEdge {
-                    other,
-                    weight: u32::try_from(wf >> 3).map_err(|_| invalid("RCHE weight"))?,
-                    flags,
-                    mid,
-                });
-                prev = other;
+                prev = e.other;
+                edges.push(e);
             }
         }
         recs.push(NodeRec {
-            start,
+            start: start as u32,
             up: up as u32,
             end: edges.len() as u32,
-            small: head & 1 != 0,
+            small: head & SMALL != 0,
         });
-    }
-    // Padding before a chunk boundary follows the last block of a chunk.
-    if r.b[r.i..].iter().any(|&b| b != 0) {
-        return Err(invalid("RCHE block has trailing bytes"));
     }
     Ok(NodeBlock { nodes: recs, edges })
 }

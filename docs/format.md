@@ -320,7 +320,7 @@ The car routing sections (phase 3 step 3.3): a contraction hierarchy over the ca
 
 **The graph.** Its nodes are intersections, way ends and the ends at blocking barriers (the **plain** nodes), and one **copy** of a node per approach that a turn restriction names, with only the edges out of the node that the approach allows (phase 3 decision 2). A **segment** is a stretch of one way between two plain nodes; each of its one or two directions is an edge of the graph, from a plain node or from one of its copies. Edge weights are driving times in tenths of a second, plus 3,600 s on an edge that enters a road a car may use only to start or end a route on (`access=destination` and the like) from an open one.
 
-**Node IDs** are positions in `RCHE`. The nodes at the top of the hierarchy come first: as many of the last contracted as fit in about 32 MiB (`RHDR` `top_nodes`, `top_bytes`), so that one read brings them into the file cache; almost every long route passes through them. Then the rest. Both parts are ordered along a Hilbert curve of the node's position (`omp_core::tile::hilbert` at z24 of `(x >> 8, y >> 8)`), so a local search and the unpacking of a route read nearby blocks.
+**Node IDs** are positions in `RCHE`. The nodes at the top of the hierarchy come first: as many of the last contracted as fit in about 20 MiB before compression (`RHDR` `top_nodes`, `top_bytes`), so that one read brings them into the file cache; almost every long route passes through them. Then the rest. Both parts are ordered along a Hilbert curve of the node's position (`omp_core::tile::hilbert` at z24 of `(x >> 8, y >> 8)`), so a local search and the unpacking of a route read nearby blocks.
 
 ### `RHDR`: routing header (contiguous)
 
@@ -328,18 +328,24 @@ A zstd-compressed JSON object: `nodes`, `edges` (of the hierarchy), `segments`, 
 
 ### `RCHE`: the hierarchy (spanning)
 
-`count` is the number of nodes. Block *k* holds nodes *k* × `block_nodes` onwards (32, fewer in the last block), and its `first` is its first node. Blocks are zstd frames (level 19, a 64 KiB dictionary trained on them, no checksum or dictionary ID): about 700 bytes each uncompressed, they shrink by a third, and the reader decodes a block once into its cache. The section starts with `nodes:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  offset:u32 × (nblocks + 1)` (the hash as in the [other blocked sections](#addresses)), then the dictionary, then the blocks; each block runs to the next one's offset, and a frame's end is found in the frame, so the padding at a chunk boundary after it is ignored. The block below is what a frame holds.
+`count` is the number of nodes. Block *k* holds nodes *k* × `block_nodes` onwards (32, fewer in the last block), and its `first` is its first node. Blocks are zstd frames (level 19, a 64 KiB dictionary trained on them, no checksum or dictionary ID): about 400 bytes each uncompressed, they shrink by a quarter, and the reader decodes a block once into its cache. The section starts with `nodes:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  offset:u32 × (nblocks + 1)` (the hash as in the [other blocked sections](#addresses)), then the dictionary, then the blocks; each block runs to the next one's offset, and a frame's end is found in the frame, so the padding at a chunk boundary after it is ignored. The block below is what a frame holds.
 
 ```
-block = node*
-node  = (nup << 1 | small):varint  ndown:varint  edge*        ; nup up edges, then ndown down edges
-edge  = target:zvarint  (weight << 3 | flags):varint  mid:zvarint
+block  = head*  twin*  difference*  target*  kind*  weight*  middle*  segment*
+head   = (nup << 2 | turned << 1 | small):varint  [ndown:varint]     ; per node; no ndown if turned
+twin   = 0:varint | ((skipped + 1) << 1 | differs):varint            ; per down edge of a node not turned
+difference = zvarint                                                 ; per twin that differs
+target = zvarint    kind = (weight_bytes << 3 | flags):u8    weight = u8 × weight_bytes   ; per edge stored
+middle = zvarint                                                     ; per shortcut stored
+segment = zvarint                                                    ; per base edge stored
 ```
 
-- Each edge of the hierarchy is stored once, at its lower end (the one contracted first). An **up** edge of node *v* runs from *v* to `target`; a **down** edge runs from `target` into *v*. Both lists are sorted by target, then weight.
-- `target` is a delta from the previous edge's target in the same list, the first from *v*.
-- `weight`: tenths of a second, the restricted-road and U-turn penalties included. `flags`: bit 0 **toll**, bit 1 **ferry**, bit 2 **shortcut**. A shortcut's toll and ferry bits are the union of its halves'.
-- `mid`: for a shortcut, its **middle node**, as a delta from *v*; for a base edge, its **segment direction** (`segment << 1 | reversed`, see `RGEO`), as a delta from the previous base edge's in the block (from 0 at the start of each block). Keeping them in the record means unpacking reads only the middle nodes' blocks (step 3.3 measured 12 pages outside the top per long Ohio route this way, against 99 with them in an array of their own; North America 732 against 1,331).
+- Each edge of the hierarchy is stored once, at its lower end (the one contracted first). An **up** edge of node *v* runs from *v* to `target`; a **down** edge runs from `target` into *v*. Both lists are sorted by target, then weight, then flags.
+- The block is a list of columns, one after another without their lengths: each column says how many items the later ones have. The items of the edges come node by node, a node's up edges first, then its down edges.
+- **Twins.** Most roads run both ways, so most down edges are an up edge of the same node turned round: the same target and flags, a shortcut's same middle node, or a base edge's segment the other way (`segment direction ^ 1`), and mostly the same weight. Such a down edge is stored only as its `twin`: the up edge after the last one named in this node's list, `skipped` further on, with a `difference` to add to its weight if `differs`. A `twin` of 0 is an edge stored in full. If all of a node's down edges are its up edges turned round, in the same order and with the same weights, the node is `turned` and has neither `ndown` nor `twin`s.
+- `target` is a delta from the target of the edge before it in the same list, twins included, the first from *v*.
+- `weight`: tenths of a second, the restricted-road and U-turn penalties included, in as few bytes as it needs, lowest first (0 to 4). `flags`: bit 0 **toll**, bit 1 **ferry**, bit 2 **shortcut**. A shortcut's toll and ferry bits are the union of its halves'.
+- `middle`: a shortcut's **middle node**, as a delta from *v*. `segment`: a base edge's **segment direction** (`segment << 1 | reversed`, see `RGEO`), as a delta from that of the previous base edge stored in the block (from 0 at the start of each block). Keeping them in the block means unpacking reads only the middle nodes' blocks (step 3.3 measured 12 pages outside the top per long Ohio route this way, against 99 with them in an array of their own; North America 732 against 1,331).
 - `small`: the node, and every copy turn restrictions made of it, is in a strongly connected component of fewer than 1,000 nodes, so snapping avoids it.
 - **Queries:** search forward from the start on up edges and backward from the end on down edges, skipping edges whose flags are avoided; the best meeting node gives the route. Toll and ferry edges stay in the hierarchy, and a shortcut was only left out where a witness path with no flag it lacked existed, so one hierarchy answers each combination of avoided flags exactly (phase 3 decision 3).
 - **Unpacking** a shortcut from *a* to *b* through *m*: among *m*'s down edges, one from *a*, and among its up edges, one to *b*, whose weights add up to the shortcut's and whose flags together equal its toll and ferry bits; then each half in turn, down to base edges.
