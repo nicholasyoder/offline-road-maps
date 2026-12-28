@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use omp_core::whitelist::{Layer, MergeLines, Whitelist};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -223,8 +223,7 @@ pub fn cut_pyramid(cells: &mut Cells, wl: &Whitelist, store: &mut Store) -> Resu
                     geom: Cow::Borrowed(&f.geom),
                 })
                 .collect();
-            walk(&ctx, c.z, c.x, c.y, &frags, c.last);
-            anyhow::Ok(())
+            walk(&ctx, c.z, c.x, c.y, &frags, c.last)
         })?;
         crate::release_memory();
     }
@@ -281,15 +280,15 @@ fn cut<'a>(f: &'a Feature, geom: &'a Geometry, bbox: BBox, rect: &Rect) -> Optio
 }
 
 /// Emits the tile and its descendants down to zoom `last`.
-fn walk(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag], last: u8) {
+fn walk(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag], last: u8) -> Result<()> {
     if frags.is_empty() {
-        return;
+        return Ok(());
     }
-    emit(ctx, z, x, y, frags);
+    emit(ctx, z, x, y, frags)?;
     if z == last {
-        return;
+        return Ok(());
     }
-    (0..4u32).into_par_iter().for_each(|i| {
+    (0..4u32).into_par_iter().try_for_each(|i| {
         let (cx, cy) = (2 * x + (i & 1), 2 * y + (i >> 1));
         let rect = tile_rect(z + 1, cx, cy);
         let kids: Vec<Frag> = frags
@@ -297,11 +296,11 @@ fn walk(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag], last: u8) {
             .filter(|f| ctx.maxzoom[f.f.layer as usize] > z)
             .filter_map(|f| cut(f.f, &f.geom, f.bbox, &rect))
             .collect();
-        walk(ctx, z + 1, cx, cy, &kids, last);
-    });
+        walk(ctx, z + 1, cx, cy, &kids, last)
+    })
 }
 
-fn emit(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag]) {
+fn emit(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag]) -> Result<()> {
     let mut by_layer: Vec<Vec<&Frag>> = vec![Vec::new(); ctx.wl.layers.len()];
     for f in frags {
         if feature_minzoom(&ctx.minzoom, f.f) <= z && z <= ctx.maxzoom[f.f.layer as usize] {
@@ -309,7 +308,7 @@ fn emit(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag]) {
         }
     }
     if by_layer.iter().all(Vec::is_empty) {
-        return;
+        return Ok(());
     }
     let mut local = Stats::default();
     let mut sections: Vec<(u8, Vec<u8>)> = Vec::new();
@@ -389,7 +388,10 @@ fn emit(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag]) {
         let mut store = ctx.store.lock().unwrap();
         for (layer, bytes) in sections {
             let offset = store.offset;
-            store.out.write_all(&bytes).expect("write tile store");
+            store
+                .out
+                .write_all(&bytes)
+                .context("write the tile store")?;
             store.offset += bytes.len() as u64;
             store.entries.push(Entry {
                 z,
@@ -403,6 +405,7 @@ fn emit(ctx: &Ctx, z: u8, x: u32, y: u32, frags: &[Frag]) {
     }
     let slot = rayon::current_thread_index().map_or(0, |i| i + 1);
     ctx.stats[slot].lock().unwrap().merge(local);
+    Ok(())
 }
 
 /// Replaces the tile's ocean pieces (class `ocean`) with one square when together they cover
@@ -686,7 +689,7 @@ mod tests {
             .filter(|f| feature_minzoom(&ctx.minzoom, f) < SPLIT_ZOOM)
             .map(part)
             .collect();
-        walk(&ctx, 0, 0, 0, &low, SPLIT_ZOOM - 1);
+        walk(&ctx, 0, 0, 0, &low, SPLIT_ZOOM - 1).unwrap();
         for y in 0..1 << SPLIT_ZOOM {
             for x in 0..1 << SPLIT_ZOOM {
                 let rect = tile_rect(SPLIT_ZOOM, x, y);
@@ -695,7 +698,7 @@ mod tests {
                     .filter(|f| feature_minzoom(&ctx.minzoom, f) <= MAX_ZOOM)
                     .filter_map(|f| cut(f, &f.geom, f.geom.bbox(), &rect))
                     .collect();
-                walk(&ctx, SPLIT_ZOOM, x, y, &frags, MAX_ZOOM);
+                walk(&ctx, SPLIT_ZOOM, x, y, &frags, MAX_ZOOM).unwrap();
             }
         }
     }
@@ -759,7 +762,12 @@ mod tests {
             let (file, entries, _) = store.finish().unwrap();
             entries
                 .iter()
-                .map(|e| ((e.z, e.x, e.y, e.layer), dict::read(file.file(), e)))
+                .map(|e| {
+                    (
+                        (e.z, e.x, e.y, e.layer),
+                        dict::read(file.file(), e).unwrap(),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let whole = tiles("whole", &|store| cut_whole(&features, &wl, store));

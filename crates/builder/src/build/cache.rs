@@ -18,13 +18,26 @@ use xxhash_rust::xxh3::xxh3_128;
 /// The admin areas as read ([`crate::admin::read::AdminData`]).
 pub const ADMIN: u32 = 2;
 /// The tile cut: the tile store, its entries, and what is collected for search.
-pub const TILES: u32 = 5;
+pub const TILES: u32 = 6;
 /// The OSM addresses and street ways, and their merge.
 pub const ADDRESSES: u32 = 5;
-/// The car routing graph, with the profile it was built with.
-pub const GRAPH: u32 = 5;
+/// The car routing graph; [`graph`] is its key's part.
+const GRAPH: u32 = 5;
 /// The contraction hierarchy of the graph; its key also holds the graph's version.
 pub const CH: u32 = 1;
+
+/// The graph's version, with a hash of the code that decides which roads a car may use and
+/// how fast: the car profile is what changes most, in another crate, and stale speeds are not
+/// noticed.
+pub fn graph() -> String {
+    let code = concat!(
+        include_str!("../../../core/src/profile.rs"),
+        include_str!("../graph/mod.rs"),
+        include_str!("../graph/read.rs"),
+        include_str!("../graph/restrict.rs"),
+    );
+    format!("{GRAPH} {:032x}", xxh3_128(code.as_bytes()))
+}
 
 pub struct Cache {
     dir: PathBuf,

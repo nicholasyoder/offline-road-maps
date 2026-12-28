@@ -35,12 +35,12 @@ pub struct FetchArgs {
     #[arg(long)]
     region: String,
 
-    /// Sources to fetch. Ones that do not apply to the region (tiger in Canada) are skipped.
+    /// Sources to fetch: by default, those `build` reads by default. Ones that do not apply to the region (tiger in Canada) are skipped.
     /// `water` is global and not date-pinned; the manifest records the hash of the copy fetched.
     #[arg(
         long,
         value_delimiter = ',',
-        default_value = "osm,water,poly,openaddresses,tiger,oda,nar,tz"
+        default_value = "osm,water,poly,openaddresses,tiger,nar,tz"
     )]
     sources: Vec<Source>,
 
@@ -89,7 +89,7 @@ enum Source {
     #[value(name = "openaddresses")]
     OpenAddresses,
     Tiger,
-    /// StatCan Open Database of Addresses (2021).
+    /// StatCan Open Database of Addresses (2021); `build` reads it only when asked to.
     Oda,
     /// StatCan National Address Register.
     Nar,

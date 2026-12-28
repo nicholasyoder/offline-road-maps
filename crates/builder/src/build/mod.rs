@@ -110,13 +110,22 @@ pub struct BuildArgs {
     #[arg(long)]
     whitelist: Option<PathBuf>,
 
-    /// osmdata.openstreetmap.de water polygons [default: <work dir>/inputs/osmdata/water-polygons-split-4326.zip, skipped if missing].
+    /// osmdata.openstreetmap.de water polygons [default: <work dir>/inputs/osmdata/water-polygons-split-4326.zip].
     #[arg(long)]
     water: Option<PathBuf>,
 
-    /// timezone-boundary-builder's zones, for `TZON` [default: <work dir>/inputs/tz/timezones-<release>.geojson.zip from `fetch`, skipped if missing].
+    /// Build without the ocean. Otherwise missing water polygons are an error.
+    #[arg(long, conflicts_with = "water")]
+    no_water: bool,
+
+    /// timezone-boundary-builder's zones, for `TZON` [default: <work dir>/inputs/tz/timezones-<release>.geojson.zip from `fetch`].
     #[arg(long)]
     tz: Option<PathBuf>,
+
+    /// Build without time zones: trip times are then all in one zone. Otherwise missing
+    /// polygons are an error.
+    #[arg(long, conflicts_with = "tz")]
+    no_tz: bool,
 
     /// Keep only the ocean pieces that meet this boundary (`.poly`), and only the addresses
     /// inside it. For a region cut from a bigger extract (`osmium extract -p`), give the same
@@ -265,8 +274,8 @@ impl Stages {
             admin: cache.key("admin", &admin),
             tiles: cache.key("tiles", &tiles),
             addresses: cache.key("addresses", &addresses),
-            graph: cache.key("graph", &format!("{}", cache::GRAPH)),
-            ch: cache.key("ch", &format!("{} {}", cache::GRAPH, cache::CH)),
+            graph: cache.key("graph", &cache::graph()),
+            ch: cache.key("ch", &format!("{} {}", cache::graph(), cache::CH)),
             cache,
         })
     }
@@ -280,7 +289,13 @@ impl Stages {
 impl Setup {
     /// The path of a spill file.
     fn spill(&self, what: &str) -> PathBuf {
-        self.temp.join(format!("{}-{what}.spill", self.file_name))
+        self.spills()(what)
+    }
+
+    /// [`Setup::spill`] on its own.
+    fn spills(&self) -> impl Fn(&str) -> PathBuf + use<> {
+        let (temp, name) = (self.temp.clone(), self.file_name.clone());
+        move |what| temp.join(format!("{name}-{what}.spill"))
     }
 
     fn new(args: &BuildArgs, work_dir: &Path) -> Result<Self> {
@@ -306,13 +321,14 @@ impl Setup {
         std::fs::create_dir_all(&temp)?;
         std::fs::create_dir_all(&args.out)
             .with_context(|| format!("create {}", args.out.display()))?;
+        restore_pack(&args.out, &file_name)?;
         let staging = staging_dir(&args.out)?;
 
         let water = args
             .water
             .clone()
             .unwrap_or_else(|| work_dir.join("inputs/osmdata/water-polygons-split-4326.zip"));
-        let water = water.exists().then_some(water);
+        let water = needed(water, args.no_water, "water", "the ocean")?;
         let manifest_path = args
             .manifest
             .clone()
@@ -323,16 +339,10 @@ impl Setup {
                 .dir
                 .join(crate::fetch::tz_path(crate::fetch::TZ_RELEASE))
         });
-        let tz = match tz.exists() {
-            true => {
-                provenance.add_input(&tz, "tz")?;
-                Some(tz)
-            }
-            false => {
-                eprintln!("  tz: no time zone polygons, TZON left out");
-                None
-            }
-        };
+        let tz = needed(tz, args.no_tz, "tz", "time zones")?;
+        if let Some(tz) = &tz {
+            provenance.add_input(tz, "tz")?;
+        }
         let bounds = pbf::header_bounds(&args.input)?
             .context("the PBF header has no bounding box; the pack needs one")?;
         let clip = args.clip_poly.as_deref().map(Poly::read).transpose()?;
@@ -395,6 +405,23 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     build(args, work_dir).map_err(|e| explain_full_disk(e, &input))
 }
 
+/// The input at `path`, none if it is `left_out` (`--no-<source>`), or an error if there is no
+/// such file: a pack without `what` looks finished, and is found out much later.
+fn needed(path: PathBuf, left_out: bool, source: &str, what: &str) -> Result<Option<PathBuf>> {
+    if left_out {
+        eprintln!("  {what} left out (--no-{source})");
+        return Ok(None);
+    }
+    if !path.is_file() {
+        bail!(
+            "{} is missing: get it with `fetch --region <region> --sources {source}`, or build a \
+             map without {what} with `--no-{source}`",
+            path.display()
+        );
+    }
+    Ok(Some(path))
+}
+
 /// Says how much space a build of `input` takes, if `e` is that a disk is full.
 fn explain_full_disk(e: anyhow::Error, input: &Path) -> anyhow::Error {
     let full = e.chain().any(|c| {
@@ -432,12 +459,14 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
         None => None,
     };
     t.stage("time zones");
+    setup.provenance.check_hashing()?;
     let admin = admin::load_from(|| {
         cache::stage(Stages::at(&setup.stages, |s| &s.admin), || {
             admin::read::read(&setup.pbf)
         })
     })?;
     t.stage("admin");
+    setup.provenance.check_hashing()?;
     if let Some(s) = &setup.stages
         && !setup.store_path.exists()
     {
@@ -457,6 +486,7 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
     report.add("admin/areas", &admin.stats.areas);
     report.append(&tiles.report);
     report.append(&tiles.collected.report(&setup.wl));
+    setup.provenance.check_hashing()?;
     // Out of the way of the later stages.
     let entries = Spill::write(&setup.spill("entries"), tiles.entries)?;
     let mut search = search::Builder::new();
@@ -508,13 +538,15 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     t.stage("sections parked");
-    let spill = |what: &str| setup.spill(what);
+    setup.provenance.check_hashing()?;
+    let spill = setup.spills();
     let routing = cache::stage(Stages::at(&setup.stages, |s| &s.graph), || {
         graph::make(&setup.pbf, 0, &spill)
     })?;
     graph::print_stats(&routing.stats);
     report.append(&routing.stats.report());
     t.stage("routing graph");
+    setup.provenance.check_hashing()?;
     let (csr, parked) = routing::park(routing, &street::WayStreets(way_streets.read()?), &spill)?;
     t.stage("routing segments");
     let hierarchy = cache::stage(Stages::at(&setup.stages, |s| &s.ch), || {
@@ -525,6 +557,7 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
     })?;
     ch::print_stats(&hierarchy.stats);
     t.stage("routing CH");
+    setup.provenance.check_hashing()?;
     let params = routing::Params::default();
     let (route_sections, route_sizes, _) = routing::sections(parked, hierarchy, &params, &spill)?;
     routing::print_sizes(&route_sizes);
@@ -655,6 +688,8 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, Tem
     let cut = tiles::cut_pyramid(&mut cells, wl, &mut store)?;
     let (mut store, entries, store_bytes) = store.finish()?;
     if setup.stages.is_some() {
+        // The saved stage must not outlive a power cut that its store did not.
+        store.file().sync_all()?;
         store.keep();
     }
     cells.points(|features, kept| {
@@ -857,7 +892,7 @@ fn write_pack(
     route_sections: &routing::Sections,
     t: &mut Timer,
 ) -> Result<Written> {
-    let dicts = dict::train(store.file(), &entries);
+    let dicts = dict::train(store.file(), &entries)?;
     t.stage("dictionaries");
 
     let mut w = Writer::create(&setup.staging.0, &setup.file_name, args.chunk_capacity)?;
@@ -896,7 +931,7 @@ fn write_pack(
                     entries[r.clone()]
                         .iter()
                         .map(|e: &Entry| {
-                            let raw = dict::read(store.file(), e);
+                            let raw = dict::read(store.file(), e)?;
                             Ok((e.layer, fc.compress(e.layer, e.z, &raw)?))
                         })
                         .collect()
@@ -1029,32 +1064,91 @@ fn staging_dir(out: &Path) -> Result<Staging> {
     Ok(Staging(dir))
 }
 
-/// Moves the finished chunks `new` from `staging` into `out`, over the old pack's, then deletes
-/// the old pack's extra chunks, so a smaller pack does not leave stale ones behind. Returns
-/// the chunks' new paths.
-fn replace_pack(staging: &Path, out: &Path, name: &str, new: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut moved = Vec::with_capacity(new.len());
-    for p in new {
-        let to = out.join(p.file_name().context("chunk without a file name")?);
-        std::fs::rename(p, &to)
-            .with_context(|| format!("move {} to {}", p.display(), to.display()))?;
-        moved.push(to);
-    }
+/// What the old pack's chunks end in while the new ones are moved in.
+const OLD: &str = ".old";
+
+/// The chunks of the pack `name` in `out` with `end` after their number.
+fn chunks(out: &Path, name: &str, end: &str) -> Result<Vec<PathBuf>> {
     let prefix = format!("{name}.omp.");
+    let mut found = Vec::new();
     for e in std::fs::read_dir(out)? {
         let e = e?;
         let file = e.file_name();
-        let Some(rest) = file.to_str().and_then(|f| f.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let index = Some(rest)
-            .filter(|r| r.len() == 3)
-            .and_then(|r| r.parse::<usize>().ok());
-        if index.is_some_and(|i| i >= new.len()) {
-            std::fs::remove_file(e.path())?;
+        let number = file
+            .to_str()
+            .and_then(|f| f.strip_prefix(&prefix)?.strip_suffix(end));
+        if number.is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+            found.push(e.path());
         }
     }
+    Ok(found)
+}
+
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    std::fs::rename(from, to)
+        .with_context(|| format!("move {} to {}", from.display(), to.display()))
+}
+
+/// Puts the old pack back if a build was killed while [`replace_pack`] was at it, which a
+/// chunk set aside tells.
+fn restore_pack(out: &Path, name: &str) -> Result<()> {
+    let old = chunks(out, name, OLD)?;
+    // The first chunk is the first to be set aside, and the first to be deleted when the new
+    // pack is in place: the others without it are only left over.
+    let first = out.join(format!("{name}.omp.000{OLD}"));
+    if !old.contains(&first) {
+        for p in old {
+            std::fs::remove_file(p)?;
+        }
+        return Ok(());
+    }
+    // With a first chunk in place beside it, those in place are of the new pack; without one,
+    // of the old, not yet set aside.
+    if out.join(format!("{name}.omp.000")).exists() {
+        for p in chunks(out, name, "")? {
+            std::fs::remove_file(p)?;
+        }
+    }
+    eprintln!("  putting back the old pack: the build replacing it was stopped");
+    for p in old {
+        rename(&p, &p.with_extension(""))?;
+    }
+    Ok(())
+}
+
+/// Moves the finished chunks `new` from `staging` into `out`, and deletes the old pack's.
+/// Those are set aside until the new ones are in place, so there is always one whole pack
+/// ([`restore_pack`]). Returns the chunks' new paths.
+fn replace_pack(staging: &Path, out: &Path, name: &str, new: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let moved = move_chunks(out, name, new);
+    if moved.is_err() {
+        restore_pack(out, name)?;
+    }
+    let moved = moved?;
     std::fs::remove_dir(staging).with_context(|| format!("remove {}", staging.display()))?;
+    Ok(moved)
+}
+
+fn move_chunks(out: &Path, name: &str, new: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut old = chunks(out, name, "")?;
+    old.sort();
+    let aside = |p: &PathBuf| {
+        let mut s = p.clone().into_os_string();
+        s.push(OLD);
+        PathBuf::from(s)
+    };
+    for p in &old {
+        rename(p, &aside(p))?;
+    }
+    let mut moved = Vec::with_capacity(new.len());
+    for p in new {
+        let to = out.join(p.file_name().context("chunk without a file name")?);
+        rename(p, &to)?;
+        moved.push(to);
+    }
+    for p in &old {
+        std::fs::remove_file(aside(p))?;
+    }
     Ok(moved)
 }
 
@@ -1142,6 +1236,49 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["p.omp.000", "p.omp.001"]);
+
+        // Killed while replacing, with 0 to 3 old chunks set aside, and 0 to 2 new ones in
+        // place or 0 to 2 old ones deleted: a whole pack each time.
+        let run = |aside: usize, placed: usize, deleted: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path();
+            let file = |n: usize, end: &str| out.join(format!("p.omp.{n:03}{end}"));
+            for n in 0..2 {
+                let old = file(n, if n < aside { OLD } else { "" });
+                std::fs::write(old, format!("old{n}")).unwrap();
+            }
+            for n in 0..placed {
+                std::fs::write(file(n, ""), format!("new{n}")).unwrap();
+            }
+            for n in 0..deleted {
+                std::fs::remove_file(file(n, OLD)).unwrap();
+            }
+            restore_pack(out, "p").unwrap();
+            assert!(chunks(out, "p", OLD).unwrap().is_empty());
+            let mut left = chunks(out, "p", "").unwrap();
+            left.sort();
+            let text = |p: &PathBuf| std::fs::read_to_string(p).unwrap();
+            left.iter().map(text).collect::<Vec<_>>().join(" ")
+        };
+        for (aside, placed) in [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (2, 3)] {
+            assert_eq!(run(aside, placed, 0), "old0 old1", "{aside} {placed}");
+        }
+        assert_eq!(run(2, 3, 1), "new0 new1 new2");
+        assert_eq!(run(2, 3, 2), "new0 new1 new2");
+    }
+
+    #[test]
+    fn a_missing_input_is_an_error_unless_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("water.zip");
+        let e = needed(path.clone(), false, "water", "the ocean").unwrap_err();
+        assert!(e.to_string().contains("--no-water"), "{e}");
+        assert!(needed(path.clone(), true, "water", "x").unwrap().is_none());
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(
+            needed(path.clone(), false, "water", "x").unwrap(),
+            Some(path)
+        );
     }
 
     #[test]

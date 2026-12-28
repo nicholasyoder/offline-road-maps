@@ -125,6 +125,9 @@ struct Ctx<'a> {
     keys: HashSet<&'a str>,
     roads_layer: usize,
     boundaries_layer: usize,
+    /// `[layer][class]`: put in tiles, or in a layer search collects. The others only say
+    /// what else the file has.
+    used: Vec<Vec<bool>>,
     /// The `labels` layer and its `area` prop.
     labels: Option<(u8, Option<u8>)>,
     /// The roads layer's `routes` prop.
@@ -302,7 +305,7 @@ fn classify(ctx: &Ctx, ty: ElementType, tags: &[(&str, &str)]) -> Vec<Out> {
         if li == ctx.boundaries_layer || !layer.from.contains(&ty) {
             continue;
         }
-        if let Some(ci) = layer.classify(tags) {
+        if let Some(ci) = layer.classify(tags).filter(|&ci| ctx.used[li][ci]) {
             outs.push(Out {
                 layer: li as u8,
                 class: ci as u16,
@@ -334,6 +337,15 @@ impl<'a> Ctx<'a> {
         Ok(Ctx {
             wl,
             regions,
+            used: wl
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(l, layer)| {
+                    let searched = keep_tags.layers.contains(&(l as u8));
+                    layer.classes.iter().map(|c| c.tile || searched).collect()
+                })
+                .collect(),
             keys: wl.keys().into_iter().collect(),
             roads_layer,
             routes_prop: prop(roads_layer, "routes"),
@@ -622,7 +634,8 @@ fn relations_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block) -> Result
             Ok(v)
         };
         let bl = &ctx.wl.layers[ctx.boundaries_layer];
-        if let Some(ci) = bl.classify(&tags) {
+        let class = bl.classify(&tags);
+        if let Some(ci) = class.filter(|&ci| ctx.used[ctx.boundaries_layer][ci]) {
             out.boundary_ways
                 .extend(ways()?.into_iter().map(|(id, _)| (id, ci as u16)));
         }

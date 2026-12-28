@@ -102,6 +102,8 @@ omp-builder inspect $OMP_WORK/packs/delaware    # header, sections, the sources 
 omp-builder verify  $OMP_WORK/packs/delaware    # re-reads every section and checks its checksum
 ```
 
+The build stops at once if the ocean or time zone polygons are missing (`--no-water` and `--no-tz` build without them), and early if a downloaded file is damaged. If it is stopped while it puts a new map in place of an old one, the next build puts the old one back first.
+
 The build ends with a list of what it read of each source, kept, and dropped and why, with examples. It also leaves the list beside the map (`delaware.report.toml`), and the next build of the same map shows the old number wherever it was clearly different. A sudden change there means the data, or the builder, lost something. The program does not need the file.
 
 Then look at it: `OfflineRoadMaps --pack $OMP_WORK/packs/delaware`.
@@ -119,22 +121,28 @@ omp-builder fetch --region quebec
 omp-builder build $OMP_WORK/inputs/osm/quebec-YYMMDD.osm.pbf --out $OMP_WORK/packs/quebec --addresses CA-QC
 ```
 
-`--addresses` can be given more than once (`--addresses US-OH --addresses US-IN`) for an extract that covers several states; fetch each state's data first with its own `fetch --region`. A province's addresses come from the National Address Register and OpenAddresses, which `fetch` gets by default; the default also fetches the 2021 Open Database of Addresses, which `build` does not use unless asked.
+`--addresses` can be given more than once (`--addresses US-OH --addresses US-IN`) for an extract that covers several states; fetch each state's data first with its own `fetch --region`. A province's addresses come from the National Address Register and OpenAddresses. The older Open Database of Addresses (2021) is left out of both commands; to use it, add `--sources oda` to `fetch` and `oda` to `build`'s `--address-sources`.
 
 ### 3.3 All of North America
 
 ```sh
-omp-builder fetch --region north-america --sources osm,water,poly,openaddresses,tiger,nar,tz
+omp-builder fetch --region north-america
+tools/build-north-america.sh
+```
+
+The script builds the builder, takes the newest extract in `$OMP_WORK/inputs/osm/`, builds the pack into `$OMP_WORK/packs/north-america` (or `--out <folder>`), and verifies it. Use it rather than typing the command, so that no option is forgotten. What it runs is:
+
+```sh
 omp-builder build $OMP_WORK/inputs/osm/north-america-YYMMDD.osm.pbf \
     --out $OMP_WORK/packs/north-america --addresses all --deterministic \
     --clip-poly $OMP_WORK/inputs/poly/north-america.poly
 ```
 
-Do not leave out `--clip-poly`: the extract's bounding box spans the whole world (the Aleutians cross 180°), so without it the pack also carries ocean and time zones from everywhere else, about 87 MiB.
+Without `--clip-poly` the pack would also carry ocean and time zones from the rest of the world, about 87 MiB, because the extract's bounding box spans all of it (the Aleutians cross 180°).
 
-Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about half an hour, or an hour on 4 cores, and **9.6 GiB of RAM at its peak**; a 16 GB machine is enough (see [the hardware table](#hardware-for-maps)). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
+Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about half an hour, or an hour on 4 cores, and **9.6 GiB of RAM at its peak**; a 16 GB machine is enough (see [the hardware table](#hardware-for-maps)). `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
 
-To keep a machine usable during the build, run it under a memory cap, for example `systemd-run --user --scope -p MemoryMax=56G -p MemorySwapMax=0 omp-builder build …`.
+To keep a machine usable during the build, run it under a memory cap, for example `systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 tools/build-north-america.sh`.
 
 ### 3.4 A region you draw yourself
 

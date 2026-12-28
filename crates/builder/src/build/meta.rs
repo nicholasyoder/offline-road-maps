@@ -90,17 +90,14 @@ impl Provenance {
             }
         };
         let mut snapshot = snapshot(input, osm_entry);
-        match water {
-            Some(z) => {
-                if let Some(e) = manifest_entry(&manifest, &dir, z) {
-                    sources.push(source(e));
-                    snapshot.push_str(&format!(
-                        "; water {}",
-                        e.downloaded.get(..10).unwrap_or(&e.downloaded)
-                    ));
-                }
-            }
-            None => eprintln!("  water: no water polygons, oceans left out"),
+        if let Some(z) = water
+            && let Some(e) = manifest_entry(&manifest, &dir, z)
+        {
+            sources.push(source(e));
+            snapshot.push_str(&format!(
+                "; water {}",
+                e.downloaded.get(..10).unwrap_or(&e.downloaded)
+            ));
         }
         let mut p = Self {
             manifest,
@@ -175,14 +172,19 @@ impl Provenance {
         }));
     }
 
+    /// Stops at the first input found not to match so far, without waiting for the others: a
+    /// damaged file should end the build now, not after all of its stages.
+    pub fn check_hashing(&mut self) -> Result<()> {
+        let all = std::mem::take(&mut self.hashing);
+        let (done, running) = all.into_iter().partition(|h| h.is_finished());
+        self.hashing = running;
+        join(done)
+    }
+
     /// Waits for the hashing of every input and stops at the first that does not match.
     pub fn finish_hashing(&mut self) -> Result<()> {
         self.start_hashing();
-        for h in std::mem::take(&mut self.hashing) {
-            h.join()
-                .map_err(|_| anyhow::anyhow!("an input's hash check panicked"))??;
-        }
-        Ok(())
+        join(std::mem::take(&mut self.hashing))
     }
 
     /// Adds the source of another input file, `what` in the snapshot ("tz 2026e"), if the
@@ -217,6 +219,14 @@ impl Provenance {
         }
         Ok(())
     }
+}
+
+fn join(checks: Vec<JoinHandle<Result<()>>>) -> Result<()> {
+    for h in checks {
+        h.join()
+            .map_err(|_| anyhow::anyhow!("an input's hash check panicked"))??;
+    }
+    Ok(())
 }
 
 /// The manifest entry for `file`, matched by canonical path.

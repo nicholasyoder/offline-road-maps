@@ -8,7 +8,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-8-the-builder-keeps
 |---|---|
 | 8.0 A builder for 16 GB machines | **Done** 2026-12-28, `791d888` |
 | 8.1 Report what is dropped | **Done** 2026-12-28 |
-| 8.2 Builds that cannot go wrong quietly | |
+| 8.2 Builds that cannot go wrong quietly | **Done** 2026-12-28 |
 | 8.3 Addresses | |
 | 8.4 Search index | |
 | 8.5 Areas and roads | |
@@ -29,3 +29,15 @@ What it shows that the review did not have:
 - Grid numbers over all files: about 880,000 records, of which Wisconsin 868,000 and Illinois 31,000. In Michigan about 10,000 are written with a space (`N 1234`).
 - TIGER ranges whose ends have a letter (`E801` to `E899`) are dropped: 4,537 of 1.4 million in Ohio.
 - In Quebec 74,000 stretches of OSM interpolation lines run from a number to the same number. They hold nothing that is not an address already.
+
+## 8.2 Builds that cannot go wrong quietly
+
+> **Done 2026-12-28.** The three packs are byte-identical to before. Left open: `--deterministic` still makes the app show "Built 1970-01-01" (*pipeline 10*, not part of this step).
+
+- **Missing input.** Without the ocean or the time zone polygons the build stops at once and names the `fetch` command. `--no-water` and `--no-tz` build without them on purpose.
+- **Damaged input.** The hashes are worked out in the background as before, but the result is looked at after every stage instead of at the end. A wrong time zone file stops the build after the first stage.
+- **Full disk** is an error that says so, in the tiles and dictionaries too, where it was a panic. Tried with temporary folders of 3 to 17 MiB and an output folder of 8 MiB: no panic, no files left behind, and the old pack still there.
+- **Interrupted replacement.** The old pack is set aside while the new one takes its place, and is put back by the next build if that did not finish.
+- **Saved stages** (`--reuse-stages`) are written through to the disk before they are marked complete, and the graph's key includes the routing profile and the graph's own code, so that a changed speed cannot reuse an old graph.
+- **Address nodes** that neither the map nor search uses are no longer read: the nodes needed for the tiles fall from 26.0 to 22.0 million in Ohio, 1.80 to 1.41 in Delaware and 116.5 to 112.6 in Quebec.
+- **[`tools/build-north-america.sh`](../../tools/build-north-america.sh)** holds the North America command, including `--clip-poly`. Tried from start to finish with Delaware's extract in place of the continent's; not yet with the real one. `fetch` no longer gets the 2021 Open Database of Addresses, which `build` does not read.
