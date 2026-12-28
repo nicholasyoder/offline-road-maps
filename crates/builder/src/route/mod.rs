@@ -316,12 +316,12 @@ fn point_json(p: P) -> serde_json::Value {
     json!({"type": "Point", "coordinates": [lon, lat]})
 }
 
-pub fn run(args: RouteArgs) -> Result<()> {
+pub fn run(args: RouteArgs, work_dir: &Path) -> Result<()> {
     let (first, pack, r) = open(&args)?;
     let streets = Streets::open(pack.clone())?;
     let names = streets.as_ref().map(|s| s as &dyn Names);
     if let Some(n) = args.check {
-        return check::run(&first, &r, names, n, &args);
+        return check::run(&first, &r, names, n, &args, work_dir);
     }
     let region = args
         .region

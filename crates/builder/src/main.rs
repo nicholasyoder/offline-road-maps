@@ -121,11 +121,11 @@ fn main() -> anyhow::Result<()> {
         Command::Verify(args) => build::inspect::verify(args)?,
         Command::Search(args) => find::search(args)?,
         Command::Here(args) => find::here(args)?,
-        Command::Route(args) => route::run(args)?,
+        Command::Route(args) => route::run(args, &dir)?,
         Command::Admin(args) => admin::run(args)?,
         Command::Streets(args) => street::run(args, &dir)?,
-        Command::Graph(args) => graph::run(args)?,
-        Command::Ch(args) => ch::check::run(args)?,
+        Command::Graph(args) => graph::run(args, &dir)?,
+        Command::Ch(args) => ch::check::run(args, &dir)?,
     }
     Ok(())
 }

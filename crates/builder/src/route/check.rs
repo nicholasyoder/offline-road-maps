@@ -21,7 +21,7 @@ use crate::build::readers::Times;
 use crate::ch::check::{COMBINATIONS, Rng};
 use crate::graph;
 use crate::pbf::Pbf;
-use crate::{mib, peak_rss_mib, routing};
+use crate::{mib, peak_rss_mib, routing, spill};
 
 /// The base edges of the hierarchy, out of each node.
 struct Base {
@@ -132,11 +132,11 @@ struct Restrictions {
 }
 
 impl Restrictions {
-    fn load(pbf: &Path, r: &Routing) -> Result<Restrictions> {
+    fn load(pbf: &Path, r: &Routing, work_dir: &Path) -> Result<Restrictions> {
         let t = Instant::now();
         // The pack's U-turn penalty, so the copies are the same.
         let uturn_s = r.uturn_penalty_s();
-        let g = graph::make(&Pbf::open(pbf)?, uturn_s)?;
+        let g = graph::make(&Pbf::open(pbf)?, uturn_s, &spill::paths(work_dir, "route")?)?;
         ensure!(
             g.csr.nodes() == r.header.nodes as usize
                 && g.segments.len() == r.header.segments as usize,
@@ -153,7 +153,7 @@ impl Restrictions {
             .map(|&old| {
                 let e = edges[old as usize][0];
                 [
-                    routing::source(&g, e),
+                    g.csr.source(e),
                     routing::plain(&g, g.csr.edges[e as usize].to),
                 ]
             })
@@ -231,6 +231,7 @@ pub fn run(
     names: Option<&dyn Names>,
     n: usize,
     args: &RouteArgs,
+    work_dir: &Path,
 ) -> Result<()> {
     let start = Instant::now();
     let h = &r.header;
@@ -246,7 +247,7 @@ pub fn run(
     let restrictions = args
         .pbf
         .as_deref()
-        .map(|p| Restrictions::load(p, r))
+        .map(|p| Restrictions::load(p, r, work_dir))
         .transpose()?;
 
     // Copies, and the plain node of each.

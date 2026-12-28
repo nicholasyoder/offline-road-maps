@@ -53,16 +53,17 @@ fn reader(g: &Graph) -> (Routing, Order, Sizes, tempfile::TempDir) {
 
 /// [`reader`] with the ways' streets given.
 fn reader_with(g: &Graph, streets: WayStreets) -> (Routing, Order, Sizes, tempfile::TempDir) {
-    let h = ch::contract(&g.csr, &ch::Params::default());
     let p = Params {
         block_nodes: 4,
         top_mib: 0.0001,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = |what: &str| dir.path().join(what);
+    let params = ch::Params::default();
+    let h = ch::contract(ch::Arcs::new(&g.csr, &params), &params, &path).unwrap();
     let copy: Graph = postcard::from_bytes(&postcard::to_stdvec(g).unwrap()).unwrap();
-    let (csr, parked) = park(copy, &streets, &path).unwrap();
-    let (s, sizes, o) = sections(csr, parked, h, &p, &path).unwrap();
+    let (_, parked) = park(copy, &streets, &path).unwrap();
+    let (s, sizes, o) = sections(parked, h, &p, &path).unwrap();
     assert!(o.top > 0 && o.top < g.csr.nodes() as u32, "top {}", o.top);
 
     // Small chunks and a section in front, so the routing records cross chunk boundaries.

@@ -7,7 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ use super::witness::NodeMap;
 use super::{AVOID, Ch, ChEdge, Params, SHORTCUT, Stats};
 use crate::graph::{self, Csr, Graph};
 use crate::pbf::Pbf;
-use crate::peak_rss_mib;
+use crate::{peak_rss_mib, spill};
 
 /// The four combinations of tolls and ferries avoided.
 pub const COMBINATIONS: [u8; 4] = [0, omp_core::profile::TOLL, omp_core::profile::FERRY, AVOID];
@@ -394,12 +394,13 @@ struct Report<'a> {
 }
 
 /// `omp-builder ch`: contracts a graph and checks the hierarchy.
-pub fn run(args: ChArgs) -> Result<()> {
+pub fn run(args: ChArgs, work_dir: &Path) -> Result<()> {
     let start = Instant::now();
+    let path = spill::paths(work_dir, "ch")?;
     let is_pbf = args.input.to_string_lossy().ends_with(".pbf");
     let g: Graph = match is_pbf {
         true => {
-            let g = graph::make(&Pbf::open(&args.input)?, args.uturn_penalty)?;
+            let g = graph::make(&Pbf::open(&args.input)?, args.uturn_penalty, &path)?;
             graph::print_stats(&g.stats);
             g
         }
@@ -433,7 +434,8 @@ pub fn run(args: ChArgs) -> Result<()> {
     if let Some(s) = args.share {
         params.share = s;
     }
-    let ch = super::contract(&g.csr, &params);
+    let arcs = super::Arcs::new(&g.csr, &params);
+    let ch = super::contract(arcs, &params, &path)?;
     super::print_stats(&ch.stats);
     let check = match args.check {
         0 => None,

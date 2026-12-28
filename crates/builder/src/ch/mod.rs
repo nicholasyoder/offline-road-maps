@@ -14,8 +14,13 @@
 //! other (shorter with fewer flags), so a toll road and the free road beside it both stay.
 //! One hierarchy answers every combination of avoided flags exactly.
 //!
+//! **Memory** (`docs/dev/builder-memory-plan.md`, M7). [`Arcs`] is made from the graph, which
+//! is not needed after it; each node's arcs are in [`arcs::Lists`], and go to disk when the
+//! node is contracted.
+//!
 //! [`check`] compares queries with Dijkstra on the graph, and holds `omp-builder ch`.
 
+mod arcs;
 pub mod check;
 #[cfg(test)]
 mod tests;
@@ -23,12 +28,15 @@ mod witness;
 
 use std::time::Instant;
 
+use anyhow::Result;
 use omp_core::profile::{FERRY, TOLL};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::graph::Csr;
 use crate::peak_rss_mib;
+use crate::spill::SpillPath;
+use arcs::{BLOCK, Done, Lists};
 use witness::{Search, Shortcut};
 
 /// The flags a route can avoid.
@@ -41,7 +49,7 @@ const OUT: u8 = 0x10;
 const IN: u8 = 0x20;
 
 /// An arc of the graph being contracted, kept in the lists of both its ends.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Arc {
     other: u32,
     weight: u32,
@@ -165,16 +173,66 @@ fn mix(v: u32) -> u32 {
     x ^ x >> 13
 }
 
-/// Nodes per chunk when lists are updated in parallel.
-const CHUNK: usize = 1 << 14;
+/// The `k`-th lowest priority of `nodes`, counting from 0. Nearly always near the lowest of
+/// all, so the priorities up to some way above that are counted, and only if that is not
+/// enough are they sorted.
+fn kth_priority(nodes: &[u32], prio: &[i64], k: usize) -> i64 {
+    const COUNTED: usize = 1 << 12;
+    let of = |v: &u32| prio[*v as usize];
+    let low = nodes.par_iter().map(of).min().expect("nodes are left");
+    let counts = nodes
+        .par_chunks(1 << 16)
+        .fold(
+            || vec![0usize; COUNTED],
+            |mut counts, nodes| {
+                for v in nodes {
+                    if let Some(c) = counts.get_mut((of(v) - low) as usize) {
+                        *c += 1;
+                    }
+                }
+                counts
+            },
+        )
+        .reduce(
+            || vec![0; COUNTED],
+            |mut a, b| {
+                a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                a
+            },
+        );
+    let mut below = 0;
+    for (i, c) in counts.into_iter().enumerate() {
+        below += c;
+        if below > k {
+            return low + i as i64;
+        }
+    }
+    let mut all: Vec<i64> = nodes.par_iter().map(of).collect();
+    *all.select_nth_unstable(k).1
+}
 
-/// Contracts `g`.
-pub fn contract(g: &Csr, p: &Params) -> Ch {
-    let start = Instant::now();
-    let n = g.nodes();
-    let mask = if p.flags { AVOID } else { 0 };
-    let mut lists = arcs(g, mask);
-    let base_arcs = lists.par_iter().map(|l| l.len() as u64).sum::<u64>() / 2;
+/// Rounds with at least this many nodes left end with [`crate::release_memory`].
+const TRIM_NODES: usize = 1 << 20;
+
+/// The arcs of a graph, ready to be contracted.
+pub struct Arcs {
+    lists: Lists,
+    nodes: usize,
+    base_edges: u64,
+    start: Instant,
+}
+
+/// Contracts the graph `arcs` were made of. `path` gives the path of a spill file.
+pub fn contract(arcs: Arcs, p: &Params, path: SpillPath) -> Result<Ch> {
+    let Arcs {
+        mut lists,
+        nodes: n,
+        base_edges,
+        start,
+    } = arcs;
+    crate::release_memory();
+    let mut done = Done::create(path)?;
+    let base_arcs = lists.arcs() / 2;
     eprintln!(
         "  ch: {n} nodes, {base_arcs} arcs, {:.1} s, peak RSS {:.0} MiB",
         start.elapsed().as_secs_f64(),
@@ -186,11 +244,11 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
     let mut neighbours = vec![0u32; n];
     let mut batch_mark = vec![false; n];
     let mut dirty = vec![false; n];
-    let priority = |lists: &[Vec<Arc>], v: u32, depth: u32, neighbours: u32, s: &mut Search| {
+    let priority = |lists: &Lists, v: u32, depth: u32, neighbours: u32, s: &mut Search| {
         let mut out = Vec::new();
         witness::shortcuts(lists, v, p.settled, &|_| false, s, &mut out);
         // Each shortcut is an arc at both its ends, as each removed arc was.
-        p.edge_difference * (out.len() as i64 - lists[v as usize].len() as i64)
+        p.edge_difference * (out.len() as i64 - lists.at(v).len() as i64)
             + p.contracted_neighbours * i64::from(neighbours)
             + p.depth * i64::from(depth)
     };
@@ -202,7 +260,7 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
     let mut next_rank = 0u32;
     let mut stats = Stats {
         nodes: n as u64,
-        base_edges: g.edges.len() as u64,
+        base_edges,
         base_arcs,
         ..Stats::default()
     };
@@ -210,17 +268,18 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
     let mut added = 0u64;
     while !remaining.is_empty() {
         let key = |v: u32| (prio[v as usize], mix(v), v);
-        let mut ps: Vec<i64> = remaining.par_iter().map(|&v| prio[v as usize]).collect();
-        let k = ((ps.len() as f64 * p.share) as usize).min(ps.len() - 1);
-        let cut = *ps.select_nth_unstable(k).1;
-        drop(ps);
+        let left = remaining.len();
+        let k = ((left as f64 * p.share) as usize).min(left - 1);
+        let cut = kth_priority(&remaining, &prio, k);
+        // In order of the nodes, as `remaining` is.
         let batch: Vec<u32> = remaining
             .par_iter()
             .copied()
             .filter(|&v| {
-                prio[v as usize] <= cut && lists[v as usize].iter().all(|a| key(v) < key(a.other))
+                prio[v as usize] <= cut && lists.at(v).iter().all(|a| key(v) < key(a.other))
             })
             .collect();
+        done.add(&lists, &batch)?;
         for &v in &batch {
             batch_mark[v as usize] = true;
         }
@@ -232,13 +291,13 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
                 witness::shortcuts(&lists, v, p.settled, &skip, s, &mut out);
                 out
             })
-            .flatten()
+            .flatten_iter()
             .collect();
         let mut touched = Vec::new();
         for &v in &batch {
             rank[v as usize] = next_rank;
             next_rank += 1;
-            for a in &lists[v as usize] {
+            for a in lists.at(v) {
                 let o = a.other as usize;
                 depth[o] = depth[o].max(depth[v as usize] + 1);
                 neighbours[o] += 1;
@@ -250,30 +309,47 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
         }
         touched.par_sort_unstable();
         added += shortcuts.len() as u64;
-        let mut adds: Vec<(u32, Arc)> = shortcuts.iter().flat_map(Shortcut::arcs).collect();
+        let mut adds: Vec<(u32, Arc)> = Vec::with_capacity(2 * shortcuts.len());
+        adds.extend(shortcuts.iter().flat_map(Shortcut::arcs));
         drop(shortcuts);
         adds.par_sort_unstable_by_key(|(v, a)| (*v, a.other, a.bits, a.weight, a.mid));
         lists
-            .par_chunks_mut(CHUNK)
+            .blocks
+            .par_iter_mut()
             .enumerate()
-            .for_each(|(c, chunk)| {
-                let (lo, hi) = ((c * CHUNK) as u32, (c * CHUNK + chunk.len()) as u32);
+            .for_each_init(Vec::new, |list, (b, block)| {
+                let (lo, hi) = ((b * BLOCK) as u32, ((b + 1) * BLOCK) as u32);
                 let range =
                     |v: &[u32]| v.partition_point(|&x| x < lo)..v.partition_point(|&x| x < hi);
+                for &v in &batch[range(&batch)] {
+                    block.set((v - lo) as usize, &[]);
+                }
+                // The nodes that get arcs are among the touched.
+                let mut adds = &adds[adds.partition_point(|(v, _)| *v < lo)..];
                 for &v in &touched[range(&touched)] {
-                    chunk[(v - lo) as usize].retain(|a| !batch_mark[a.other as usize]);
+                    let i = (v - lo) as usize;
+                    list.clear();
+                    let old = block.at(i).iter();
+                    list.extend(old.filter(|a| !batch_mark[a.other as usize]));
+                    while let Some(((_, a), rest)) =
+                        adds.split_first().filter(|((to, _), _)| *to == v)
+                    {
+                        insert(list, *a);
+                        adds = rest;
+                    }
+                    block.set(i, list);
                 }
-                let r =
-                    adds.partition_point(|(v, _)| *v < lo)..adds.partition_point(|(v, _)| *v < hi);
-                for &(v, a) in &adds[r] {
-                    insert(&mut chunk[(v - lo) as usize], a);
-                }
+                block.tidy();
             });
         drop(adds);
         for &v in &batch {
             batch_mark[v as usize] = false;
         }
-        remaining.retain(|&v| rank[v as usize] == u32::MAX);
+        remaining = remaining
+            .par_iter()
+            .copied()
+            .filter(|&v| rank[v as usize] == u32::MAX)
+            .collect();
         let new: Vec<i64> = touched
             .par_iter()
             .map_init(Search::default, |s, &v| {
@@ -285,6 +361,11 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
             dirty[v as usize] = false;
         }
         stats.rounds += 1;
+        // The lists shrink all the time, but the allocator keeps what they free: 5 GiB for North
+        // America. The late rounds, most of them, free next to nothing.
+        if left >= TRIM_NODES {
+            crate::release_memory();
+        }
         if report.elapsed().as_secs() >= 30 {
             report = Instant::now();
             eprintln!(
@@ -297,11 +378,12 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
             );
         }
     }
-    drop((prio, batch_mark, dirty, neighbours));
+    drop((prio, batch_mark, dirty, neighbours, remaining, lists));
     stats.max_depth = depth.iter().copied().max().unwrap_or(0);
     drop(depth);
+    crate::release_memory();
 
-    let (up, down) = hierarchy(lists);
+    let (up, down) = done.hierarchy(n)?;
     let all = || up.edges.iter().chain(&down.edges);
     stats.up_edges = up.edges.len() as u64;
     stats.down_edges = down.edges.len() as u64;
@@ -314,88 +396,67 @@ pub fn contract(g: &Csr, p: &Params) -> Ch {
     stats.bytes_estimate = 12 * (stats.nodes + stats.up_edges + stats.down_edges);
     stats.contract_s = start.elapsed().as_secs_f64();
     stats.peak_rss_mib = peak_rss_mib();
-    Ch {
+    Ok(Ch {
         rank,
         up,
         down,
         stats,
-    }
+    })
 }
 
-/// Each node's arcs, in and out, with the avoid flags in `mask`; loops left out and parallel
-/// arcs pruned.
-fn arcs(g: &Csr, mask: u8) -> Vec<Vec<Arc>> {
-    let n = g.nodes();
-    // The edges into each node, by a counting sort.
-    let mut first = vec![0u32; n + 1];
-    for e in &g.edges {
-        first[e.to as usize + 1] += 1;
-    }
-    for i in 0..n {
-        first[i + 1] += first[i];
-    }
-    let mut next = first.clone();
-    let mut into = vec![(0u32, 0u32); g.edges.len()];
-    for v in 0..n as u32 {
-        for i in g.first[v as usize]..g.first[v as usize + 1] {
-            let slot = &mut next[g.edges[i as usize].to as usize];
-            into[*slot as usize] = (v, i);
+impl Arcs {
+    /// Each node's arcs, in and out, with the avoid flags if [`Params::flags`]; loops left out
+    /// and parallel arcs pruned.
+    pub fn new(g: &Csr, p: &Params) -> Self {
+        let start = Instant::now();
+        let mask = if p.flags { AVOID } else { 0 };
+        let n = g.nodes();
+        // The edges into each node, by a counting sort.
+        let mut first = vec![0u32; n + 1];
+        for e in &g.edges {
+            first[e.to as usize + 1] += 1;
+        }
+        for i in 0..n {
+            first[i + 1] += first[i];
+        }
+        let mut next = first.clone();
+        let mut into = vec![0u32; g.edges.len()];
+        for (i, e) in g.edges.iter().enumerate() {
+            let slot = &mut next[e.to as usize];
+            into[*slot as usize] = i as u32;
             *slot += 1;
         }
-    }
-    drop(next);
-    let arc = |other, i: u32, dir| {
-        let e = &g.edges[i as usize];
-        Arc {
-            other,
-            weight: e.weight(),
-            mid: i,
-            bits: e.flags & mask | dir,
-        }
-    };
-    (0..n as u32)
-        .into_par_iter()
-        .map(|v| {
-            let mut list = Vec::new();
+        drop(next);
+        let arc = |other, i: u32, dir| {
+            let e = &g.edges[i as usize];
+            Arc {
+                other,
+                weight: e.weight(),
+                mid: i,
+                bits: e.flags & mask | dir,
+            }
+        };
+        let lists = Lists::new(n, |v, list| {
             for i in g.first[v as usize]..g.first[v as usize + 1] {
                 let to = g.edges[i as usize].to;
                 if to != v {
-                    insert(&mut list, arc(to, i, OUT));
+                    insert(list, arc(to, i, OUT));
                 }
             }
-            for &(from, i) in &into[first[v as usize] as usize..first[v as usize + 1] as usize] {
+            for &i in &into[first[v as usize] as usize..first[v as usize + 1] as usize] {
+                let from = g.source(i);
                 if from != v {
-                    insert(&mut list, arc(from, i, IN));
+                    insert(list, arc(from, i, IN));
                 }
             }
-            list.shrink_to_fit();
-            list
-        })
-        .collect()
-}
-
-/// The up and down edges from the contracted nodes' lists, which hold their arcs to the
-/// nodes contracted after them.
-fn hierarchy(lists: Vec<Vec<Arc>>) -> (ChCsr, ChCsr) {
-    let csr = |dir: u8| {
-        let mut first = Vec::with_capacity(lists.len() + 1);
-        let mut edges = Vec::new();
-        first.push(0);
-        for list in &lists {
-            edges.extend(list.iter().filter(|a| a.bits & dir != 0).map(|a| ChEdge {
-                other: a.other,
-                weight: a.weight,
-                mid: a.mid,
-                flags: a.bits & (AVOID | SHORTCUT),
-            }));
-            first.push(edges.len() as u32);
+        });
+        Arcs {
+            lists,
+            nodes: n,
+            base_edges: g.edges.len() as u64,
+            start,
         }
-        edges.shrink_to_fit();
-        ChCsr { first, edges }
-    };
-    let up = csr(OUT);
-    let down = csr(IN);
-    (up, down)
+    }
 }
 
 pub fn print_stats(s: &Stats) {

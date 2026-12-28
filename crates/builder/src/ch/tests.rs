@@ -23,10 +23,15 @@ fn graph(nodes: usize, list: &[(u32, u32, u32, u8)]) -> Csr {
     Csr::from_edges(nodes, list)
 }
 
+fn contracted(g: &Csr, p: &Params) -> Ch {
+    let dir = tempfile::tempdir().unwrap();
+    contract(Arcs::new(g, p), p, &|what: &str| dir.path().join(what)).unwrap()
+}
+
 /// Checks every pair and every combination of avoided flags against Dijkstra, and that each
 /// route unpacks to a chain of base edges of its weight that avoids the flags.
 fn check_all(g: &Csr, p: &Params) -> Ch {
-    let ch = contract(g, p);
+    let ch = contracted(g, p);
     let n = g.nodes() as u32;
     let mut dist = vec![u32::MAX; n as usize];
     for s in 0..n {
@@ -122,7 +127,7 @@ fn without_flags_avoiding_is_not_possible_but_routes_match() {
         flags: false,
         ..Params::default()
     };
-    let ch = contract(&g, &p);
+    let ch = contracted(&g, &p);
     let mut dist = vec![u32::MAX; g.nodes()];
     for s in 0..g.nodes() as u32 {
         for t in 0..g.nodes() as u32 {
@@ -170,8 +175,9 @@ fn parallel_edges_keep_only_the_undominated() {
             (0, 0, 1, 0),     // a loop: left out
         ],
     );
-    let lists = arcs(&g, AVOID);
-    let out: Vec<(u32, u8)> = lists[0]
+    let lists = Arcs::new(&g, &Params::default()).lists;
+    let out: Vec<(u32, u8)> = lists
+        .at(0)
         .iter()
         .map(|a| (a.weight, a.bits & AVOID))
         .collect();
@@ -211,4 +217,19 @@ fn restricted_entry_penalty_is_in_the_weight() {
     );
     let ch = check_all(&g, &Params::default());
     assert_eq!(query(&ch, &g, 0, 2, 0).unwrap().weight, 50);
+}
+
+#[test]
+fn the_kth_priority_is_that_of_a_sorted_list() {
+    let mut rng = Rng::new(3);
+    // Close together, and far apart, where counting does not reach.
+    for spread in [5, 3_000, 1_000_000] {
+        let prio: Vec<i64> = (0..5000).map(|_| rng.below(spread) as i64 - 40).collect();
+        let nodes: Vec<u32> = (0..5000).filter(|v| v % 3 > 0).collect();
+        let mut sorted: Vec<i64> = nodes.iter().map(|&v| prio[v as usize]).collect();
+        sorted.sort_unstable();
+        for k in [0, 1, 33, 1000, nodes.len() - 1] {
+            assert_eq!(kth_priority(&nodes, &prio, k), sorted[k]);
+        }
+    }
 }

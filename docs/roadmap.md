@@ -74,7 +74,7 @@ Addresses are stored grouped by street, as sorted, delta-encoded runs of house n
 | Compatibility | App and packs change together: a new app need not read old packs, nor an old app new ones (owner, 2026-12-26). |
 | Routing | **Contraction hierarchy, cars only**, with one-ways, turn restrictions, `maxspeed`, and avoiding tolls and ferries. "Avoid this area" would need customizable routing. |
 | Search | An `fst` index over normalized tokens, an admin hierarchy, and a spatial grid for "what's here". One normalizer for builder and app. |
-| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 30 minutes and 30 GiB of RAM; 8.0 aims for 16 GB machines. |
+| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 30 minutes and 21 GiB of RAM; 8.0 aims for 16 GB machines. |
 | Portable app | Config, pins and trips live next to the executable. The app makes no network calls at all. |
 | Panics | Release builds abort: unwinding crashes the Latitude E6430 at start-up ([phase 5 step 5.14](dev/phase5-plan.md)). So damaged data must be an error, never a panic. |
 
@@ -167,7 +167,7 @@ Measure from a cold stick and on the old laptops before and after.
 - **Silent data loss in the builder.** The review found four cases that had gone unnoticed; 8.1 makes them visible.
 - **Address licensing.** Some OpenAddresses sources restrict resale, commercial use or redistribution, and many name no license. That is fine while everyone builds their own maps. Handing out built packs, even free, would need a list of sources to leave out first (review 1); `--exclude-license` only matches license names.
 - **Old hardware.** The E6430 and Windows machines are only tested by hand, so changes to graphics or tile sizes need a check there.
-- **Builder resources.** North America needs about 35 GB of input and 30 GiB of RAM, too much for most machines until 8.0 is done.
+- **Builder resources.** North America needs about 35 GB of input and 21 GiB of RAM, too much for most machines until 8.0 is done.
 
 ## 8. Licensing
 - The app code is dual-licensed `MIT OR Apache-2.0`. CoMaps is Apache-2.0, so its ideas and code can be borrowed.

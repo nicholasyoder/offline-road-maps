@@ -35,7 +35,7 @@ use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::admin::{self, Admin};
 use crate::geom::{self, P};
 use crate::pbf::Pbf;
-use crate::spill::Spill;
+use crate::spill::{self, Spill};
 use crate::{peak_rss_mib, release_memory};
 
 /// Ways are cut into pieces at most about this long, so a long way can be split.
@@ -1307,9 +1307,7 @@ pub fn run(args: StreetsArgs, work_dir: &Path) -> Result<()> {
     let pbf = Pbf::open(&args.input)?;
     let admin = admin::load(&pbf)?;
     let t = Instant::now();
-    let temp = work_dir.join("tmp");
-    std::fs::create_dir_all(&temp).with_context(|| format!("create {}", temp.display()))?;
-    let ways = osm::read_streets(&pbf, &|what| temp.join(format!("streets-{what}.spill")))?;
+    let ways = osm::read_streets(&pbf, &spill::paths(work_dir, "streets")?)?;
     let read_s = t.elapsed().as_secs_f64();
     eprintln!(
         "  streets: {} ways read in {read_s:.1} s, peak RSS {:.0} MiB",

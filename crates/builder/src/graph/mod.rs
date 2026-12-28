@@ -8,6 +8,11 @@
 //! [`read`] reads the PBF in three passes (restrictions, ways, nodes) into an [`Input`], and
 //! [`build`] makes the [`Graph`] from it, so tests can build an input by hand.
 //!
+//! **Memory.** The ways of North America, with the IDs and locations of their nodes, stay on
+//! disk and are read a chunk at a time, twice: to find the graph's nodes, and to cut the ways
+//! into edges ([`Part`]). The edges go to disk too until they can be put in order
+//! (`docs/dev/builder-memory-plan.md`, M7).
+//!
 //! Each stretch of a way between two graph nodes is a [`Segment`], with its geometry
 //! simplified to 2 m; its one or two directed edges point to it. The segments, the ways'
 //! classes and labels, and the exit numbers are what the pack's `RGEO`, `RNAM` and `RJCT`
@@ -24,13 +29,13 @@ mod scc;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
-use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::Args;
 use omp_core::geo;
 use omp_core::profile::{self, FERRY, TOLL};
@@ -41,7 +46,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::geom::{self, P};
 use crate::pbf::Pbf;
-use crate::pbf::nodes::{NodeRanks, NodeSet};
+use crate::pbf::locate::{Located, Node};
+use crate::pbf::nodes::{NodeSet, RankedLocations};
+use crate::spill::{self, Spill, SpillPath};
 use crate::{mib, peak_rss_mib};
 pub use read::{ReadStats, read};
 pub use restrict::RestrictionStats;
@@ -61,8 +68,13 @@ pub const SHIFT: u32 = omp_core::route::SHIFT;
 /// prefers the large network (OSRM's `small_component_size`).
 pub const SMALL_COMPONENT: u32 = 1000;
 
+/// Node and way IDs are looked up for every node of every way, so with a fast hash.
+pub type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
+/// What the profile does with nodes, by their IDs.
+pub type Nodes = HashMap<i64, profile::Node>;
+
 /// How a car may use one direction of a way: km/h (0 = not at all) and edge flags.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dir {
     pub kmh: f32,
     pub flags: u8,
@@ -116,7 +128,7 @@ impl Default for Labels {
     fn default() -> Self {
         Labels {
             list: vec![Label::default()],
-            index: HashMap::from([(Label::default(), 0)]),
+            index: HashMap::from_iter([(Label::default(), 0)]),
         }
     }
 }
@@ -134,7 +146,7 @@ impl Labels {
 }
 
 /// A way the car profile keeps.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WayIn {
     pub id: i64,
     /// Along the way's nodes, and against them.
@@ -142,13 +154,15 @@ pub struct WayIn {
     /// A ferry's crossing time from its `duration`.
     pub duration_s: Option<f32>,
     pub ferry: bool,
-    pub info: WayInfo,
-    /// Its nodes in [`Input::refs`] and [`Input::coords`].
-    pub refs: Range<usize>,
+    /// [`WayInfo`]'s; the label is in [`Input::way_labels`].
+    pub class: u8,
+    pub roundabout: bool,
+    /// How many nodes it has.
+    pub refs: usize,
 }
 
 impl WayIn {
-    pub fn new(id: i64, way: &profile::Way, info: WayInfo, refs: Range<usize>) -> Self {
+    pub fn new(id: i64, way: &profile::Way, class: u8, roundabout: bool, refs: usize) -> Self {
         let dir = |d: Option<profile::Direction>| {
             d.map_or(Dir::default(), |d| Dir {
                 kmh: d.kmh as f32,
@@ -160,7 +174,8 @@ impl WayIn {
             dirs: [dir(way.forward), dir(way.backward)],
             duration_s: way.duration_s.map(|d| d as f32),
             ferry: way.ferry,
-            info,
+            class,
+            roundabout,
             refs,
         }
     }
@@ -186,15 +201,14 @@ pub struct RestrictionIn {
 
 /// What [`read`] gives [`build`].
 pub struct Input {
-    /// Sorted by ID.
-    pub ways: Vec<WayIn>,
-    /// The ways' node IDs, and their locations.
-    pub refs: Vec<i64>,
-    pub coords: Vec<P>,
+    /// In order of their IDs if the file is; with nodes that may not be in the file.
+    pub ways: Located<WayIn>,
     /// The nodes on those ways that the profile does something with.
-    pub nodes: HashMap<i64, profile::Node>,
+    pub nodes: Nodes,
     pub restrictions: Vec<RestrictionIn>,
     pub labels: Labels,
+    /// The labels of the ways that have one, by way ID.
+    pub way_labels: HashMap<i64, u32>,
     /// `highway=motorway_junction` nodes with a `ref`: their exit numbers.
     pub junctions: Vec<(i64, String)>,
     pub read: ReadStats,
@@ -246,7 +260,13 @@ impl Csr {
         &self.edges[self.first[v as usize] as usize..self.first[v as usize + 1] as usize]
     }
 
+    /// The node an edge leaves.
+    pub fn source(&self, edge: u32) -> u32 {
+        self.first.partition_point(|&f| f <= edge) as u32 - 1
+    }
+
     /// From edges in any order, with their source nodes.
+    #[cfg(test)]
     pub(crate) fn from_edges(nodes: usize, list: Vec<(u32, Edge)>) -> Csr {
         let mut first = vec![0u32; nodes + 1];
         for (from, _) in &list {
@@ -443,17 +463,17 @@ pub struct Stats {
 pub const MAX_UTURN_S: u32 = 3600;
 
 /// Reads the PBF and builds its graph, with a U-turn penalty of `uturn_s` seconds (0: none).
-pub fn make(pbf: &Pbf, uturn_s: u32) -> Result<Graph> {
+/// `path` gives the paths of spill files.
+pub fn make(pbf: &Pbf, uturn_s: u32, path: SpillPath) -> Result<Graph> {
     let t = Instant::now();
-    let input = read(pbf)?;
+    let input = read(pbf, path)?;
     let read_s = t.elapsed().as_secs_f64();
     eprintln!(
-        "  graph read: {} ways, {} node refs, {read_s:.1} s, peak RSS {:.0} MiB",
-        input.ways.len(),
-        input.refs.len(),
+        "  graph read: {} nodes with tags that matter, {read_s:.1} s, peak RSS {:.0} MiB",
+        input.nodes.len(),
         peak_rss_mib()
     );
-    let mut g = build(input, uturn_s);
+    let mut g = build(input, uturn_s, path)?;
     g.stats.read_s = read_s;
     g.stats.peak_rss_mib = peak_rss_mib();
     Ok(g)
@@ -472,45 +492,109 @@ fn travel_s(w: &WayIn, d: Dir, metres: f64, total: f64) -> f64 {
     }
 }
 
-/// The graph of `input`, with a U-turn penalty of `uturn_s` seconds at junctions (0: none).
-pub fn build(mut input: Input, uturn_s: u32) -> Graph {
-    assert!(
-        uturn_s <= MAX_UTURN_S,
-        "U-turn penalty over {MAX_UTURN_S} s"
-    );
-    let start = Instant::now();
-    let mut stats = Stats {
-        read: std::mem::take(&mut input.read),
-        uturn_penalty_s: uturn_s,
-        ..Stats::default()
+/// A way's nodes and their locations.
+type WayNodes = (Vec<i64>, Vec<P>);
+
+/// Each way of a chunk read back from disk, with its nodes that are in the file and their
+/// locations; `None` if they are fewer than two.
+fn with_nodes(
+    ways: Vec<WayIn>,
+    nodes: Vec<Node>,
+) -> impl Iterator<Item = (WayIn, Option<WayNodes>)> {
+    let mut nodes = nodes.into_iter();
+    ways.into_iter().map(move |w| {
+        let found = nodes.by_ref().take(w.refs);
+        let (refs, pts): WayNodes = found.filter_map(|(id, p)| Some((id, p?))).unzip();
+        let usable = refs.len() >= 2;
+        (w, usable.then_some((refs, pts)))
+    })
+}
+
+/// The graph's nodes, before restrictions: nodes on two ways (or twice on one), way ends and
+/// blocking barriers. Also returns the ferries left out, by their IDs.
+fn find_nodes(input: &Input, stats: &mut Stats) -> Result<(NodeSet, HashSet<i64>)> {
+    #[derive(Default)]
+    struct Seen {
+        roads: u64,
+        short: u64,
+        missing: u64,
+        ferries: Vec<(i64, Vec<i64>)>,
+        /// The nodes of the ways that have one twice.
+        repeating: Vec<Vec<i64>>,
+    }
+    fn repeats(refs: &[i64], sorted: &mut Vec<i64>) -> bool {
+        sorted.clear();
+        sorted.extend_from_slice(refs);
+        sorted.sort_unstable();
+        sorted.windows(2).any(|w| w[0] == w[1])
+    }
+    let (seen, at) = (NodeSet::new(), NodeSet::new());
+    let mark = |r: &[i64]| -> Result<()> {
+        for &id in r {
+            if seen.insert(id)? {
+                at.insert(id)?;
+            }
+        }
+        at.insert(r[0])?;
+        at.insert(r[r.len() - 1])?;
+        Ok(())
     };
-    let refs = |w: &WayIn| &input.refs[w.refs.clone()];
+    // Only the roads: which nodes ferries may end at depends on them.
+    let all = Mutex::new(Seen::default());
+    input.ways.for_each_node(|ways, nodes| {
+        let mut out = Seen {
+            missing: nodes.iter().filter(|n| n.1.is_none()).count() as u64,
+            ..Seen::default()
+        };
+        let mut sorted = Vec::new();
+        for (w, found) in with_nodes(ways, nodes) {
+            let Some((refs, _)) = found else {
+                out.short += 1;
+                continue;
+            };
+            if w.ferry {
+                out.ferries.push((w.id, refs));
+                continue;
+            }
+            out.roads += 1;
+            mark(&refs)?;
+            if repeats(&refs, &mut sorted) {
+                out.repeating.push(refs);
+            }
+        }
+        let mut all = all.lock().unwrap();
+        all.roads += out.roads;
+        all.short += out.short;
+        all.missing += out.missing;
+        all.ferries.extend(out.ferries);
+        all.repeating.extend(out.repeating);
+        Ok(())
+    })?;
+    let mut all = all.into_inner().unwrap();
+    stats.read.dropped_short = all.short;
+    stats.read.missing_node_refs = all.missing;
 
     // Ferries must meet a road at both ends, or another ferry that does: a crossing is
     // often mapped as several ways that meet at sea (step 3.5 found all of BC Ferries'
     // Swartz Bay routes left out by a test of each way alone). Ferries with an end that
     // meets neither are dropped until none is left.
-    let ends: HashSet<i64> = input
-        .ways
+    let last = |r: &[i64]| r[r.len() - 1];
+    let ends: HashSet<i64> = all
+        .ferries
         .iter()
-        .filter(|w| w.ferry)
-        .flat_map(|w| [refs(w)[0], *refs(w).last().unwrap()])
+        .flat_map(|(_, r)| [r[0], last(r)])
         .collect();
-    let met: HashSet<i64> = input
-        .ways
+    let met: HashSet<i64> = ends
         .iter()
-        .filter(|w| !w.ferry)
-        .flat_map(|w| refs(w).iter().copied().filter(|id| ends.contains(id)))
+        .copied()
+        .filter(|&id| seen.contains(id))
         .collect();
-    let ferries: Vec<usize> = (0..input.ways.len())
-        .filter(|&i| input.ways[i].ferry)
-        .collect();
-    let mut kept: HashSet<usize> = ferries.iter().copied().collect();
+    let mut kept: Vec<&(i64, Vec<i64>)> = all.ferries.iter().collect();
     loop {
         // How many kept ferries pass through each end node.
-        let mut on: HashMap<i64, u32> = HashMap::new();
-        for &i in &kept {
-            for &id in refs(&input.ways[i]) {
+        let mut on: HashMap<i64, u32> = HashMap::default();
+        for (_, r) in &kept {
+            for &id in r {
                 if ends.contains(&id) {
                     *on.entry(id).or_default() += 1;
                 }
@@ -518,110 +602,121 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
         }
         let ok = |id: i64| met.contains(&id) || on.get(&id).is_some_and(|&n| n > 1);
         let before = kept.len();
-        kept.retain(|&i| {
-            let r = refs(&input.ways[i]);
-            ok(r[0]) && ok(*r.last().unwrap())
-        });
+        kept.retain(|(_, r)| ok(r[0]) && ok(last(r)));
         if kept.len() == before {
             break;
         }
     }
-    let before = input.ways.len();
-    let ways = std::mem::take(&mut input.ways);
-    let ways: Vec<WayIn> = ways
-        .into_iter()
-        .enumerate()
-        .filter(|(i, w)| !w.ferry || kept.contains(i))
-        .map(|(_, w)| w)
-        .collect();
-    stats.ferries_unconnected = (before - ways.len()) as u64;
-    stats.ways = ways.len() as u64;
-
-    // Graph nodes: nodes on two ways (or twice on one), way ends and blocking barriers.
-    // `read` put every ID in a node set already, so they fit.
-    let (seen, at) = (NodeSet::new(), NodeSet::new());
-    let mark = |set: &NodeSet, id| set.insert(id).expect("node IDs fit a node set");
-    for w in &ways {
-        let r = refs(w);
-        for &id in r {
-            if mark(&seen, id) {
-                mark(&at, id);
-            }
+    stats.ways = all.roads + kept.len() as u64;
+    stats.ferries_unconnected = (all.ferries.len() - kept.len()) as u64;
+    let mut left_out: HashSet<i64> = all.ferries.iter().map(|f| f.0).collect();
+    for (id, r) in kept {
+        left_out.remove(id);
+        mark(r)?;
+        if repeats(r, &mut Vec::new()) {
+            all.repeating.push(r.clone());
         }
-        mark(&at, r[0]);
-        mark(&at, r[r.len() - 1]);
     }
+
     for (&id, n) in &input.nodes {
         if n.block && seen.contains(id) {
-            mark(&at, id);
+            at.insert(id)?;
         }
     }
     // A stretch that leaves a node and comes back to it with no graph node between (a loop
-    // drive) gets its middle node too, so it is not left out as a loop.
-    for w in &ways {
-        let r = refs(w);
+    // drive) gets its middle node too, so it is not left out as a loop. That node is on no
+    // other way, so the order of the ways does not matter.
+    for r in &all.repeating {
         let mut i = 0;
         for k in 1..r.len() {
             if at.contains(r[k]) {
                 if r[k] == r[i] && k > i + 1 {
-                    mark(&at, r[(i + k) / 2]);
+                    at.insert(r[(i + k) / 2])?;
                 }
                 i = k;
             }
         }
     }
-    drop(seen);
-    let ranks = NodeRanks::new(at);
-    let mut coords = vec![[0u32; 2]; ranks.len() as usize];
+    Ok((at, left_out))
+}
 
-    // Edges, way by way. A blocking barrier's first edge uses its node; later ones get a copy.
-    let members: HashSet<i64> = input
-        .restrictions
-        .iter()
-        .flat_map(|r| {
-            let via = match &r.via {
-                Via::Node(_) => &[][..],
-                Via::Ways(w) => &w[..],
-            };
-            r.from.iter().chain(via).chain(&r.to).copied()
-        })
-        .collect();
-    let mut seqs: HashMap<i64, Vec<u32>> = HashMap::new();
-    let mut blocked_used: HashSet<u32> = HashSet::new();
-    let mut list: Vec<(u32, Edge)> = Vec::new();
-    let (mut segments, mut geo, mut geo_end) = (Vec::new(), Vec::new(), Vec::new());
-    for (wi, w) in ways.iter().enumerate() {
-        let r = refs(w);
-        let pts = &input.coords[w.refs.clone()];
-        let total: f64 = pts.windows(2).map(|p| geo::dist_m(p[0], p[1])).sum();
-        let node = |k: usize| input.nodes.get(&r[k]);
-        let mut id_at = |k: usize, coords: &mut Vec<P>| -> u32 {
-            let rank = ranks.rank(r[k]).expect("graph node") as u32;
-            coords[rank as usize] = pts[k];
-            if node(k).is_some_and(|n| n.block) && !blocked_used.insert(rank) {
-                coords.push(pts[k]);
-                stats.barrier_nodes += 1;
-                return coords.len() as u32 - 1;
+/// In a [`Part`]'s node numbers: a visit to a blocking barrier, by its index in
+/// [`Part::barriers`].
+const BARRIER: u32 = 1 << 31;
+
+/// A chunk of ways cut into segments and edges. The numbers of its ways and segments start
+/// at 0, and those of the barriers' ends are not known yet.
+#[derive(Default)]
+struct Part {
+    ways: Vec<i64>,
+    info: Vec<WayInfo>,
+    segments: Vec<Segment>,
+    segment_points: u64,
+    geo: Vec<u8>,
+    geo_end: Vec<u64>,
+    loops: u64,
+    /// With their source nodes.
+    edges: Vec<(u32, Edge)>,
+    /// The blocking barriers in the order the ways come to them, by rank: each road leading
+    /// to one ends at its own copy.
+    barriers: Vec<u32>,
+    /// The graph nodes along each way that a restriction names.
+    seqs: Vec<(i64, Vec<u32>)>,
+}
+
+/// What [`Cutter::cut`] needs of all ways.
+struct Cutter<'a> {
+    input: &'a Input,
+    /// The graph's nodes, and their locations once a way has been cut at them.
+    nodes: &'a RankedLocations,
+    left_out: &'a HashSet<i64>,
+    /// The ways in restrictions.
+    members: &'a HashSet<i64>,
+}
+
+impl Cutter<'_> {
+    /// The graph node at `id`, if it is one.
+    fn node_at(&self, id: i64, tags: Option<&profile::Node>, part: &mut Part) -> Option<u32> {
+        let rank = self.nodes.rank(id)? as u32;
+        Some(match tags.is_some_and(|n| n.block) {
+            true => {
+                part.barriers.push(rank);
+                BARRIER | (part.barriers.len() as u32 - 1)
             }
-            rank
-        };
+            false => rank,
+        })
+    }
+
+    fn cut(&self, w: &WayIn, r: &[i64], pts: &[P], part: &mut Part) {
+        let way = part.ways.len() as u32;
+        part.ways.push(w.id);
+        part.info.push(WayInfo {
+            class: w.class,
+            roundabout: w.roundabout,
+            label: self.input.way_labels.get(&w.id).copied().unwrap_or(0),
+        });
+        let total: f64 = pts.windows(2).map(|p| geo::dist_m(p[0], p[1])).sum();
+        let tags: Vec<Option<&profile::Node>> =
+            r.iter().map(|id| self.input.nodes.get(id)).collect();
         let mut seq = Vec::new();
-        let (mut i, mut a, mut len) = (0, id_at(0, &mut coords), 0.0);
+        self.nodes.set(r[0], pts[0]);
+        let mut a = self.node_at(r[0], tags[0], part).expect("graph node");
+        let (mut i, mut len) = (0, 0.0);
         for k in 1..r.len() {
             len += geo::dist_m(pts[k - 1], pts[k]);
-            if ranks.rank(r[k]).is_none() {
+            let Some(b) = self.node_at(r[k], tags[k], part) else {
                 continue;
-            }
-            let b = id_at(k, &mut coords);
+            };
+            self.nodes.set(r[k], pts[k]);
             seq.push(a);
             if a == b {
-                stats.loops += 1;
+                part.loops += 1;
             } else {
                 // The segment runs the way's direction unless only the way back is open.
                 let reversed = w.dirs[0].kmh <= 0.0;
-                let sid = segments.len() as u32;
-                segments.push(Segment {
-                    way: wi as u32,
+                let sid = part.segments.len() as u32;
+                part.segments.push(Segment {
+                    way,
                     vertex: ((i + k) / 2) as u32,
                     metres: len as f32,
                 });
@@ -629,9 +724,9 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
                 if reversed {
                     line.reverse();
                 }
-                stats.segment_points += line.len() as u64;
-                encode_points(&line, &mut geo);
-                geo_end.push(geo.len() as u64);
+                part.segment_points += line.len() as u64;
+                encode_points(&line, &mut part.geo);
+                part.geo_end.push(part.geo.len() as u64);
                 // Forward enters nodes i+1..=k; backward enters k-1..=i.
                 for (fwd, from, to, nodes) in [(true, a, b, i + 1..k + 1), (false, b, a, i..k)] {
                     let d = w.dirs[usize::from(!fwd)];
@@ -639,7 +734,7 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
                         continue;
                     }
                     let (mut delay, mut flags) = (0, d.flags);
-                    for n in nodes.filter_map(node) {
+                    for n in tags[nodes].iter().flatten() {
                         if !n.block
                             && if fwd {
                                 n.applies.forward()
@@ -664,68 +759,239 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
                         flags,
                         uturn_ds: 0,
                     };
-                    list.push((from, e));
+                    part.edges.push((from, e));
                 }
             }
             (i, len) = (k, 0.0);
             a = match k + 1 < r.len() {
-                true => id_at(k, &mut coords),
+                true => self.node_at(r[k], tags[k], part).expect("graph node"),
                 false => b,
             };
         }
         seq.push(a);
-        if members.contains(&w.id) {
-            seqs.insert(w.id, seq);
+        if self.members.contains(&w.id) {
+            part.seqs.push((w.id, seq));
         }
     }
-    let n = coords.len();
+}
+
+/// The edges of `spill` by source node, given how many each node has (at the next index).
+/// Those entering restricted roads from an open one get [`ENTRY`]: they cost the penalty.
+fn sort_edges(mut first: Vec<u32>, open: &[bool], spill: Spill<(u32, Edge)>) -> Result<Csr> {
+    for i in 1..first.len() {
+        first[i] += first[i - 1];
+    }
+    let mut next = first.clone();
+    let blank = Edge {
+        to: 0,
+        time_ds: 0,
+        seg: 0,
+        flags: 0,
+        uturn_ds: 0,
+    };
+    let mut edges = vec![blank; spill.len()];
+    for batch in spill.batches() {
+        for (from, mut e) in batch? {
+            if e.flags & RESTRICTED != 0 && open[from as usize] {
+                e.flags |= ENTRY;
+            }
+            let slot = &mut next[from as usize];
+            edges[*slot as usize] = e;
+            *slot += 1;
+        }
+    }
+    Ok(Csr { first, edges })
+}
+
+/// Edges in memory before they go to disk, and per chunk of their file.
+const EDGE_BATCH: usize = 1 << 22;
+const EDGE_CHUNK: usize = 1 << 16;
+
+/// Bytes of the segments' points per chunk of their file.
+const GEO_CHUNK: usize = 1 << 20;
+
+/// The graph of `input`, with a U-turn penalty of `uturn_s` seconds at junctions (0: none).
+/// `path` gives the paths of spill files.
+pub fn build(mut input: Input, uturn_s: u32, path: SpillPath) -> Result<Graph> {
+    assert!(
+        uturn_s <= MAX_UTURN_S,
+        "U-turn penalty over {MAX_UTURN_S} s"
+    );
+    let start = Instant::now();
+    let mut stats = Stats {
+        read: std::mem::take(&mut input.read),
+        uturn_penalty_s: uturn_s,
+        ..Stats::default()
+    };
+    let (at, left_out) = find_nodes(&input, &mut stats)?;
+    crate::release_memory();
+    let nodes = RankedLocations::new(at);
+    ensure!(
+        nodes.len() < BARRIER as usize,
+        "too many nodes for the graph"
+    );
+
+    // Edges, way by way.
+    let members: HashSet<i64> = input
+        .restrictions
+        .iter()
+        .flat_map(|r| {
+            let via = match &r.via {
+                Via::Node(_) => &[][..],
+                Via::Ways(w) => &w[..],
+            };
+            r.from.iter().chain(via).chain(&r.to).copied()
+        })
+        .collect();
+    let cutter = Cutter {
+        input: &input,
+        nodes: &nodes,
+        left_out: &left_out,
+        members: &members,
+    };
+    let mut seqs: HashMap<i64, Vec<u32>> = HashMap::default();
+    // A blocking barrier's first edge uses its node; later ones get a copy, numbered after
+    // all the nodes. The barriers used, and the ranks of the copies.
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut extra: Vec<u32> = Vec::new();
+    // Per node, its edges (for now at the next index), and whether a road open to all
+    // touches it.
+    let mut first = vec![0u32; nodes.len() + 1];
+    let mut open = vec![false; nodes.len()];
+    let mut spill: Spill<(u32, Edge)> = Spill::create(&path("edges"), EDGE_CHUNK)?;
+    let mut list: Vec<(u32, Edge)> = Vec::new();
+    let (mut way_ids, mut way_info) = (Vec::new(), Vec::new());
+    let (mut segments, mut geo, mut geo_end) = (Vec::new(), Vec::new(), Vec::new());
+    input.ways.in_order(
+        |ways, nodes| {
+            let mut part = Part::default();
+            for (w, found) in with_nodes(ways, nodes) {
+                if let Some((refs, pts)) = found
+                    && !(w.ferry && cutter.left_out.contains(&w.id))
+                {
+                    cutter.cut(&w, &refs, &pts, &mut part);
+                }
+            }
+            Ok(part)
+        },
+        |part| {
+            let ends: Vec<u32> = part
+                .barriers
+                .into_iter()
+                .map(|rank| match used.insert(rank) {
+                    true => rank,
+                    false => {
+                        extra.push(rank);
+                        first.push(0);
+                        open.push(false);
+                        open.len() as u32 - 1
+                    }
+                })
+                .collect();
+            let node = |v: u32| match v & BARRIER {
+                0 => v,
+                _ => ends[(v ^ BARRIER) as usize],
+            };
+            let (way0, seg0, geo0) = (
+                way_ids.len() as u32,
+                segments.len() as u32,
+                geo.len() as u64,
+            );
+            way_ids.extend(part.ways);
+            way_info.extend(part.info);
+            segments.extend(part.segments.into_iter().map(|s| Segment {
+                way: s.way + way0,
+                ..s
+            }));
+            geo.extend(part.geo);
+            geo_end.extend(part.geo_end.into_iter().map(|e| e + geo0));
+            stats.segment_points += part.segment_points;
+            stats.loops += part.loops;
+            for (from, e) in part.edges {
+                let (from, to) = (node(from), node(e.to));
+                first[from as usize + 1] += 1;
+                if e.flags & RESTRICTED == 0 {
+                    open[from as usize] = true;
+                    open[to as usize] = true;
+                }
+                let seg = e.seg + (seg0 << 1);
+                list.push((from, Edge { to, seg, ..e }));
+            }
+            for (id, seq) in part.seqs {
+                seqs.insert(id, seq.into_iter().map(node).collect());
+            }
+            if list.len() >= EDGE_BATCH {
+                spill.push(&list)?;
+                list.clear();
+            }
+            Ok(())
+        },
+    )?;
+    spill.push(&list)?;
+    drop((list, used, left_out, members));
+    let n = open.len();
     stats.base_nodes = n as u64;
-    stats.base_edges = list.len() as u64;
+    stats.barrier_nodes = extra.len() as u64;
+    stats.base_edges = spill.len() as u64;
     stats.segments = segments.len() as u64;
     stats.geo_bytes = geo.len() as u64;
+    // The nodes that exit numbers and restrictions name; then the IDs are done with.
+    let rank = |id: i64| nodes.rank(id).map(|r| r as u32);
     let mut junctions: Vec<(u32, String)> = std::mem::take(&mut input.junctions)
         .into_iter()
-        .filter_map(|(id, r)| Some((ranks.rank(id)? as u32, r)))
+        .filter_map(|(id, r)| Some((rank(id)?, r)))
         .collect();
     junctions.sort_unstable();
     junctions.dedup_by_key(|j| j.0);
     stats.junctions = junctions.len() as u64;
-    stats.labels = input.labels.list.len() as u64 - 1;
+    let vias: HashMap<i64, u32> = input
+        .restrictions
+        .iter()
+        .filter_map(|r| match r.via {
+            Via::Node(id) => Some((id, rank(id)?)),
+            Via::Ways(_) => None,
+        })
+        .collect();
+    let mut coords = nodes.into_locations();
+    for rank in extra {
+        coords.push(coords[rank as usize]);
+    }
+    let Input {
+        restrictions,
+        mut labels,
+        ..
+    } = input;
+    stats.labels = labels.list.len() as u64 - 1;
+    let labels = std::mem::take(&mut labels.list);
+    // The restrictions hold two copies of the edges, so the segments wait on disk.
+    let segments = Spill::write(&path("graph-segments"), segments)?;
+    let geo_end = Spill::write(&path("geo-ends"), geo_end)?;
+    let mut parked_geo = Spill::create(&path("geo"), GEO_CHUNK)?;
+    parked_geo.push(&geo)?;
+    drop(geo);
+    crate::release_memory();
 
-    // Entering restricted roads from open ones costs the penalty.
-    let mut open = vec![false; n];
-    for (from, e) in &list {
-        if e.flags & RESTRICTED == 0 {
-            open[*from as usize] = true;
-            open[e.to as usize] = true;
-        }
-    }
-    for (from, e) in &mut list {
-        if e.flags & RESTRICTED != 0 && open[*from as usize] {
-            e.flags |= ENTRY;
-        }
-    }
+    let base = sort_edges(first, &open, spill)?;
     drop(open);
-    let base = Csr::from_edges(n, list);
     stats.build_s = start.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    let way_ids: Vec<i64> = ways.iter().map(|w| w.id).collect();
-    let way_info: Vec<WayInfo> = ways.iter().map(|w| w.info).collect();
-    drop(ways);
-    let via_rank = |id: i64| ranks.rank(id).map(|r| r as u32);
+    let via_rank = |id: i64| vias.get(&id).copied();
     let (csr, copy_of, forbidden) = restrict::apply(
         base,
         &seqs,
         via_rank,
-        &input.restrictions,
+        &restrictions,
         (uturn_s * 10) as u16,
         &mut stats.restrictions,
     );
-    drop(ranks);
+    drop((seqs, vias, restrictions));
     for &c in &copy_of {
         coords.push(coords[c as usize]);
     }
+    crate::release_memory();
+    let (segments, geo_end) = (segments.read()?, geo_end.read()?);
+    let geo = parked_geo.read()?;
     stats.restrict_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
@@ -756,7 +1022,7 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
     stats.restricted_edges = count(RESTRICTED);
     stats.entry_edges = count(ENTRY);
     stats.max_weight_ds = csr.edges.iter().map(Edge::weight).max().unwrap_or(0);
-    Graph {
+    Ok(Graph {
         csr,
         coords,
         small,
@@ -765,14 +1031,14 @@ pub fn build(mut input: Input, uturn_s: u32) -> Graph {
         copy_of,
         ways: way_ids,
         way_info,
-        labels: std::mem::take(&mut input.labels.list),
+        labels,
         segments,
         geo,
         geo_end,
         junctions,
         stats,
         forbidden,
-    }
+    })
 }
 
 pub fn print_stats(s: &Stats) {
@@ -886,26 +1152,35 @@ struct Report<'a> {
 }
 
 /// `omp-builder graph`: the car routing graph of a PBF, without the rest of `build`.
-pub fn run(args: GraphArgs) -> Result<()> {
+pub fn run(args: GraphArgs, work_dir: &Path) -> Result<()> {
     let start = Instant::now();
     let pbf = Pbf::open(&args.input)?;
+    let path = spill::paths(work_dir, "graph")?;
     if let Some(p) = &args.restrictions_near {
         let p = crate::find::parse_point(p)?;
-        let input = read(&pbf)?;
-        let at: HashMap<i64, P> = input
-            .refs
-            .iter()
-            .copied()
-            .zip(input.coords.iter().copied())
-            .collect();
-        let near = |id: &i64| at.get(id).is_some_and(|&q| geo::dist_m(p, q) <= 50.0);
+        let input = read(&pbf, &path)?;
+        // The nodes near the point, and the ways with one.
+        let near = Mutex::new((HashSet::new(), HashSet::new()));
+        input.ways.for_each_node(|ways, nodes| {
+            for (w, found) in with_nodes(ways, nodes) {
+                let Some((refs, pts)) = found else { continue };
+                for (id, _) in refs
+                    .into_iter()
+                    .zip(pts)
+                    .filter(|&(_, q)| geo::dist_m(p, q) <= 50.0)
+                {
+                    let mut near = near.lock().unwrap();
+                    near.0.insert(id);
+                    near.1.insert(w.id);
+                }
+            }
+            Ok(())
+        })?;
+        let (near_nodes, near_ways) = near.into_inner().unwrap();
         for r in &input.restrictions {
             let hit = match &r.via {
-                Via::Node(n) => near(n),
-                Via::Ways(ws) => input
-                    .ways
-                    .binary_search_by_key(&ws[0], |w| w.id)
-                    .is_ok_and(|i| input.refs[input.ways[i].refs.clone()].iter().any(near)),
+                Via::Node(n) => near_nodes.contains(n),
+                Via::Ways(ws) => near_ways.contains(&ws[0]),
             };
             if hit {
                 println!(
@@ -916,7 +1191,7 @@ pub fn run(args: GraphArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let g = make(&pbf, args.uturn_penalty)?;
+    let g = make(&pbf, args.uturn_penalty, &path)?;
     print_stats(&g.stats);
     if let Some(path) = &args.way_ids {
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);

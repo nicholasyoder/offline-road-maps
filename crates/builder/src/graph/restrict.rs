@@ -17,12 +17,12 @@
 //! them, u0, gets no copy: arriving from u0 reaches the plain node, which then knows it came
 //! from u0. Dead ends and nodes with two roads keep their free U-turn.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use omp_core::profile::Restriction;
 use serde::{Deserialize, Serialize};
 
-use super::{Csr, Edge, RestrictionIn, Via};
+use super::{Csr, Edge, HashMap, RestrictionIn, Via};
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct RestrictionStats {
@@ -280,7 +280,7 @@ impl Trie {
     fn new(n: u32, paths: &[Vec<u32>], approaches: &[[u32; 2]]) -> Trie {
         let mut t = Trie {
             n,
-            child: HashMap::new(),
+            child: HashMap::default(),
             starts: vec![false; n as usize],
             node: Vec::new(),
             prev: Vec::new(),

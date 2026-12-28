@@ -25,7 +25,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M4 Routing sections | **Done** 2026-12-27: 8.7 GiB, was 24.2 |
 | M5 Tiles | **Done** 2026-12-27: 6.9 GiB, was 41.1 |
 | M6 Address merge | **Done** 2026-12-27: 9.8 GiB, was 38.3 |
-| M7 Graph and hierarchy | |
+| M7 Graph and hierarchy | **Done** 2026-12-28: 9.0 and 9.4 GiB, were 36.6 and 28.2 |
 | M8 Search, address tables, finished sections | In progress: finished sections wait on disk (done in M4) |
 | M9 The whole build under the limit | |
 
@@ -276,6 +276,29 @@ Prototype 13.8 GiB, during Texas. Ideas:
 **Done when** the stage peaks at 11 GiB or less, in no more than today's 13 minutes.
 
 ### M7. Graph and hierarchy
+
+> **Done 2026-12-28**, in the commit that adds `ch/arcs.rs`.
+>
+> | North America, full build | Before | Now |
+> |---|---:|---:|
+> | Routing graph, peak of own memory | 36.6 GiB | **9.0 GiB** |
+> | Routing segments, peak | 10.2 GiB (M4) | 9.4 GiB |
+> | Hierarchy, peak | 28.2 GiB | **9.4 GiB** |
+> | Routing sections, peak | 8.7 GiB (M4) | 7.0 GiB |
+> | Graph, time | 229 s | 137 s |
+> | Hierarchy, time | 376 s | 324 s |
+> | Whole build | 2,853 s, 41.1 GiB | 1,859 s, 20.9 GiB |
+>
+> The full North America build without reused stages, and Ohio with and without addresses, are byte-identical to the references; the counts are those above. "Before" is M1's build unless marked; M3 to M6 made part of the whole build's gain.
+>
+> - **Graph:** the ways are joined with their nodes by `pbf::locate`, like the tiles and addresses, and read back twice, a chunk at a time: to find the graph's nodes, and to cut the ways into edges, both in parallel. The edges are sorted from disk. The segments wait on disk while the restrictions hold two copies of the edges.
+> - **Hierarchy:** the graph's edges are freed once the arcs exist (`ch::Arcs`). 16,384 nodes at a time share one vector of arcs, packed again when a quarter is unused. A contracted node's list goes to disk.
+> - The first version peaked at 11.4 GiB, in the early rounds, which contract millions of nodes each: their lists were copied before any were written, and the allocator kept what the rounds freed. Now each chunk is written as it is gathered, and memory is handed back after every round with over a million nodes left.
+> - The prototype's slower hierarchy did not come back; its cause was not looked for.
+> - The graph alone (`omp-builder graph`, before the segments went to disk) ran under a 13 GiB limit including the cache, in 176 s. The hierarchy has not been run under one.
+> - `graph`, `ch` and `route --check` now write temporary files to `tmp` in the work folder.
+> - The saved graph and hierarchy keep their format, so their cache versions are unchanged.
+> - **Left open:** the address tables now set the whole build's peak (20.9 GiB), for M8. The temporary disk's peak was not measured again (M9).
 
 Prototype 13.6 and 13.9 GiB. Ideas:
 - Way references on disk instead of packed in memory (11.1 GiB at that point); a `WayIn` smaller than 64 bytes.

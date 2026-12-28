@@ -22,6 +22,16 @@ use zstd::zstd_safe::CParameter;
 const CHUNK: usize = 1 << 16;
 const LEVEL: i32 = 1;
 
+/// The path of a spill file, from its name.
+pub type SpillPath<'a> = &'a (dyn Fn(&str) -> PathBuf + 'a);
+
+/// Paths in `<work_dir>/tmp`, which is made, for the spill files of the command `name`.
+pub fn paths(work_dir: &Path, name: &'static str) -> Result<impl Fn(&str) -> PathBuf + use<>> {
+    let temp = work_dir.join("tmp");
+    std::fs::create_dir_all(&temp).with_context(|| format!("create {}", temp.display()))?;
+    Ok(move |what: &str| temp.join(format!("{name}-{what}.spill")))
+}
+
 /// Where a chunk is in its [`SpillFile`].
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Chunk {

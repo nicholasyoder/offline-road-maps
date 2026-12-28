@@ -517,7 +517,7 @@ fn ways_block(block: &PrimitiveBlock, addresses: bool) -> (Vec<WayRec>, Vec<i64>
 /// its numbered nodes among `endpoints`.
 fn nodes_block(
     block: &PrimitiveBlock,
-    node: &dyn Fn(i64, P),
+    node: &dyn Fn(i64, P) -> bool,
     endpoints: &HashSet<i64>,
     addresses: bool,
 ) -> (Vec<Point>, Endpoints) {

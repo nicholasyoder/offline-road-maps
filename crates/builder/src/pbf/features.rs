@@ -695,7 +695,7 @@ fn ways_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, rels: &Rels) {
 }
 
 /// `node` stores a node location.
-fn nodes_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, node: impl Fn(i64, P)) {
+fn nodes_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, node: impl Fn(i64, P) -> bool) {
     let mut tags = Vec::new();
     let visit = |out: &mut Block, id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
         let p = geom::project_e7(lat, lon);

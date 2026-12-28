@@ -24,9 +24,9 @@
 //! 5. The car routing graph ([`graph::make`], step 3.1), its own PBF passes after the
 //!    address and search stages have freed their memory and the finished sections are on
 //!    disk; and its contraction hierarchy ([`ch::contract`], step 3.2), encoded as the
-//!    routing sections ([`routing::sections`], step 3.3). All of the graph but its edges
-//!    waits on disk meanwhile ([`routing::park`]), its segments named by the street table's
-//!    way map.
+//!    routing sections ([`routing::sections`], step 3.3). The graph waits on disk meanwhile
+//!    ([`routing::park`]), its segments named by the street table's way map; the hierarchy
+//!    is made from a copy of its edges ([`ch::Arcs`]).
 //! 6. [`write_pack`]: dictionaries trained once from the whole tile store, then tiles
 //!    compressed and written in zoom, then Hilbert order, then the other sections, the
 //!    routing ones last.
@@ -454,20 +454,22 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     t.stage("sections parked");
     let spill = |what: &str| setup.spill(what);
     let routing = cache::stage(Stages::at(&setup.stages, |s| &s.graph), || {
-        graph::make(&setup.pbf, 0)
+        graph::make(&setup.pbf, 0, &spill)
     })?;
     graph::print_stats(&routing.stats);
     t.stage("routing graph");
     let (csr, parked) = routing::park(routing, &street::WayStreets(way_streets.read()?), &spill)?;
     t.stage("routing segments");
     let hierarchy = cache::stage(Stages::at(&setup.stages, |s| &s.ch), || {
-        Ok(ch::contract(&csr, &ch::Params::default()))
+        let params = ch::Params::default();
+        let arcs = ch::Arcs::new(&csr, &params);
+        drop(csr);
+        ch::contract(arcs, &params, &spill)
     })?;
     ch::print_stats(&hierarchy.stats);
     t.stage("routing CH");
     let params = routing::Params::default();
-    let (route_sections, route_sizes, _) =
-        routing::sections(csr, parked, hierarchy, &params, &spill)?;
+    let (route_sections, route_sizes, _) = routing::sections(parked, hierarchy, &params, &spill)?;
     routing::print_sizes(&route_sizes);
     t.stage("routing sections");
     setup.provenance.finish_hashing()?;

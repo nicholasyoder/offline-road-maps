@@ -180,14 +180,23 @@ impl RankedLocations {
         (v != 0).then(|| unpack(v))
     }
 
-    /// Whether `id` is in the set, found in the file or not.
-    pub fn contains(&self, id: i64) -> bool {
-        self.ranks.set.contains(id)
+    /// `id`'s number in the set, if it is a member, found in the file or not.
+    pub fn rank(&self, id: i64) -> Option<u64> {
+        self.ranks.rank(id)
     }
 
     /// Members of the set, found in the file or not.
     pub fn len(&self) -> usize {
         self.slots.len()
+    }
+
+    /// The members' locations by rank, `[0, 0]` for those not found. Frees the set.
+    pub fn into_locations(self) -> Vec<P> {
+        drop(self.ranks);
+        self.slots
+            .into_iter()
+            .map(|s| unpack(s.into_inner()))
+            .collect()
     }
 }
 

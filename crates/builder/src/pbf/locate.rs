@@ -15,7 +15,6 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 use std::time::Instant;
@@ -30,7 +29,7 @@ use super::nodes::{NodeRanks, NodeSet, pack, unpack};
 use super::{Kinds, Pbf};
 use crate::geom::{self, Deltas, P};
 use crate::mib;
-use crate::spill::{Chunk, SpillFile};
+use crate::spill::{Chunk, SpillFile, SpillPath};
 
 /// Nodes in one range: a table of 3 GiB, which North America fills 5 times.
 const RANGE_NODES: u64 = 400_000_000;
@@ -68,7 +67,7 @@ pub struct Located<W> {
 
 impl<W: Serialize + DeserializeOwned> Ways<W> {
     /// `path`: the path of a spill file by its name.
-    pub fn create(path: &dyn Fn(&str) -> PathBuf) -> Result<Self> {
+    pub fn create(path: SpillPath) -> Result<Self> {
         Ok(Self {
             ways: SpillFile::create(&path("ways"))?,
             refs: SpillFile::create(&path("way-refs"))?,
@@ -99,12 +98,29 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
     }
 
     /// Reads the nodes and joins their locations to the references. `f` sees every block with
-    /// nodes once, and hands the location of each node, needed or not, to its argument.
+    /// nodes once, and hands the location of each node, needed or not, to its argument, which
+    /// returns whether a way needs it.
     pub fn locate(
         self,
         pbf: &Pbf,
-        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P)) -> Result<()> + Sync,
+        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P) -> bool) -> Result<()> + Sync,
     ) -> Result<Located<W>> {
+        let mut join = self.join();
+        if pbf.sorted() {
+            join.in_one_pass(pbf, f)?;
+        } else {
+            join.in_a_pass_per_range(pbf, f)?;
+        }
+        eprintln!(
+            "    locations {:.0} MiB on disk, joined in {:.1} s",
+            mib(join.out.locations.bytes()),
+            join.seconds
+        );
+        Ok(join.out)
+    }
+
+    /// Ready to read the nodes.
+    fn join(self) -> Join<W> {
         let mut chunks = self.chunks.into_inner().unwrap();
         chunks.sort_unstable_by_key(|c| c.0);
         let ranks = NodeRanks::new(self.needed);
@@ -112,7 +128,7 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
         let (starts, firsts): (Vec<i64>, Vec<u64>) = ranges.into_iter().unzip();
         let ends: Vec<u64> = firsts[1..].iter().copied().chain([ranks.len()]).collect();
         let longest = firsts.iter().zip(&ends).map(|(a, b)| b - a).max();
-        let mut join = Join {
+        let join = Join {
             table: (0..longest.unwrap_or(0))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -138,17 +154,7 @@ impl<W: Serialize + DeserializeOwned> Ways<W> {
             mib(join.out.ways.bytes()),
             mib(join.out.refs.bytes())
         );
-        if pbf.sorted() {
-            join.in_one_pass(pbf, f)?;
-        } else {
-            join.in_a_pass_per_range(pbf, f)?;
-        }
-        eprintln!(
-            "    locations {:.0} MiB on disk, joined in {:.1} s",
-            mib(join.out.locations.bytes()),
-            join.seconds
-        );
-        Ok(join.out)
+        join
     }
 }
 
@@ -192,7 +198,7 @@ impl<W> Join<W> {
     fn in_one_pass(
         &mut self,
         pbf: &Pbf,
-        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P)) -> Result<()> + Sync,
+        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P) -> bool) -> Result<()> + Sync,
     ) -> Result<()> {
         let unsorted = AtomicBool::new(false);
         // The pass's two closures share it: the first reads, between calls of the second.
@@ -205,13 +211,14 @@ impl<W> Join<W> {
                 let later = RefCell::new(Vec::new());
                 f(block, &|id, p| {
                     let Some(rank) = join.ranks.rank(id) else {
-                        return;
+                        return false;
                     };
                     match join.store(rank, p) {
                         Place::Stored => {}
                         Place::Earlier => unsorted.store(true, Relaxed),
                         Place::Later => later.borrow_mut().push((rank, p)),
                     }
+                    true
                 })?;
                 Ok(later.into_inner())
             },
@@ -241,13 +248,15 @@ impl<W> Join<W> {
     fn in_a_pass_per_range(
         &mut self,
         pbf: &Pbf,
-        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P)) -> Result<()> + Sync,
+        f: impl Fn(&PrimitiveBlock, &dyn Fn(i64, P) -> bool) -> Result<()> + Sync,
     ) -> Result<()> {
         for k in 0..self.ends.len() {
             let store = |id, p| {
-                if let Some(rank) = self.ranks.rank(id) {
+                let rank = self.ranks.rank(id);
+                if let Some(rank) = rank {
                     self.store(rank, p);
                 }
+                rank.is_some()
             };
             pbf.pass(
                 "nodes",
@@ -315,10 +324,15 @@ impl<W: DeserializeOwned> Located<W> {
     /// `f` of each chunk of ways, in parallel, with the locations of the references of all of
     /// them; `None` for a node that is not in the file.
     pub fn for_each(&self, f: impl Fn(Vec<W>, Vec<Option<P>>) -> Result<()> + Sync) -> Result<()> {
+        self.for_each_node(|ways, nodes| f(ways, nodes.into_iter().map(|n| n.1).collect()))
+    }
+
+    /// [`Located::for_each`] with the references' IDs too.
+    pub fn for_each_node(&self, f: impl Fn(Vec<W>, Vec<Node>) -> Result<()> + Sync) -> Result<()> {
         let chunks = (0..self.chunks.len()).into_par_iter().with_max_len(1);
         chunks.try_for_each(|i| {
             let (ways, nodes) = self.load(i)?;
-            f(ways, nodes.into_iter().map(|n| n.1).collect())
+            f(ways, nodes)
         })
     }
 
@@ -365,19 +379,14 @@ impl<W: DeserializeOwned> Located<W> {
 }
 
 /// The locations of a block's nodes.
-fn locations(block: &PrimitiveBlock, node: &dyn Fn(i64, P)) {
+fn locations(block: &PrimitiveBlock, node: &dyn Fn(i64, P) -> bool) {
     for el in block.elements() {
-        match el {
-            Element::DenseNode(n) => node(
-                n.id(),
-                geom::project_e7(n.decimicro_lat(), n.decimicro_lon()),
-            ),
-            Element::Node(n) => node(
-                n.id(),
-                geom::project_e7(n.decimicro_lat(), n.decimicro_lon()),
-            ),
-            _ => {}
-        }
+        let (id, lat, lon) = match el {
+            Element::DenseNode(n) => (n.id(), n.decimicro_lat(), n.decimicro_lon()),
+            Element::Node(n) => (n.id(), n.decimicro_lat(), n.decimicro_lon()),
+            _ => continue,
+        };
+        node(id, geom::project_e7(lat, lon));
     }
 }
 
@@ -389,5 +398,21 @@ impl<W> Ways<W> {
             range_nodes: n,
             ..self
         }
+    }
+}
+
+#[cfg(test)]
+impl<W: Serialize + DeserializeOwned> Ways<W> {
+    /// [`Ways::locate`] without a file, with the nodes' locations from `at`.
+    pub fn locate_with(self, at: impl Fn(i64) -> P) -> Result<Located<W>> {
+        let mut join = self.join();
+        assert_eq!(join.ends.len(), 1, "one range");
+        for (_, refs) in &join.out.chunks {
+            for id in join.out.ids(refs)? {
+                join.store(join.ranks.rank(id).unwrap(), at(id));
+            }
+        }
+        join.next()?;
+        Ok(join.out)
     }
 }

@@ -1,7 +1,7 @@
 //! The graph's three PBF passes: turn restrictions, then the ways the car profile keeps,
-//! then the locations and tags of their nodes.
+//! then the locations and tags of their nodes, joined to the ways on disk ([`Ways`]).
 
-use std::collections::HashMap;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use omp_core::profile::{self, Dropped};
@@ -9,10 +9,11 @@ use omp_core::route::Label;
 use osmpbf::{Element, RelMemberType};
 use serde::{Deserialize, Serialize};
 
-use super::{Input, Labels, RestrictionIn, Via, WayIn, WayInfo, way_tags};
-use crate::geom::{self, P};
-use crate::pbf::nodes::{NodeSet, RankedLocations};
+use super::{HashMap, Input, Labels, Nodes, RestrictionIn, Via, WayIn, way_tags};
+use crate::geom;
+use crate::pbf::locate::Ways;
 use crate::pbf::{Kinds, Pbf};
+use crate::spill::SpillPath;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct ReadStats {
@@ -23,7 +24,8 @@ pub struct ReadStats {
     pub dropped_closed: u64,
     pub dropped_size: u64,
     pub dropped_speed: u64,
-    /// Ways left with fewer than two nodes found.
+    /// Ways left with fewer than two nodes found, and the nodes not found: counted when the
+    /// graph is built.
     pub dropped_short: u64,
     pub missing_node_refs: u64,
     pub signals: u64,
@@ -38,17 +40,16 @@ pub struct ReadStats {
     pub restrictions_unusable: u64,
 }
 
-/// A way's class, roundabout flag and label (boxed: most ways have none).
-type Tags = (u8, bool, Option<Box<Label>>);
-
-#[derive(Default)]
+/// What the file's order matters for in a block of ways, and its counts; the ways are on disk.
 struct WayBlock {
-    ways: Vec<(i64, profile::Way, Tags, Vec<i64>)>,
+    /// By way ID.
+    labels: Vec<(i64, Label)>,
     stats: ReadStats,
 }
 
+/// The nodes on the ways that mean something to the graph.
 #[derive(Default)]
-struct NodeBlock {
+struct Found {
     nodes: Vec<(i64, profile::Node)>,
     junctions: Vec<(i64, String)>,
 }
@@ -60,7 +61,8 @@ struct RelBlock {
     unusable: u64,
 }
 
-pub fn read(pbf: &Pbf) -> Result<Input> {
+/// `path` gives the paths of the spill files the ways wait in.
+pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
     let mut stats = ReadStats::default();
 
     let mut restrictions = Vec::new();
@@ -124,11 +126,18 @@ pub fn read(pbf: &Pbf) -> Result<Input> {
     }
     restrictions.sort_unstable_by_key(|r| r.id);
 
-    let mut blocks = pbf.pass(
+    let ways = Ways::create(path)?;
+    let mut labels = Labels::default();
+    let mut way_labels = HashMap::default();
+    pbf.pass_in_order(
         "graph ways",
         Kinds::WAYS,
-        WayBlock::default,
-        |block, out| {
+        |block| {
+            let (mut kept, mut refs) = (Vec::new(), Vec::new());
+            let mut out = WayBlock {
+                labels: Vec::new(),
+                stats: ReadStats::default(),
+            };
             let mut tags = Vec::new();
             for el in block.elements() {
                 let Element::Way(w) = el else { continue };
@@ -143,10 +152,13 @@ pub fn read(pbf: &Pbf) -> Result<Input> {
                         s.ways_read += 1;
                         s.ferries += u64::from(way.ferry);
                         let (class, roundabout, label) = way_tags(&tags);
-                        let label = (!label.is_empty()).then(|| Box::new(label));
-                        let refs = w.refs().collect();
-                        out.ways
-                            .push((w.id(), way, (class, roundabout, label), refs));
+                        if !label.is_empty() {
+                            out.labels.push((w.id(), label));
+                        }
+                        let first = refs.len();
+                        refs.extend(w.refs());
+                        let n = refs.len() - first;
+                        kept.push(WayIn::new(w.id(), &way, class, roundabout, n));
                     }
                     Err(Dropped::NotRoad) => {}
                     Err(d) => {
@@ -160,124 +172,84 @@ pub fn read(pbf: &Pbf) -> Result<Input> {
                     }
                 }
             }
-            Ok(())
+            ways.add(kept.first().map_or(0, |w| w.id), &kept, &refs)?;
+            Ok(out)
         },
-    )?;
-    blocks.sort_unstable_by_key(|b| b.ways.first().map(|w| w.0));
-    let total: usize = blocks.iter().flat_map(|b| &b.ways).map(|w| w.3.len()).sum();
-    let needed = NodeSet::new();
-    let mut raw = Vec::with_capacity(blocks.iter().map(|b| b.ways.len()).sum());
-    let mut refs = Vec::with_capacity(total);
-    let mut labels = Labels::default();
-    for b in blocks {
-        stats.ways_read += b.stats.ways_read;
-        stats.ferries += b.stats.ferries;
-        stats.dropped_access += b.stats.dropped_access;
-        stats.dropped_closed += b.stats.dropped_closed;
-        stats.dropped_size += b.stats.dropped_size;
-        stats.dropped_speed += b.stats.dropped_speed;
-        for (id, way, (class, roundabout, label), r) in b.ways {
-            for &n in &r {
-                needed.insert(n)?;
-            }
-            let info = WayInfo {
-                class,
-                roundabout,
-                label: label.map_or(0, |l| labels.intern(*l)),
-            };
-            raw.push((id, way, info, refs.len()..refs.len() + r.len()));
-            refs.extend(r);
-        }
-    }
-
-    let locs = RankedLocations::new(needed);
-    let mut nodes = HashMap::new();
-    let mut junctions = Vec::new();
-    for b in pbf.pass(
-        "graph nodes",
-        Kinds::NODES,
-        NodeBlock::default,
-        |block, out: &mut NodeBlock| {
-            let mut tags = Vec::new();
-            let mut visit = |id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
-                if !locs.contains(id) {
-                    return;
-                }
-                locs.set(id, geom::project_e7(lat, lon));
-                if let Some(n) = profile::node(tags) {
-                    out.nodes.push((id, n));
-                }
-                if tags.contains(&("highway", "motorway_junction"))
-                    && let Some(&(_, r)) = tags.iter().find(|t| t.0 == "ref")
-                {
-                    out.junctions.push((id, r.to_owned()));
-                }
-            };
-            for el in block.elements() {
-                tags.clear();
-                match el {
-                    Element::DenseNode(n) => {
-                        tags.extend(n.tags());
-                        visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
-                    }
-                    Element::Node(n) => {
-                        tags.extend(n.tags());
-                        visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
-                    }
-                    _ => {}
+        |blocks| {
+            for b in blocks {
+                stats.ways_read += b.stats.ways_read;
+                stats.ferries += b.stats.ferries;
+                stats.dropped_access += b.stats.dropped_access;
+                stats.dropped_closed += b.stats.dropped_closed;
+                stats.dropped_size += b.stats.dropped_size;
+                stats.dropped_speed += b.stats.dropped_speed;
+                for (id, l) in b.labels {
+                    way_labels.insert(id, labels.intern(l));
                 }
             }
             Ok(())
         },
-    )? {
-        junctions.extend(b.junctions);
-        for (id, n) in b.nodes {
-            stats.signals += u64::from(n.signal);
-            stats.toll_booths += u64::from(n.toll);
-            if n.block {
-                stats.blocking_barriers += 1;
-            } else if n.delay_s > 0 && !n.signal || n.toll {
-                stats.passable_barriers += 1;
-            }
-            nodes.insert(id, n);
-        }
-    }
+    )?;
 
-    // Locations, leaving out the nodes not in the file; ways left with one node go. In place,
-    // so in the order of `refs`.
-    let mut coords: Vec<P> = Vec::with_capacity(refs.len());
-    let mut kept = 0;
-    let mut ways = Vec::with_capacity(raw.len());
-    for (id, way, info, range) in raw {
-        let start = kept;
-        for i in range {
-            match locs.get(refs[i]) {
-                Some(p) => {
-                    refs[kept] = refs[i];
-                    coords.push(p);
-                    kept += 1;
+    let found = Mutex::new(Found::default());
+    let ways = ways.locate(pbf, |block, node| {
+        let mut out = Found::default();
+        let mut tags = Vec::new();
+        let mut visit = |id: i64, lat: i32, lon: i32, tags: &[(&str, &str)]| {
+            if !node(id, geom::project_e7(lat, lon)) {
+                return;
+            }
+            if let Some(n) = profile::node(tags) {
+                out.nodes.push((id, n));
+            }
+            if tags.contains(&("highway", "motorway_junction"))
+                && let Some(&(_, r)) = tags.iter().find(|t| t.0 == "ref")
+            {
+                out.junctions.push((id, r.to_owned()));
+            }
+        };
+        for el in block.elements() {
+            tags.clear();
+            match el {
+                Element::DenseNode(n) => {
+                    tags.extend(n.tags());
+                    visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
                 }
-                None => stats.missing_node_refs += 1,
+                Element::Node(n) => {
+                    tags.extend(n.tags());
+                    visit(n.id(), n.decimicro_lat(), n.decimicro_lon(), &tags);
+                }
+                _ => {}
             }
         }
-        if kept - start < 2 {
-            coords.truncate(start);
-            kept = start;
-            stats.dropped_short += 1;
-            continue;
+        if !out.nodes.is_empty() || !out.junctions.is_empty() {
+            let mut found = found.lock().unwrap();
+            found.nodes.extend(out.nodes);
+            found.junctions.extend(out.junctions);
         }
-        ways.push(WayIn::new(id, &way, info, start..kept));
+        Ok(())
+    })?;
+    let Found {
+        nodes: list,
+        junctions,
+    } = found.into_inner().unwrap();
+    for (_, n) in &list {
+        stats.signals += u64::from(n.signal);
+        stats.toll_booths += u64::from(n.toll);
+        if n.block {
+            stats.blocking_barriers += 1;
+        } else if n.delay_s > 0 && !n.signal || n.toll {
+            stats.passable_barriers += 1;
+        }
     }
-    refs.truncate(kept);
-    refs.shrink_to_fit();
-    ways.sort_unstable_by_key(|w| w.id);
+    let nodes: Nodes = list.into_iter().collect();
+    crate::release_memory();
     Ok(Input {
         ways,
-        refs,
-        coords,
         nodes,
         restrictions,
         labels,
+        way_labels,
         junctions,
         read: stats,
     })

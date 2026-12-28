@@ -20,7 +20,6 @@
 mod tests;
 
 use std::io;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
@@ -35,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::ch::{self, AVOID, Ch};
 use crate::geom::P;
 use crate::graph::{self, Csr, Graph};
-use crate::spill::Spill;
+use crate::spill::{Spill, SpillPath};
 use crate::street::WayStreets;
 use crate::street::encode::{DICT_KIB, compress_with, sample_step, train};
 use crate::street::grid::segment_cells;
@@ -50,9 +49,6 @@ const SPILL_RCHE_BLOCKS: usize = 1024;
 /// Segments per chunk of their spill file, and how many are made at a time.
 const SPILL_SEGMENTS: usize = 1 << 14;
 const SEGMENT_BATCH: usize = 1 << 20;
-
-/// The path of a spill file, from its name.
-pub type SpillPath<'a> = &'a (dyn Fn(&str) -> PathBuf + 'a);
 
 /// The layout's parameters, chosen in step 3.3 from the pages queries touch (see
 /// `docs/dev/phase3-plan.md`).
@@ -431,14 +427,14 @@ fn renumbered(seg_id: &[u32], s: u32) -> u32 {
     seg_id[(s >> 1) as usize] << 1 | (s & 1)
 }
 
-/// Puts the new segment direction of `h`'s base edges in their `mid`, in place of the edge of
-/// `g`, which is not needed after this.
-fn name_segments(g: &Csr, h: &mut Ch, seg_id: &[u32]) {
+/// Puts the new segment direction of `h`'s base edges in their `mid`, in place of the graph's
+/// edge, whose old one is in `edge_segs`.
+fn name_segments(edge_segs: &[u32], h: &mut Ch, seg_id: &[u32]) {
     for edges in [&mut h.up.edges, &mut h.down.edges] {
         edges
             .par_iter_mut()
             .filter(|e| e.flags & ch::SHORTCUT == 0)
-            .for_each(|e| e.mid = renumbered(seg_id, g.edges[e.mid as usize].seg));
+            .for_each(|e| e.mid = renumbered(seg_id, edge_segs[e.mid as usize]));
     }
 }
 
@@ -481,11 +477,6 @@ pub(crate) fn segment_edges(g: &Graph) -> Vec<[u32; 2]> {
         }
     }
     out
-}
-
-/// The node a CSR edge leaves.
-pub(crate) fn source(g: &Graph, edge: u32) -> u32 {
-    g.csr.first.partition_point(|&f| f <= edge) as u32 - 1
 }
 
 pub(crate) fn plain(g: &Graph, v: u32) -> u32 {
@@ -578,7 +569,7 @@ impl Seg {
         let seg = &g.segments[s as usize];
         let info = &g.way_info[seg.way as usize];
         let street = streets.street(g.ways[seg.way as usize], seg.vertex);
-        let a = source(g, fwd);
+        let a = g.csr.source(fwd);
         let b = plain(g, g.csr.edges[fwd as usize].to);
         let mut pts = g.points(s);
         for p in &mut pts {
@@ -659,12 +650,14 @@ pub struct Parked {
     junctions: Spill<(u32, String)>,
     rnam: BlockedSection,
     rgrd: BlockedSection,
+    /// Per edge of the graph, its [`graph::Edge::seg`].
+    edge_segs: Spill<u32>,
     uturn_penalty_s: u32,
     sizes: Sizes,
 }
 
 /// Takes the graph apart before its hierarchy is built: the edges, for
-/// [`ch::contract`], and the rest. `streets` names the segments.
+/// [`ch::Arcs::new`], and the rest. `streets` names the segments.
 pub fn park(mut g: Graph, streets: &WayStreets, path: SpillPath) -> Result<(Csr, Parked)> {
     let start = Instant::now();
     let mut sizes = Sizes {
@@ -696,6 +689,8 @@ pub fn park(mut g: Graph, streets: &WayStreets, path: SpillPath) -> Result<(Csr,
     drop(home);
     let copies = Spill::write(&path("copies"), copied(&g, &seg_id))?;
     let seg_id = Spill::write(&path("seg-id"), seg_id)?;
+    let mut edge_segs = Spill::create(&path("edge-segs"), 1 << 16)?;
+    edge_segs.extend(g.csr.edges.iter().map(|e| e.seg))?;
 
     let ends = segment_edges(&g);
     let mut segments = Spill::create(&path("segments"), SPILL_SEGMENTS)?;
@@ -723,30 +718,28 @@ pub fn park(mut g: Graph, streets: &WayStreets, path: SpillPath) -> Result<(Csr,
         junctions,
         rnam,
         rgrd,
+        edge_segs,
         uturn_penalty_s: g.stats.uturn_penalty_s,
         sizes,
     };
     Ok((g.csr, parked))
 }
 
-/// The routing sections of the graph with the edges `g` and the rest in `parked`, and its
-/// hierarchy `h`.
+/// The routing sections of the graph in `parked` and its hierarchy `h`.
 pub fn sections(
-    g: Csr,
     parked: Parked,
     mut h: Ch,
     p: &Params,
     path: SpillPath,
 ) -> Result<(Sections, Sizes, Order)> {
     let start = Instant::now();
-    let n = g.nodes() as u32;
+    let n = parked.small.len() as u32;
     ensure!(
-        h.rank.len() == n as usize,
+        h.rank.len() == n as usize && h.stats.base_edges == parked.edge_segs.len() as u64,
         "the hierarchy is not of this graph"
     );
     let mut sizes = parked.sizes;
-    name_segments(&g, &mut h, &parked.seg_id.read()?);
-    drop(g);
+    name_segments(&parked.edge_segs.read()?, &mut h, &parked.seg_id.read()?);
     let o = order_with_top(&parked.coords.read()?, &parked.small, &h, p);
     let rche = hierarchy(&parked.small, &h, &o, p.block_nodes, path)?;
     let edges = (h.up.edges.len() + h.down.edges.len()) as u64;

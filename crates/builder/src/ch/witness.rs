@@ -10,6 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::arcs::Lists;
 use super::{AVOID, Arc, IN, OUT, SHORTCUT};
 
 /// A hasher for node IDs: one multiply, enough for keys that are already well spread.
@@ -74,7 +75,7 @@ impl Search {
     /// tentative distances, which are still lengths of paths.
     fn run(
         &mut self,
-        lists: &[Vec<Arc>],
+        lists: &Lists,
         s: u32,
         allowed: u8,
         limit: u32,
@@ -94,7 +95,7 @@ impl Search {
                 continue;
             }
             done += 1;
-            for a in &lists[u as usize] {
+            for a in lists.at(u) {
                 if a.bits & OUT == 0 || a.bits & AVOID & !allowed != 0 || skip(a.other) {
                     continue;
                 }
@@ -116,14 +117,14 @@ impl Search {
 /// The shortcuts contracting `v` needs, given the nodes `skip` that are being contracted
 /// with it; added to `out`.
 pub fn shortcuts(
-    lists: &[Vec<Arc>],
+    lists: &Lists,
     v: u32,
     settled: usize,
     skip: &dyn Fn(u32) -> bool,
     search: &mut Search,
     out: &mut Vec<Shortcut>,
 ) {
-    let list = &lists[v as usize];
+    let list = lists.at(v);
     let skip_v = |x: u32| x == v || skip(x);
     let mut cands: Vec<Shortcut> = Vec::new();
     let mut sources: Vec<u32> = list

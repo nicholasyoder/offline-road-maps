@@ -1,9 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use omp_core::profile::{self, FERRY, Restriction, TOLL};
 
 use super::*;
+use crate::pbf::locate;
 
 /// Node `10 x + y` is at grid point `(x, y)`, 100 m apart.
 pub(crate) fn pos(id: i64) -> P {
@@ -18,11 +19,12 @@ pub(crate) const STREET: &[(&str, &str)] = &[("highway", "residential")];
 /// A hand-built [`Input`].
 #[derive(Default)]
 pub(crate) struct In {
-    pub(crate) ways: Vec<WayIn>,
-    pub(crate) refs: Vec<i64>,
-    nodes: HashMap<i64, profile::Node>,
+    /// With their nodes.
+    pub(crate) ways: Vec<(WayIn, Vec<i64>)>,
+    nodes: Nodes,
     restrictions: Vec<RestrictionIn>,
     labels: Labels,
+    way_labels: HashMap<i64, u32>,
     pub(crate) junctions: Vec<(i64, String)>,
     /// The U-turn penalty to build with, in seconds.
     pub(crate) uturn_s: u32,
@@ -32,15 +34,11 @@ impl In {
     pub(crate) fn way(&mut self, id: i64, tags: &[(&str, &str)], nodes: &[i64]) -> &mut Self {
         let w = profile::way(tags).unwrap();
         let (class, roundabout, label) = way_tags(tags);
-        let info = WayInfo {
-            class,
-            roundabout,
-            label: self.labels.intern(label),
-        };
-        let start = self.refs.len();
-        self.refs.extend(nodes);
-        self.ways
-            .push(WayIn::new(id, &w, info, start..self.refs.len()));
+        if !label.is_empty() {
+            self.way_labels.insert(id, self.labels.intern(label));
+        }
+        let w = WayIn::new(id, &w, class, roundabout, nodes.len());
+        self.ways.push((w, nodes.to_vec()));
         self
     }
 
@@ -67,22 +65,33 @@ impl In {
     }
 
     pub(crate) fn build(&self) -> Graph {
-        let mut ways = self.ways.clone();
-        ways.sort_by_key(|w| w.id);
+        self.build_in_chunks(3)
+    }
+
+    /// With `n` ways per chunk on disk.
+    fn build_in_chunks(&self, n: usize) -> Graph {
+        let mut list = self.ways.clone();
+        list.sort_by_key(|w| w.0.id);
+        let dir = tempfile::tempdir().unwrap();
+        let path = |what: &str| dir.path().join(what);
+        let ways = locate::Ways::create(&path).unwrap();
+        for chunk in list.chunks(n) {
+            let (ws, refs): (Vec<WayIn>, Vec<Vec<i64>>) = chunk.iter().cloned().unzip();
+            ways.add(ws[0].id, &ws, &refs.concat()).unwrap();
+        }
         let input = Input {
-            ways,
-            refs: self.refs.clone(),
-            coords: self.refs.iter().map(|&id| pos(id)).collect(),
+            ways: ways.locate_with(pos).unwrap(),
             nodes: self.nodes.clone(),
             restrictions: self.restrictions.clone(),
             labels: Labels {
                 list: self.labels.list.clone(),
                 ..Labels::default()
             },
+            way_labels: self.way_labels.clone(),
             junctions: self.junctions.clone(),
             read: ReadStats::default(),
         };
-        build(input, self.uturn_s)
+        build(input, self.uturn_s, &path).unwrap()
     }
 }
 
@@ -168,7 +177,7 @@ fn reference_from(
         }
     }
     let keep = (forbidden.iter().map(Vec::len).max().unwrap_or(1) - 1).max(2);
-    let mut best: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut best: HashMap<Vec<u32>, u32> = HashMap::default();
     let mut out = vec![u32::MAX; base.nodes()];
     let start = from.map_or(vec![src], |u| vec![u, src]);
     let mut heap = BinaryHeap::from([Reverse((0, start))]);
@@ -393,11 +402,9 @@ pub(crate) fn grid() -> In {
 pub(crate) fn way_id(i: &In, a: i64, b: i64) -> i64 {
     i.ways
         .iter()
-        .find(|w| {
-            let r = &i.refs[w.refs.clone()];
-            r == [a, b] || r == [b, a]
-        })
+        .find(|(_, r)| *r == [a, b] || *r == [b, a])
         .unwrap()
+        .0
         .id
 }
 
@@ -618,4 +625,34 @@ fn small_components() {
         (2, 3, 1, 1)
     );
     assert_eq!(st.by_size, [1, 1, 0, 0, 0]);
+}
+
+/// How the ways are split on disk does not show: their numbers, the barriers' ends and the
+/// loop drives' extra nodes are the same.
+#[test]
+fn chunks_of_ways_do_not_change_the_graph() {
+    let mut i = grid();
+    let bollard = &[("barrier", "bollard")];
+    i.node(22, bollard).node(33, bollard);
+    i.way(400, STREET, &[33, 44, 45, 54, 33])
+        .way(401, STREET, &[41, 51, 52, 42, 41])
+        .way(402, &[("route", "ferry"), ("name", "Boat")], &[33, 43, 31])
+        .way(403, &[("route", "ferry"), ("name", "Lost")], &[33, 66]);
+    i.restriction(
+        Restriction::No,
+        way_id(&i, 11, 21),
+        Via::Node(21),
+        way_id(&i, 21, 31),
+    );
+    let saved = |n: usize| {
+        let mut g = i.build_in_chunks(n);
+        assert_eq!(g.stats.ferries_unconnected, 1);
+        assert!(g.stats.barrier_nodes > 3 && g.stats.restrictions.applied == 1);
+        (g.stats.build_s, g.stats.restrict_s, g.stats.components_s) = (0.0, 0.0, 0.0);
+        postcard::to_stdvec(&g).unwrap()
+    };
+    let whole = saved(1000);
+    for n in 1..6 {
+        assert!(saved(n) == whole, "{n} ways per chunk");
+    }
 }
