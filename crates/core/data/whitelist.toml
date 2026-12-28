@@ -91,13 +91,14 @@ classes = [
 name = "water"
 geometry = "area"
 from = ["way", "relation"]
-props = ["name"]
+# The names shown are in the `labels` layer.
+props = []
 # Simplified harder than other layers: at most about 6.5 m off at z14, every lake kept.
 # Cuts North America water by 21% (phase 0.5 experiment).
-tolerance = { z12 = 6.0, z13 = 8.0, z14 = 16.0 }
-# z14 is drawn from z13: 16 units at z14 are the same distance as 8 at z13, so only rings
-# under about 14 m across are lost (phase 1 step 1.5c).
-maxzoom = 13
+tolerance = { z12 = 4.0 }
+# z13 and z14 are drawn from z12, which has the detail z13 had: 4 units at z12 are the same
+# distance as 8 at z13 (phase 9 step 9.2).
+maxzoom = 12
 classes = [
   # Ocean polygons come from osmdata.openstreetmap.de, not from OSM tags.
   { name = "ocean", external = true, minzoom = 0 },
@@ -111,7 +112,10 @@ geometry = "line"
 from = ["way", "relation"]
 props = ["name"]
 # Simplified like water: every stream kept.
-tolerance = { z12 = 6.0, z13 = 8.0, z14 = 16.0 }
+tolerance = { z12 = 6.0, z13 = 8.0 }
+# z14 is drawn from z13: 16 units at z14 would be the same distance as 8 at z13, so lines move
+# by 10 m at most (phase 9 step 9.2).
+maxzoom = 13
 merge_lines = "directed"
 # A way that is also `natural=water` is a lake in the water layer (its first match there,
 # as when these classes were part of it), not also a line.
@@ -125,12 +129,12 @@ classes = [
 name = "landcover"
 geometry = "area"
 from = ["way", "relation"]
-props = ["name"]
+props = []
 # Simplified like water: every wood, park and protected area kept. Cuts land cover by
 # 18–20% in Quebec and Ontario (phase 0.6 experiment).
-tolerance = { z12 = 6.0, z13 = 8.0, z14 = 16.0 }
-# Drawn from z13 at z14, like water.
-maxzoom = 13
+tolerance = { z12 = 4.0 }
+# Drawn from z12 above it, like water.
+maxzoom = 12
 classes = [
   { name = "forest", tags = { landuse = "forest" }, minzoom = 7 },
   { name = "wood", tags = { natural = "wood" }, minzoom = 7 },

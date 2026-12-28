@@ -456,8 +456,12 @@ impl Placer {
                     y0 + f64::from(p[1]) / f64::from(EXTENT) * tile_world,
                 ]
             };
-            let spacing =
-                SPACING * unit_px / (round_zoom - f64::from(s.tile.z)).max(0.0).exp2() as f32;
+            // A capped layer's lines are cut at fewer tile edges than the other layers', so
+            // they get more anchors to choose from.
+            let anchors = if s.cap.is_some() { 4.0 } else { 1.0 };
+            let spacing = SPACING * unit_px
+                / anchors
+                / (round_zoom - f64::from(s.tile.z)).max(0.0).exp2() as f32;
             for (li, l) in s.labels.labels.iter().enumerate() {
                 if s.cap.is_some()
                     && style.layer_cap.get(l.layer as usize).copied().flatten() != s.cap

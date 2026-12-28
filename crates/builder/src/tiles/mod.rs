@@ -46,10 +46,14 @@ const Z14_TOLERANCE: f64 = 1.0;
 
 /// V2 thinning per zoom: (DP tolerance, min line length, min ring area), in grid units.
 /// 8 grid units are one pixel on a 512 px tile. z14 is overzoomed in the app, so by default
-/// it keeps more detail, and it drops nothing. A layer's `tolerance` overrides the default.
+/// it keeps more detail, and it drops nothing. The last zoom of a layer that stops earlier is
+/// drawn enlarged too, so it drops only what the next zoom would. A layer's `tolerance`
+/// overrides the default.
 fn thinning(z: u8, layer: &Layer) -> (f64, f64, f64) {
     let (tol, min_len, min_area) = if z >= MAX_ZOOM {
         (Z14_TOLERANCE, 0.0, 0.0)
+    } else if layer.maxzoom == Some(z) {
+        (4.0, 4.0, 64.0)
     } else {
         (4.0, 8.0, 256.0)
     };

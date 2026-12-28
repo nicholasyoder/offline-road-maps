@@ -228,7 +228,7 @@ mod tests {
         let water = &wl.layers[wl.layer_index("water").unwrap()];
         assert_eq!(water.classify(&[("natural", "water")]), Some(1));
         assert_eq!(water.geometry_of(1), GeometryKind::Area);
-        assert_eq!(water.maxzoom, Some(13));
+        assert_eq!(water.maxzoom, Some(12));
         let ways = &wl.layers[wl.layer_index("waterways").unwrap()];
         assert_eq!(ways.classify(&[("waterway", "river")]), Some(0));
         // A river area tagged as water is a lake in `water`, not also a line.
@@ -237,7 +237,7 @@ mod tests {
             None
         );
         assert_eq!(ways.geometry_of(0), GeometryKind::Line);
-        assert_eq!(ways.maxzoom, None);
+        assert_eq!(ways.maxzoom, Some(13));
         // The external ocean class never matches OSM tags.
         assert_eq!(water.classify(&[]), None);
         assert!(wl.keys().contains(&"addr:housenumber"));

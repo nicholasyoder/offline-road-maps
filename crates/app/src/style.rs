@@ -1138,12 +1138,13 @@ mod tests {
             sym.label.as_ref().unwrap().key,
             layer_prop(&schema, "roads", "name")
         );
-        // The default whitelist caps land cover and water areas at z13, not the waterways.
-        assert_eq!(style.pass_cap[Pass::Landcover as usize], Some(13));
-        assert_eq!(style.pass_cap[Pass::Water as usize], Some(13));
-        assert_eq!(style.pass_cap[Pass::WaterLines as usize], None);
-        assert_eq!(style.caps_below(14), vec![13]);
-        assert!(style.caps_below(13).is_empty());
+        // The default whitelist caps land cover and water areas at z12, waterways at z13.
+        assert_eq!(style.pass_cap[Pass::Landcover as usize], Some(12));
+        assert_eq!(style.pass_cap[Pass::Water as usize], Some(12));
+        assert_eq!(style.pass_cap[Pass::WaterLines as usize], Some(13));
+        assert_eq!(style.caps_below(14), vec![12, 13]);
+        assert_eq!(style.caps_below(13), vec![12]);
+        assert!(style.caps_below(12).is_empty());
         assert!(style.paints.len() <= ROUTE_PAINTS);
     }
 
