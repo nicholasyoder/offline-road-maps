@@ -51,3 +51,5 @@ Every step builds Delaware, Ohio and Quebec with their own addresses from the in
 `TIDX` falls from 4.3 to 1.9 MiB in Quebec.
 
 **On the map.** Seven places in Ohio and Quebec at z12, 13, 14, 15 and 16.5, drawn from the old and new packs: at most 0.8% of the pixels change. The tiles of the views at z12 have 15% more mesh (5.5 against 4.8 MiB over seven views); at z14 and above it is the same.
+
+**Speed and memory**, on the development machine with the graphics drawn by the processor (llvmpipe, 6 threads), which is slower than any of the laptops' GPUs. A flight over the Laurentides and Montreal at z9 to z15.5, both packs side by side, twice: frames and loading times are the same within the noise (frame p95 141 and 169 ms before, 157 and 189 after), peak memory too (275 and 285 MiB, then 266 and 297), and 5.0 MiB are read instead of 5.5.
