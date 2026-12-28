@@ -224,7 +224,8 @@ mod tests {
             let frame = fc.compress(0, z, &encode_layer(&[])).unwrap();
             tw.add(z, x, y, &[(0, &frame[..])]).unwrap();
         }
-        tw.finish().unwrap();
+        tw.finish(|b| omp_core::tiles::index_frames(b, &[]))
+            .unwrap();
         let info = Info {
             pack_id: [1; 16],
             bbox: [0, 0, 1, 1],

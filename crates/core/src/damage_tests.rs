@@ -29,6 +29,7 @@ use crate::pack::{self, PAGE, Pack};
 use crate::route::{AVOID, AltParams, Ends, Routing, Stop};
 use crate::schedule::{self, Breaks, Day, Local, Settings, Stay, When};
 use crate::search::Search;
+use crate::tile::{self, DirEntry};
 use crate::tiles::TileReader;
 use crate::tz::Zones;
 use crate::zframe;
@@ -411,6 +412,8 @@ enum Sealed {
     Blocks(u32, Vec<(u32, Vec<u8>)>),
     /// `RCHE`, whose index holds only offsets: `nodes`, and each block's decompressed bytes.
     Nodes(u32, Vec<Vec<u8>>),
+    /// `TIDX`: its directories, and each block's decompressed bytes.
+    Tiles(Vec<Vec<DirEntry>>, Vec<Vec<u8>>),
 }
 
 impl Sealed {
@@ -422,7 +425,7 @@ impl Sealed {
                 let i = rng.below(blocks.len());
                 (&mut blocks[i].1, format!("block {i}"))
             }
-            Sealed::Nodes(_, blocks) => {
+            Sealed::Nodes(_, blocks) | Sealed::Tiles(_, blocks) => {
                 let i = rng.below(blocks.len());
                 (&mut blocks[i], format!("block {i}"))
             }
@@ -430,7 +433,29 @@ impl Sealed {
     }
 }
 
-/// `None` for a section that is not compressed (`TIDX`, `SFST`, …).
+fn unseal_tidx(b: &[u8]) -> Option<Sealed> {
+    let (header, rest) = b.split_first_chunk()?;
+    let dict = rest.get(..tile::tidx_dict_len(header) as usize)?;
+    let zooms = tile::decode_tidx_header(header, dict).ok()?;
+    let dict = match dict {
+        [] => None,
+        d => Some(DDict::try_create(d)?),
+    };
+    let (mut dirs, mut blocks) = (Vec::new(), Vec::new());
+    for z in &zooms {
+        let at = z.dir_offset as usize;
+        let dir = tile::decode_directory(b.get(at..at + z.dir_len())?, z).ok()?;
+        for d in &dir {
+            // A block's end is found in its frame.
+            let frame = b.get(d.block_offset as usize..)?;
+            blocks.push(zframe::decompress_block(frame, dict.as_ref()).ok()?);
+        }
+        dirs.push(dir);
+    }
+    Some(Sealed::Tiles(dirs, blocks))
+}
+
+/// `None` for a section that is not compressed (`SFST`, …).
 fn unseal(id: [u8; 4], b: &[u8]) -> Option<Sealed> {
     let u32_at = |i: usize| -> Option<u32> {
         Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().unwrap()))
@@ -438,10 +463,10 @@ fn unseal(id: [u8; 4], b: &[u8]) -> Option<Sealed> {
     if let Ok(raw) = zframe::decompress(&mut DCtx::create(), b, None) {
         return Some(Sealed::Frame(raw));
     }
-    if matches!(
-        &id,
-        b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY"
-    ) {
+    if id == crate::tiles::TIDX {
+        return unseal_tidx(b);
+    }
+    if matches!(&id, b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY") {
         return None;
     }
     let (count, n) = (u32_at(0)?, u32_at(4)? as usize);
@@ -485,6 +510,10 @@ fn seal(s: &Sealed) -> Vec<u8> {
         Sealed::Blocks(count, blocks) => {
             let frames: Vec<_> = blocks.iter().map(|(f, b)| (*f, compress(b))).collect();
             blocked::section(*count, &[], &frames).unwrap()
+        }
+        Sealed::Tiles(dirs, blocks) => {
+            let frames: Vec<Vec<u8>> = blocks.iter().map(|b| compress(b)).collect();
+            tile::encode_tidx(dirs.clone(), &frames, &[]).unwrap()
         }
         Sealed::Nodes(count, blocks) => {
             let frames: Vec<Vec<u8>> = blocks.iter().map(|b| compress(b)).collect();
@@ -610,10 +639,7 @@ fn damaged_sections_are_errors_not_panics() {
         let original = subject.section(s).to_vec();
         let sealed = unseal(s.id, &original);
         // So that a new layout cannot drop out of the test unnoticed.
-        let raw = matches!(
-            &s.id,
-            b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY"
-        );
+        let raw = matches!(&s.id, b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY");
         assert_eq!(sealed.is_none(), raw, "{name} could not be decompressed");
         let t = Instant::now();
         for i in 0..trials {
@@ -662,6 +688,7 @@ fn damaged_sections_are_errors_not_panics() {
                 Some(Sealed::Frame(_)) => "one frame".to_string(),
                 Some(Sealed::Blocks(_, b)) => format!("{} blocks", b.len()),
                 Some(Sealed::Nodes(_, b)) => format!("{} node blocks", b.len()),
+                Some(Sealed::Tiles(_, b)) => format!("{} index blocks", b.len()),
                 None => "raw".into(),
             },
             t.elapsed().as_secs_f64()

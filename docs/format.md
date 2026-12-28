@@ -221,20 +221,22 @@ The compressed layer payloads, one **record per tile**, with the tile's layers b
 
 ### `TIDX`: tile index (contiguous)
 
-Sparse and Hilbert-ordered (decision 7). For North America it is about 66 MiB over all zooms (1.1% of tile bytes, with left-out tiles and capped layers; 275 MiB before them); dense offset arrays over each zoom's bounding box would be 3.2 GiB, because most cells are empty (95% of Quebec's z14 bounding box).
+Sparse and Hilbert-ordered (decision 7). For North America it is some 30 MiB over all zooms (0.5% of tile bytes); dense offset arrays over each zoom's bounding box would be 3.2 GiB, because most cells are empty (95% of Quebec's z14 bounding box).
 
 ```
-TIDX       = zoom_dir[15]  hash:u64  (directory block*)[15]    ; hash of the zoom_dirs
+TIDX       = zoom_dir[15]  dict_length:u32  hash:u64  dict  (directory block*)[15]
 zoom_dir   = block_count:u32  dir_offset:u32  dir_hash:u64      ; offsets from the start of TIDX
 dir_entry  = first_key:u64  data_offset:u64  block_offset:u32  tiles:u32   ; per block, at dir_offset
-block      = (key_delta:varint  layer_mask:u16  layer_len:varint*)*        ; `tiles` tiles
+block      = key_gap:varint × (tiles - 1)  layer_mask:varint × tiles  lengths*    ; in one zstd frame
+lengths    = high:varint × n  low:u8 × n                        ; per layer in the block, n tiles have it
 ```
 
-- `key` is the tile's Hilbert index `d(z, x, y)` on the 2^z × 2^z grid, using the curve in `omp_core::tile::hilbert`. `key_delta` is the difference from the previous tile in the block. The first tile's delta is from `first_key`, so it is 0.
-- `layer_mask` has bit *i* set when layer *i* is present. One `layer_len` follows per set bit, in layer order: the compressed length of that layer's frame.
+- `key` is the tile's Hilbert index `d(z, x, y)` on the 2^z × 2^z grid, using the curve in `omp_core::tile::hilbert`. The block's first tile has `first_key`; `key_gap` is the number of keys skipped between a tile and the one before it, so 0 when they follow each other.
+- `layer_mask` has bit *i* set when layer *i* is present. `lengths` then come layer by layer, in order, for the layers that any tile of the block has: the compressed length of that layer's frame in each tile that has it, `high << 8 | low`.
+- A block is a zstd frame (level 19, no checksum or dictionary ID). `dict` is the dictionary of all of them (16 KiB, trained on them when there is at least 16 times as much; `dict_length` is 0 for none).
 - Blocks hold 256 tiles. The directory gives each block's first key, the virtual offset in `TDAT` of its first tile, and where the block starts in `TIDX`.
-- **Layout:** the 15 `zoom_dir` entries and their hash (248 bytes), then for each zoom in order its directory (`block_count × 24` bytes, at `dir_offset`) followed directly by its blocks. A zoom with no tiles has `block_count` 0 and a `dir_offset` at the current position, so each zoom's bytes end where the next zoom's `dir_offset` starts (or at the end of `TIDX` for z14). A block ends where the next block starts, or at the end of its zoom.
-- **Lookup of `(z, x, y)`:** binary-search zoom `z`'s directory by `first_key` and decode one block (at most 256 entries). Sum the frame lengths of the tiles before the target to get its offset from `data_offset`. Padding at a chunk boundary is never inside a block: the writer starts a new block at the first tile after padding.
+- **Layout:** the 15 `zoom_dir` entries, `dict_length` and `hash`, the XXH3-64 of both and of `dict` (252 bytes), then `dict`, then for each zoom in order its directory (`block_count × 24` bytes, at `dir_offset`) followed directly by its blocks. A zoom with no tiles has `block_count` 0 and a `dir_offset` at the current position, so each zoom's bytes end where the next zoom's `dir_offset` starts (or at the end of `TIDX` for z14). A block ends where the next block starts, or at the end of its zoom.
+- **Lookup of `(z, x, y)`:** binary-search zoom `z`'s directory by `first_key` and decode one block (at most 256 tiles). Sum the frame lengths of the tiles before the target to get its offset from `data_offset`. Padding at a chunk boundary is never inside a block: the writer starts a new block at the first tile after padding.
 
 ## Addresses
 

@@ -77,6 +77,7 @@ use crate::poly::Poly;
 use crate::routing;
 use crate::search::{self, AddressStreet, encode as search_encode};
 use crate::spill::{self, Spill, TempFile};
+use crate::street::encode::compress_blocks;
 use crate::street::{self, encode as street_encode, grid};
 use crate::tally::Report;
 use crate::tiles::{self, Entry, Store, cells::Cells, dict, water};
@@ -84,6 +85,9 @@ use crate::{ch, graph, tz};
 use cache::{Cache, Key};
 use meta::Provenance;
 use report::{ChainStats, Timer, ZoomTotals};
+
+/// `TIDX`'s dictionary, in KiB: twice as much gains nothing, and small packs get one too.
+const TIDX_DICT_KIB: usize = 16;
 
 /// Bytes of temporary files at most, and of the finished pack, for a byte of the PBF; rounded
 /// up from the builds measured (docs/dev/builder-memory-plan.md, M9).
@@ -954,7 +958,12 @@ fn write_pack(
             zt.bytes += frames.iter().map(|(_, f)| f.len() as u64).sum::<u64>();
         }
     }
-    let (tdat, tidx) = tw.finish()?;
+    let (tdat, tidx) = tw.finish(|blocks| {
+        let blocks = blocks.into_iter().map(|b| (0, b)).collect();
+        let (frames, dict) =
+            compress_blocks(blocks, TIDX_DICT_KIB).map_err(std::io::Error::other)?;
+        Ok((frames.into_iter().map(|(_, b)| b).collect(), dict))
+    })?;
     written.extend([tdat, tidx]);
     for (id, bytes) in sections {
         written.push(w.section(id, &bytes.read()?)?);

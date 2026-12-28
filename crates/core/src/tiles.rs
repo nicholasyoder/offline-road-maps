@@ -59,6 +59,14 @@ impl FrameCompressor {
     }
 }
 
+/// `TIDX`'s blocks compressed one after another with `dict` (empty for none), for a small
+/// [`TileWriter::finish`]; the builder trains a dictionary and uses all cores.
+pub fn index_frames(blocks: Vec<Vec<u8>>, dict: &[u8]) -> io::Result<(Vec<Vec<u8>>, Vec<u8>)> {
+    let mut c = zframe::block_compressor(LEVEL, dict)?;
+    let frames = blocks.iter().map(|b| c.compress(b));
+    Ok((frames.collect::<io::Result<_>>()?, dict.to_vec()))
+}
+
 /// Writes the tile sections into a pack: `TDIC` on [`TileWriter::begin`], then one `TDAT`
 /// record per tile, then `TIDX` on [`TileWriter::finish`].
 pub struct TileWriter<'w> {
@@ -101,9 +109,13 @@ impl<'w> TileWriter<'w> {
         self.index.push(z, key, offset, &lens)
     }
 
-    pub fn finish(self) -> io::Result<(Section, Section)> {
+    /// Writes `TIDX`; `compress` is as for [`IndexBuilder::finish`].
+    pub fn finish(
+        self,
+        compress: impl FnOnce(Vec<Vec<u8>>) -> io::Result<(Vec<Vec<u8>>, Vec<u8>)>,
+    ) -> io::Result<(Section, Section)> {
         let tdat = self.w.end_spanning();
-        let tidx = self.w.section(TIDX, &self.index.finish()?)?;
+        let tidx = self.w.section(TIDX, &self.index.finish(compress)?)?;
         Ok((tdat, tidx))
     }
 }
@@ -151,13 +163,15 @@ pub struct TileReader {
     zoom_ends: [u32; ZOOMS],
     dirs: [OnceLock<Vec<DirEntry>>; ZOOMS],
     blocks: Cache<(u8, u32), Block>,
+    /// What `TIDX`'s blocks were compressed with, if any.
+    index_dict: Option<DDict<'static>>,
     dicts: HashMap<(u8, u8), DDict<'static>>,
     dctx: Mutex<Vec<DCtx<'static>>>,
     bytes_read: AtomicU64,
 }
 
 impl TileReader {
-    /// Reads `TDIC` and the `TIDX` header. Zoom directories load on first use.
+    /// Reads `TDIC` and the `TIDX` header and dictionary. Zoom directories load on first use.
     pub fn open(pack: Pack) -> io::Result<Self> {
         let need = |id: [u8; 4]| {
             pack.section(id).copied().ok_or_else(|| {
@@ -176,14 +190,30 @@ impl TileReader {
         if tidx.spanning() || (tidx.len as usize) < TIDX_HEADER_LEN || tidx.len > u32::MAX.into() {
             return Err(invalid("bad TIDX section"));
         }
-        let zooms = tile::decode_tidx_header(&pack.read(tidx.offset, TIDX_HEADER_LEN)?)?;
+        let header: [u8; TIDX_HEADER_LEN] = pack
+            .read(tidx.offset, TIDX_HEADER_LEN)?
+            .try_into()
+            .map_err(|_| invalid("bad TIDX section"))?;
+        let dict_len = tile::tidx_dict_len(&header) as usize;
+        let head_len = TIDX_HEADER_LEN + dict_len;
+        if head_len as u64 > tidx.len {
+            return Err(invalid("TIDX dictionary past the end"));
+        }
+        let dict = pack.read(tidx.offset + TIDX_HEADER_LEN as u64, dict_len)?;
+        let zooms = tile::decode_tidx_header(&header, &dict)?;
+        let index_dict = match dict.is_empty() {
+            true => None,
+            false => Some(
+                DDict::try_create(&dict).ok_or_else(|| invalid("bad zstd dictionary in TIDX"))?,
+            ),
+        };
         let mut zoom_ends = [tidx.len as u32; ZOOMS];
         for z in 0..ZOOMS {
             if z + 1 < ZOOMS {
                 zoom_ends[z] = zooms[z + 1].dir_offset;
             }
             let d = zooms[z];
-            let ok = d.dir_offset as usize >= TIDX_HEADER_LEN
+            let ok = d.dir_offset as usize >= head_len
                 && d.dir_offset as u64 + d.dir_len() as u64 <= u64::from(zoom_ends[z])
                 && zoom_ends[z] as u64 <= tidx.len;
             if !ok {
@@ -191,7 +221,7 @@ impl TileReader {
             }
         }
         Ok(Self {
-            bytes_read: AtomicU64::new(TIDX_HEADER_LEN as u64 + tdic.len),
+            bytes_read: AtomicU64::new(head_len as u64 + tdic.len),
             pack,
             tdat,
             tidx,
@@ -199,6 +229,7 @@ impl TileReader {
             zoom_ends,
             dirs: Default::default(),
             blocks: Cache::new(BLOCK_CACHE),
+            index_dict,
             dicts,
             dctx: Mutex::new(Vec::new()),
         })
@@ -272,7 +303,10 @@ impl TileReader {
             .get(i + 1)
             .map_or(self.zoom_ends[z as usize], |n| n.block_offset);
         let bytes = self.read(d.block_offset, (end - d.block_offset) as usize)?;
-        Block::decode(&bytes, d)
+        Block::decode(
+            &zframe::decompress_block(&bytes, self.index_dict.as_ref())?,
+            d,
+        )
     }
 
     fn block(&self, z: u8, i: usize, dir: &[DirEntry]) -> io::Result<Arc<Block>> {
@@ -440,7 +474,9 @@ mod tests {
         // Out of order, and empty.
         assert!(tw.add(14, 0, 0, &[(0, &[1][..])]).is_err());
         tw.add(14, 4999, 0, &[]).unwrap();
-        let (tdat, _) = tw.finish().unwrap();
+        let (tdat, _) = tw
+            .finish(|b| index_frames(b, &[1, 0, 16, 2].repeat(50)))
+            .unwrap();
         let paths = w.finish(&info()).unwrap();
         assert!(
             tdat.spanning() && tdat.len > 3 * cap,
@@ -518,7 +554,7 @@ mod tests {
         let (l, p) = layers_for(0, 0, 0).remove(0);
         tw.add(0, 0, 0, &[(l, &fc.compress(l, 0, &p).unwrap())])
             .unwrap();
-        let (tdat, _) = tw.finish().unwrap();
+        let (tdat, _) = tw.finish(|b| index_frames(b, &[])).unwrap();
         let paths = w.finish(&info()).unwrap();
         let f = std::fs::OpenOptions::new()
             .write(true)

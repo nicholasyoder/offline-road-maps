@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;
 
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::varint::{self, Reader, invalid, zigzag};
 
@@ -408,8 +408,9 @@ impl Dictionaries {
 
 const ZOOM_DIR_LEN: usize = 16;
 const DIR_ENTRY_LEN: usize = 24;
-/// Bytes of the per-zoom header at the start of `TIDX`, and its hash.
-pub const TIDX_HEADER_LEN: usize = ZOOMS * ZOOM_DIR_LEN + 8;
+/// Bytes at the start of `TIDX`: where each zoom is, the dictionary's length, and the hash of
+/// both and the dictionary, which follows.
+pub const TIDX_HEADER_LEN: usize = ZOOMS * ZOOM_DIR_LEN + 4 + 8;
 
 /// One block in a zoom's directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,19 +457,34 @@ impl ZoomDir {
     }
 }
 
-pub fn decode_tidx_header(b: &[u8]) -> io::Result<[ZoomDir; ZOOMS]> {
-    if b.len() < TIDX_HEADER_LEN {
-        return Err(invalid("truncated TIDX header"));
-    }
-    let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-    if xxh3_64(&b[..TIDX_HEADER_LEN - 8]) != u64_at(TIDX_HEADER_LEN - 8) {
+/// The hash in the header of `TIDX`: of what is before it, and of the dictionary.
+fn tidx_hash(header: &[u8], dict: &[u8]) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(&header[..TIDX_HEADER_LEN - 8]);
+    h.update(dict);
+    h.digest()
+}
+
+/// The length of the dictionary, from the header of `TIDX`.
+pub fn tidx_dict_len(header: &[u8; TIDX_HEADER_LEN]) -> u32 {
+    let at = ZOOMS * ZOOM_DIR_LEN;
+    u32::from_le_bytes(header[at..at + 4].try_into().unwrap())
+}
+
+/// Where each zoom is, from the header of `TIDX`; `dict` is the dictionary after it.
+pub fn decode_tidx_header(
+    header: &[u8; TIDX_HEADER_LEN],
+    dict: &[u8],
+) -> io::Result<[ZoomDir; ZOOMS]> {
+    let u64_at = |i: usize| u64::from_le_bytes(header[i..i + 8].try_into().unwrap());
+    if tidx_hash(header, dict) != u64_at(TIDX_HEADER_LEN - 8) {
         return Err(invalid("the TIDX header is damaged"));
     }
     let mut z = [ZoomDir::default(); ZOOMS];
     for (i, d) in z.iter_mut().enumerate() {
         let at = i * ZOOM_DIR_LEN;
-        d.blocks = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        d.dir_offset = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+        d.blocks = u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+        d.dir_offset = u32::from_le_bytes(header[at + 4..at + 8].try_into().unwrap());
         d.hash = u64_at(at + 8);
     }
     Ok(z)
@@ -523,43 +539,100 @@ pub struct Block {
 }
 
 impl Block {
+    /// Decodes a block's columns, `b`: keys, masks, then each layer's frame lengths.
     pub fn decode(b: &[u8], dir: &DirEntry) -> io::Result<Self> {
         let n = dir.tiles as usize;
         if n == 0 || n > BLOCK_TILES {
             return Err(invalid("bad TIDX block size"));
         }
         let mut r = Reader::new(b);
-        let mut blk = Self {
-            keys: Vec::with_capacity(n),
-            offsets: Vec::with_capacity(n),
-            masks: Vec::with_capacity(n),
-            len_starts: Vec::with_capacity(n + 1),
-            lens: Vec::new(),
-        };
-        let (mut key, mut offset) = (dir.first_key, dir.data_offset);
-        for i in 0..n {
-            let delta = r.varint()?;
-            if i > 0 && delta == 0 {
-                return Err(invalid("TIDX keys are not increasing"));
-            }
-            key = key
-                .checked_add(delta)
+        let mut keys = Vec::with_capacity(n);
+        let mut key = dir.first_key;
+        keys.push(key);
+        for _ in 1..n {
+            key = r
+                .varint()?
+                .checked_add(1)
+                .and_then(|d| key.checked_add(d))
                 .ok_or_else(|| invalid("TIDX key overflow"))?;
-            let mask = u16::from_le_bytes(r.bytes(2)?.try_into().unwrap());
-            blk.keys.push(key);
-            blk.offsets.push(offset);
-            blk.masks.push(mask);
-            blk.len_starts.push(blk.lens.len() as u32);
-            for _ in 0..mask.count_ones() {
-                let len = u32::try_from(r.varint()?).map_err(|_| invalid("frame too long"))?;
-                offset = offset
-                    .checked_add(u64::from(len))
-                    .ok_or_else(|| invalid("TIDX offset overflow"))?;
-                blk.lens.push(len);
+            keys.push(key);
+        }
+        let mut masks = Vec::with_capacity(n);
+        let mut len_starts = Vec::with_capacity(n + 1);
+        let (mut present, mut count) = (0, 0);
+        for _ in 0..n {
+            let mask = u16::try_from(r.varint()?).map_err(|_| invalid("bad TIDX layers"))?;
+            masks.push(mask);
+            len_starts.push(count);
+            present |= mask;
+            count += mask.count_ones();
+        }
+        len_starts.push(count);
+        // At most 16 for each of the tiles.
+        let mut lens = vec![0u32; count as usize];
+        for bit in (0..MAX_LAYERS).map(|l| 1u16 << l) {
+            if present & bit == 0 {
+                continue;
+            }
+            let tiles = || {
+                let places = masks.iter().zip(&len_starts);
+                places
+                    .filter(|(m, _)| **m & bit != 0)
+                    .map(|(m, start)| (start + (m & (bit - 1)).count_ones()) as usize)
+            };
+            for i in tiles() {
+                lens[i] = u32::try_from(r.varint()?)
+                    .ok()
+                    .filter(|&high| high < 1 << 24)
+                    .ok_or_else(|| invalid("frame too long"))?
+                    << 8;
+            }
+            for i in tiles() {
+                lens[i] |= u32::from(r.bytes(1)?[0]);
             }
         }
-        blk.len_starts.push(blk.lens.len() as u32);
-        Ok(blk)
+        if !r.at_end() {
+            return Err(invalid("TIDX block has trailing bytes"));
+        }
+        let mut offsets = Vec::with_capacity(n);
+        let mut offset = dir.data_offset;
+        for w in len_starts.windows(2) {
+            offsets.push(offset);
+            let len = &lens[w[0] as usize..w[1] as usize];
+            offset = offset
+                .checked_add(len.iter().map(|&l| u64::from(l)).sum())
+                .ok_or_else(|| invalid("TIDX offset overflow"))?;
+        }
+        Ok(Self {
+            keys,
+            offsets,
+            masks,
+            len_starts,
+            lens,
+        })
+    }
+
+    /// The columns of a block of `tiles`, keys ascending, layers in order.
+    fn encode(tiles: &[(u64, Vec<(u8, u32)>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in tiles.windows(2) {
+            varint::put(&mut out, w[1].0 - w[0].0 - 1);
+        }
+        for (_, layers) in tiles {
+            let mask: u16 = layers.iter().map(|&(l, _)| 1 << l).sum();
+            varint::put(&mut out, mask.into());
+        }
+        for layer in 0..MAX_LAYERS as u8 {
+            let lens = || {
+                let all = tiles.iter().flat_map(|(_, layers)| layers);
+                all.filter(|l| l.0 == layer).map(|l| l.1)
+            };
+            for len in lens() {
+                varint::put(&mut out, u64::from(len >> 8));
+            }
+            out.extend(lens().map(|len| len as u8));
+        }
+        out
     }
 
     pub fn find(&self, key: u64) -> Option<TileLoc> {
@@ -597,9 +670,21 @@ pub struct IndexBuilder {
 #[derive(Default)]
 struct ZoomBuild {
     dir: Vec<DirEntry>,
-    blocks: Vec<u8>,
-    /// Key of the last tile and the offset just past it.
-    prev: (u64, u64),
+    /// The blocks that are full, still to be compressed.
+    blocks: Vec<Vec<u8>>,
+    /// The tiles of the last one: their keys and frame lengths.
+    tiles: Vec<(u64, Vec<(u8, u32)>)>,
+    /// The offset just past the last tile.
+    end: u64,
+}
+
+impl ZoomBuild {
+    fn end_block(&mut self) {
+        if !self.tiles.is_empty() {
+            self.blocks.push(Block::encode(&self.tiles));
+            self.tiles.clear();
+        }
+    }
 }
 
 impl IndexBuilder {
@@ -634,61 +719,81 @@ impl IndexBuilder {
         self.check(z, key, layers)?;
         self.last = Some((z, key));
         let zb = &mut self.zooms[z as usize];
-        let fresh = match zb.dir.last() {
-            None => true,
-            Some(d) => d.tiles as usize == BLOCK_TILES || zb.prev.1 != offset,
-        };
-        let delta = if fresh {
+        if zb.tiles.len() == BLOCK_TILES || zb.end != offset {
+            zb.end_block();
+        }
+        if zb.tiles.is_empty() {
             zb.dir.push(DirEntry {
                 first_key: key,
                 data_offset: offset,
-                block_offset: zb.blocks.len() as u32,
+                block_offset: 0,
                 tiles: 0,
             });
-            0
-        } else {
-            key - zb.prev.0
-        };
-        varint::put(&mut zb.blocks, delta);
-        let mask: u16 = layers.iter().map(|&(l, _)| 1 << l).sum();
-        zb.blocks.extend_from_slice(&mask.to_le_bytes());
-        let mut end = offset;
-        for &(_, n) in layers {
-            varint::put(&mut zb.blocks, u64::from(n));
-            end += u64::from(n);
         }
+        zb.tiles.push((key, layers.to_vec()));
         zb.dir.last_mut().unwrap().tiles += 1;
-        zb.prev = (key, end);
+        zb.end = offset + layers.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
         Ok(())
     }
 
-    /// `zoom_dir[15]` and their hash, then per zoom its directory followed by its blocks.
-    pub fn finish(self) -> io::Result<Vec<u8>> {
-        let mut out = vec![0; TIDX_HEADER_LEN];
-        for (z, zb) in self.zooms.into_iter().enumerate() {
-            let dir_offset = out.len();
-            let base = dir_offset + zb.dir.len() * DIR_ENTRY_LEN;
-            if base + zb.blocks.len() > u32::MAX as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TIDX larger than 4 GiB",
-                ));
-            }
-            for mut d in zb.dir.iter().copied() {
-                d.block_offset += base as u32;
-                d.encode(&mut out);
-            }
-            let hash = xxh3_64(&out[dir_offset..]);
-            out.extend_from_slice(&zb.blocks);
-            let at = z * ZOOM_DIR_LEN;
-            out[at..at + 4].copy_from_slice(&(zb.dir.len() as u32).to_le_bytes());
-            out[at + 4..at + 8].copy_from_slice(&(dir_offset as u32).to_le_bytes());
-            out[at + 8..at + 16].copy_from_slice(&hash.to_le_bytes());
+    /// The section. `compress` makes the blocks zstd frames, and returns them with the
+    /// dictionary they need (empty for none).
+    pub fn finish(
+        self,
+        compress: impl FnOnce(Vec<Vec<u8>>) -> io::Result<(Vec<Vec<u8>>, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
+        let (mut dirs, mut blocks) = (Vec::new(), Vec::new());
+        for mut zb in self.zooms {
+            zb.end_block();
+            dirs.push(zb.dir);
+            blocks.append(&mut zb.blocks);
         }
-        let hash = xxh3_64(&out[..TIDX_HEADER_LEN - 8]);
-        out[TIDX_HEADER_LEN - 8..TIDX_HEADER_LEN].copy_from_slice(&hash.to_le_bytes());
-        Ok(out)
+        let (frames, dict) = compress(blocks)?;
+        encode_tidx(dirs, &frames, &dict)
     }
+}
+
+/// `TIDX`: the header and dictionary, then per zoom its directory followed by its blocks.
+/// `frames` are the blocks of all the zooms, whose offsets are filled in here.
+pub(crate) fn encode_tidx(
+    dirs: Vec<Vec<DirEntry>>,
+    frames: &[Vec<u8>],
+    dict: &[u8],
+) -> io::Result<Vec<u8>> {
+    let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
+    if dirs.iter().map(Vec::len).sum::<usize>() != frames.len() {
+        return Err(bad("TIDX blocks do not match their directories"));
+    }
+    let mut out = vec![0; TIDX_HEADER_LEN];
+    out.extend_from_slice(dict);
+    let mut left = frames;
+    for (z, mut dir) in dirs.into_iter().enumerate() {
+        let blocks;
+        (blocks, left) = left.split_at(dir.len());
+        let dir_offset = out.len();
+        let mut at = dir_offset + dir.len() * DIR_ENTRY_LEN;
+        for (d, b) in dir.iter_mut().zip(blocks) {
+            d.block_offset = at as u32;
+            at += b.len();
+            d.encode(&mut out);
+        }
+        if at > u32::MAX as usize {
+            return Err(bad("TIDX larger than 4 GiB"));
+        }
+        let hash = xxh3_64(&out[dir_offset..]);
+        for b in blocks {
+            out.extend_from_slice(b);
+        }
+        let at = z * ZOOM_DIR_LEN;
+        out[at..at + 4].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+        out[at + 4..at + 8].copy_from_slice(&(dir_offset as u32).to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&hash.to_le_bytes());
+    }
+    let at = ZOOMS * ZOOM_DIR_LEN;
+    out[at..at + 4].copy_from_slice(&(dict.len() as u32).to_le_bytes());
+    let hash = tidx_hash(&out, dict);
+    out[at + 4..at + 12].copy_from_slice(&hash.to_le_bytes());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -860,14 +965,21 @@ mod tests {
             if i == 400 {
                 off += 77;
             }
-            let layers = vec![(0, 10 + i as u32 % 7), (5, 3)];
+            let mut layers = vec![(0, 10 + i as u32 % 7), (5, 3)];
+            if i % 5 == 0 {
+                layers.push((15, 70_000 + i as u32));
+            }
             b.push(14, i * 3, off, &layers).unwrap();
             tiles.push((i * 3, off, layers.clone()));
             off += layers.iter().map(|l| u64::from(l.1)).sum::<u64>();
         }
         b.push(2, 0, off, &[(1, 1)]).unwrap_err();
-        let bytes = b.finish().unwrap();
-        let zd = decode_tidx_header(&bytes).unwrap();
+        // Stored as they are, with a dictionary that nothing uses.
+        let dict = [7; 100];
+        let bytes = b.finish(|blocks| Ok((blocks, dict.to_vec()))).unwrap();
+        let (header, rest) = bytes.split_first_chunk().unwrap();
+        assert_eq!((tidx_dict_len(header), &rest[..100]), (100, &dict[..]));
+        let zd = decode_tidx_header(header, &dict).unwrap();
         assert_eq!(zd[13].blocks, 0);
         let z = zd[14];
         // 256 + 144 before the padding, then 200.
@@ -876,10 +988,11 @@ mod tests {
         let dir = decode_directory(dir_bytes, &z).unwrap();
         // A flipped bit in the header or the directory is found.
         for at in [3, TIDX_HEADER_LEN - 1] {
-            let mut bad = bytes.clone();
+            let mut bad = *header;
             bad[at] ^= 1;
-            assert!(decode_tidx_header(&bad).is_err());
+            assert!(decode_tidx_header(&bad, &dict).is_err());
         }
+        assert!(decode_tidx_header(header, &dict[1..]).is_err());
         let mut bad = dir_bytes.to_vec();
         bad[9] ^= 1;
         assert!(decode_directory(&bad, &z).is_err());
@@ -889,7 +1002,22 @@ mod tests {
         );
         let blocks: Vec<Block> = dir
             .iter()
-            .map(|d| Block::decode(&bytes[d.block_offset as usize..], d).unwrap())
+            .enumerate()
+            .map(|(i, d)| {
+                let end = dir
+                    .get(i + 1)
+                    .map_or(bytes.len(), |n| n.block_offset as usize);
+                let b = &bytes[d.block_offset as usize..end];
+                // Cut short, too long, or of another number of tiles.
+                assert!(Block::decode(&b[..b.len() - 1], d).is_err());
+                assert!(Block::decode(&[b, &[0]].concat(), d).is_err());
+                let fewer = DirEntry {
+                    tiles: d.tiles - 1,
+                    ..*d
+                };
+                assert!(Block::decode(b, &fewer).is_err());
+                Block::decode(b, d).unwrap()
+            })
             .collect();
         for (key, offset, layers) in tiles {
             let i = dir.partition_point(|d| d.first_key <= key) - 1;
