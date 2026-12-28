@@ -9,9 +9,9 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 | 9.1 Format 1.0 | **Done** 2026-12-28 |
 | 9.2 Fewer zoom levels | In progress: built and kept for now; z12 is still to be timed on the old laptops |
 | 9.3 Road segments in columns | **Done** 2026-12-28 |
-| 9.4 The smaller sections | |
-| 9.5 Check the regions | |
-| 9.6 Fetch again and rebuild North America | |
+| 9.4 The smaller sections | **Done** 2026-12-28 |
+| 9.5 Check the regions | **Done** 2026-12-28 |
+| 9.6 Fetch again and rebuild North America | In progress: downloading |
 
 ## How it is tested
 
@@ -84,3 +84,57 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 **Speed.** A block takes 84–86 µs to decompress and decode instead of 75–78. A cold route reads 39–44% less of `RGEO` (Cincinnati to Cleveland 0.86 MB instead of 1.54).
 
 **Left out:** predicting a segment's street from the ones that share its node, and move-to-front node references. Each would save 0.25–0.4 points more.
+
+## 9.4 The smaller sections
+
+> **Done 2026-12-28.** All three parts are in: `RCHE`, the search and address columns, and `TIDX`. Entries, streets, addresses, tile locations and road nodes are the same as in the old packs, and all sets give the results of 9.2. By the shares of Ohio and Quebec, North America loses about 390 MiB (the review said 245); that is an estimate until 9.6.
+
+- **`RCHE`:** a down edge that is an up edge of the same node turned round only says which one, and a node where all are is one bit. The rest is in columns. A block decodes in 4.0 µs instead of 4.7.
+- **`SENT`, `SSTR`, `ASTR`, `ALSE`:** one field of every record after another (`crates/core/src/columns.rs`); points, street IDs, numbers and postcodes are differences; an address says only when it is not on the side its number's parity was last on.
+- **`TIDX`:** keys, layer masks and frame lengths in columns, in one zstd frame per block with a 16 KiB dictionary.
+- The builder checks these sections with the app's decoders instead of its own copies.
+- The top of the road hierarchy that the app reads ahead is 20 MiB before compression instead of 32, which is about the same nodes. In Ohio it is slightly larger, so node numbers shift there.
+- **Kept:** 32 nodes per `RCHE` block. 64 would save about 5% more of the section, but a cold long route would read half as much again and take longer.
+
+| Bytes | Delaware | Ohio | Quebec |
+|---|---:|---:|---:|
+| `RCHE` | 2,194,444 → 1,605,242 | 31,191,301 → 22,160,076 | 11,129,888 → 8,067,773 |
+| `SENT` | 495,471 → 377,230 | 4,287,909 → 3,228,020 | 4,980,986 → 4,000,278 |
+| `ASTR` | 634,327 → 552,683 | 7,492,257 → 6,383,757 | 5,527,873 → 4,964,417 |
+| `ALSE` | 298,521 → 207,194 | 1,788,327 → 1,326,018 | 1,269,622 → 980,616 |
+| `SSTR` | 243,951 → 191,837 | 2,317,386 → 1,790,109 | 1,309,760 → 991,683 |
+| `TIDX` (with 9.2) | 25,002 → 15,928 | 361,189 → 194,894 | 4,553,619 → 991,154 |
+
+**Speed.** Address queries take as long as before and read 117 MiB instead of 144 (Ohio's set). An `SSTR` block takes longer (188–194 µs instead of 146–158) but holds about 35% more streets.
+
+## 9.5 Check the regions
+
+> **Done 2026-12-28.** Built with the release profile from the inputs of 2026-10-01. No set has a worse result than in 9.1.
+
+| Pack | After 8.5 | After 9.4 | Change |
+|---|---:|---:|---:|
+| Delaware | 15,340,448 B | 12,100,512 B | −21% |
+| Ohio | 202,851,232 B | 156,267,424 B | −23% |
+| Quebec | 625,492,896 B | 405,730,208 B | −35% |
+
+| Set | Delaware | Ohio | Quebec |
+|---|---|---|---|
+| Queries, first | 6/6 | 111/111 | 81/82 (the other in the top 5) |
+| Addresses, first at its point / the same address | – | 331 / 332 of 334 | 324 / 333 of 333 |
+| Routes | – | 26/26 | 22/22 |
+| 200 random routes that differ from Dijkstra | 0 | 0 | 0 |
+
+- **Damage test:** 8 trials per section on Delaware, no panic.
+- **On the map:** 35 views of Ohio and Quebec are the same to the pixel as after 9.2.
+- **Building:** 22 s and 1.2 GiB for Delaware, 81 s and 2.2 GiB for Ohio, 98 s and 4.5 GiB for Quebec, all three at once. Two builds with different compiler settings gave the same bytes.
+- **Against the review:** it expected `RGEO` −38% and got −42%, `RCHE` −17% and got −29%. Its 6,950 MiB for North America becomes about 6,700 by these shares.
+
+## 9.6 Fetch again and rebuild North America
+
+- [ ] Fetch the newest data into a separate folder, so the inputs of 2026-10-01 stay until the new map is checked.
+- [ ] Build and `verify`.
+- [ ] The North America query, address and route sets; the size and speed of 8.4's search; the home view.
+- [ ] Sizes in the roadmap, the README, BUILDING.md and the format's description.
+- [ ] The old laptops: **z12's speed and memory** (9.2), then the usual flights and searches.
+- [ ] A real stick.
+- [ ] Release 1.1.0.

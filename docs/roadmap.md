@@ -137,8 +137,8 @@ Results: [phase9-plan.md](dev/phase9-plan.md).
 - [x] **9.1 Format 1.0** (S; review 3, 22). Read only the current format and delete the code for older ones. Add a "home" rectangle to `META`, so North America no longer opens on the whole world. A hash over each section's block index (*format 5*). *Verify map* goes on after a read error and lists every damaged part (*format 7*). All further format changes in 8 and 9 go into 1.0. **Done 2026-12-28**.
 - [ ] **9.2 Fewer zoom levels** (M; review 14–16). Waterways to z13; water and land cover to z12 with z13's detail; no unused names. About −1,700 MiB. *Measure z12 speed and memory on the old laptops before keeping the second one.*
 - [x] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless. **Done 2026-12-28**; by a sample, −525 MiB on North America.
-- [ ] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless.
-- [ ] **9.5 Check the regions** (S). Ohio, Quebec and Delaware built with everything in 8 and 9: all check sets, damage test, sizes against the review's.
+- [x] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless. **Done 2026-12-28**; by Ohio's and Quebec's shares, −390 MiB.
+- [x] **9.5 Check the regions** (S). Ohio, Quebec and Delaware built with everything in 8 and 9: all check sets, damage test, sizes against the review's. **Done 2026-12-28** ([results](dev/phase9-plan.md#95-check-the-regions)).
 - [ ] **9.6 Fetch again and rebuild North America.** `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
 
 The tile range coder (review 19: about −780 MiB, decoding 4–7× slower, L) is left out unless size still matters after this.
