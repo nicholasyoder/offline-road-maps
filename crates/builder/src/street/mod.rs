@@ -36,6 +36,7 @@ use crate::admin::{self, Admin};
 use crate::geom::{self, P};
 use crate::pbf::Pbf;
 use crate::spill::{self, Spill};
+use crate::tally::Tally;
 use crate::{peak_rss_mib, release_memory};
 
 /// Ways are cut into pieces at most about this long, so a long way can be split.
@@ -322,6 +323,8 @@ pub struct Stats {
     pub town_by_source: BTreeMap<Source, u64>,
     /// Streets per class name.
     pub classes: BTreeMap<String, u64>,
+    /// The postal towns' spellings, one for each area it is found in.
+    pub towns: Tally,
     pub build_s: f64,
 }
 
@@ -762,7 +765,7 @@ impl Table {
 
         // The postal town of each piece, as an index into `postal_towns`.
         let (postal_towns, postal) = match votes {
-            Some(v) => postal_towns(&pieces, &way_start, admin, v)?,
+            Some(v) => postal_towns(&pieces, &way_start, admin, v, &mut stats.towns)?,
             None => (Vec::new(), vec![NONE; cuts.len()]),
         };
         release_memory();
@@ -1179,6 +1182,7 @@ fn postal_towns(
     way_start: &[u32],
     admin: &Admin,
     (votes, cities): Votes,
+    tally: &mut Tally,
 ) -> Result<(Vec<Town>, Vec<u32>)> {
     let Pieces { ways, cuts, .. } = pieces;
     let nearest_piece = |w: u32, p: P| -> u32 {
@@ -1195,10 +1199,7 @@ fn postal_towns(
         };
         (a..b).min_by(|&x, &y| d(x).total_cmp(&d(y))).unwrap()
     };
-    let named: Vec<bool> = cities
-        .par_iter()
-        .map(|c| !towns::key(c).is_empty())
-        .collect();
+    let named: Vec<bool> = cities.par_iter().map(towns::is_town).collect();
     // `(piece, city, votes)`; a piece's votes for a city may be in several.
     let mut counted: Vec<(u32, u32, u32)> = votes
         .map(|chunk| {
@@ -1230,18 +1231,37 @@ fn postal_towns(
         .collect();
     spellings.par_sort_unstable();
     spellings.dedup_by_key(|s| (s.0, s.1));
-    let resolved: Vec<Town> = spellings
+    let (resolved, known): (Vec<Town>, Vec<bool>) = spellings
         .par_iter()
         .map(|&(city, _, piece)| {
-            let mid = cuts[piece as usize].mid(ways);
-            let raw = cities.get(city);
-            Town::new(towns::display(admin, raw, &chain(piece), mid))
+            let (raw, chain) = (cities.get(city), chain(piece));
+            let known = towns::known(admin, raw, &chain, cuts[piece as usize].mid(ways));
+            let is_known = known.is_some();
+            let name = known.unwrap_or_else(|| towns::unknown(admin, raw, &chain));
+            (Town::new(name), is_known)
         })
-        .collect();
+        .unzip();
+    for ((t, &known), s) in resolved.iter().zip(&known).zip(&spellings) {
+        if t.name.is_empty() {
+            tally.drop("not the name of a town", cities.get(s.0));
+            continue;
+        }
+        tally.keep();
+        if !known {
+            tally.change("no area or place of that name", &t.name);
+        }
+    }
+    for (city, _) in cities
+        .iter()
+        .zip(&named)
+        .filter(|(c, named)| !c.is_empty() && !**named)
+    {
+        tally.drop("not the name of a town", city);
+    }
     let spelling_of: HashMap<(u32, u32), u32> =
         spellings.iter().map(|s| (s.0, s.1)).zip(0..).collect();
 
-    // The winner of each piece, as an index into `resolved`.
+    // The winner of each piece, as an index into `resolved`; [`NONE`] if none is a town.
     let winners: Vec<u32> = by_piece
         .par_iter()
         .zip(&deepest)
@@ -1250,19 +1270,21 @@ fn postal_towns(
             for &(_, city, n) in *g {
                 let r = spelling_of[&(city, d)];
                 let key = resolved[r as usize].key.as_str();
+                if key.is_empty() {
+                    continue;
+                }
                 counts.entry(key).or_insert((0, r)).0 += n;
             }
             counts
                 .into_iter()
                 .max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))
-                .map(|(_, (_, r))| r)
-                .unwrap()
+                .map_or(NONE, |(_, (_, r))| r)
         })
         .collect();
     let mut town_ids: HashMap<&str, u32> = HashMap::new();
     let mut towns: Vec<Town> = Vec::new();
     let mut postal = vec![NONE; cuts.len()];
-    for (g, &r) in by_piece.iter().zip(&winners) {
+    for (g, &r) in by_piece.iter().zip(&winners).filter(|(_, r)| **r != NONE) {
         let town = &resolved[r as usize];
         let id = *town_ids.entry(&town.key).or_insert_with(|| {
             towns.push(town.clone());

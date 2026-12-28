@@ -775,6 +775,7 @@ fn addresses_and_streets(
     let table = street::Table::build(ways, admin, votes)?;
     let way_streets = table.way_streets();
     street::print_stats(&table.stats);
+    report.add("streets/postal towns", &table.stats.towns);
     search.add_streets(&table, admin);
     let (sgrd, sizes) = grid::section(&table, &loose, omp_core::grid::ZOOM, grid::BLOCK)?;
     grid::print_sizes(&sizes);

@@ -15,6 +15,7 @@ use crate::admin::Admin;
 use crate::blocked::{Blocked, Cache, string, strings};
 use crate::geo::{self, P};
 use crate::grid::Grid;
+use crate::normalize::BEFORE;
 use crate::pack::{Pack, Section};
 use crate::street::{STEP_M, Spot, Streets};
 use crate::varint::{Reader, invalid};
@@ -530,6 +531,10 @@ impl Search {
                     found: Found::Point(a),
                 })
                 .collect());
+        }
+        // Ranges hold plain numbers: 7168 between 7100 and 7198 says nothing of N7168.
+        if suffix.contains(BEFORE) {
+            return Ok(Vec::new());
         }
         Ok(addresses
             .ranges(street)?

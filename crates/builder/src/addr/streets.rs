@@ -56,6 +56,21 @@ impl Keys {
         id
     }
 
+    /// The direction signature of a key without direction words, if any key has none.
+    pub fn no_direction(&self) -> u32 {
+        self.dir_ids.get("").copied().unwrap_or(u32::MAX)
+    }
+
+    /// Whether two keys differ in their directions at most.
+    pub fn same_name(&self, a: u32, b: u32) -> bool {
+        let words = |k: u32| {
+            self.list[k as usize]
+                .split(' ')
+                .filter(|w| !is_direction(w))
+        };
+        a == b || self.loose[a as usize] == self.loose[b as usize] && words(a).eq(words(b))
+    }
+
     /// The ID of `key`, if it is interned.
     pub fn get(&self, key: &str) -> Option<u32> {
         self.map.get(key).copied()
@@ -71,8 +86,9 @@ impl Keys {
 pub struct Way {
     /// Metres from the start to each vertex.
     pub cum: Vec<f64>,
-    /// Strict keys of every name and ref.
+    /// Strict keys of every name and ref, and of the first.
     pub keys: Vec<u32>,
+    first: u32,
 }
 
 /// A run of ways that share a key and touch: one street record in the address store.
@@ -132,6 +148,7 @@ impl Streets {
             .collect();
         for (s, names) in raw.iter().zip(normalized) {
             let ks: Vec<u32> = names.into_iter().map(|k| keys.intern(k)).collect();
+            let first = ks[0];
             let mut ks_sorted = ks;
             ks_sorted.sort_unstable();
             ks_sorted.dedup();
@@ -145,6 +162,7 @@ impl Streets {
             ways.push(Way {
                 cum,
                 keys: ks_sorted,
+                first,
             });
         }
 
@@ -314,6 +332,11 @@ impl Streets {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The component of way `w` under its first name.
+    pub fn component(&self, w: u32) -> u32 {
+        self.entry[&(w, self.ways[w as usize].first)].0
     }
 
     /// Component and offset along it for a hit found under `key`.

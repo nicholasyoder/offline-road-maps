@@ -83,6 +83,11 @@ fn is_number_like(w: &str) -> bool {
     w.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// "N7168" or "28W680", in either case.
+fn is_grid_number(w: &str) -> bool {
+    normalize::house_number(w).is_some_and(|h| h.kind == NumberKind::Grid)
+}
+
 fn bare(w: &str) -> String {
     w.trim_matches(|c: char| !c.is_alphanumeric())
         .to_lowercase()
@@ -324,11 +329,20 @@ pub fn parse(text: &str, prefix: bool) -> Parsed {
 
     // A leading house number, with "1/2" as the next word, or a Canadian "unit-number";
     // not an ordinal before a street type ("4e Rue", "12e Avenue").
-    if w.len() >= 2 && is_number_like(&w[0].text) && !ordinal_street(&w[0].text, &w[1].text) {
+    let grid = w.len() >= 2 && is_grid_number(&w[0].text);
+    if w.len() >= 2
+        && (grid || is_number_like(&w[0].text))
+        && !ordinal_street(&w[0].text, &w[1].text)
+    {
         let first = w[0].text.trim_end_matches(',').to_owned();
         let mut used = 1;
         let mut text = first.clone();
-        if w[1].text.contains('/') && w.len() >= 3 && !w[0].comma {
+        // "N95 W16500 Main St".
+        let joined = format!("{first}{}", w[1].text);
+        if grid && w.len() >= 3 && is_grid_number(&w[1].text) && is_grid_number(&joined) {
+            text = joined;
+            used = 2;
+        } else if w[1].text.contains('/') && w.len() >= 3 && !w[0].comma {
             text = format!("{first} {}", w[1].text);
             used = 2;
         }
@@ -443,6 +457,26 @@ mod tests {
         assert!(p.numbers.is_empty(), "an ordinal street");
         assert_eq!(texts(&p), ["4e", "Rue", "Québec"]);
         assert_eq!(number(&parse("4E Main St", false)), Some((4, "E", None)));
+    }
+
+    #[test]
+    fn reads_grid_numbers() {
+        for (q, n) in [
+            ("N7168 County Road F, Fond du Lac, WI", (7168, "N|", None)),
+            ("n95w16500 Main St", (16500, "N95W|", None)),
+            ("N95 W16500 Main St", (16500, "N95W|", None)),
+            ("28W680 Main St, Warrenville", (680, "28W|", None)),
+            ("1n050 Main St", (50, "1N0|", None)),
+            ("28W680", (0, "", None)),
+        ] {
+            let p = parse(q, false);
+            assert_eq!(number(&p).unwrap_or((0, "", None)), n, "{q}");
+        }
+        // The words stay, for the reading without a number ("E470 Toll Road").
+        let p = parse("E470 Toll Road", true);
+        assert_eq!(p.lead[0].text, "E470");
+        // A direction before a numbered street.
+        assert!(parse("N 9 St", false).numbers.is_empty());
     }
 
     #[test]

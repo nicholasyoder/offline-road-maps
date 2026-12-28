@@ -8,7 +8,7 @@ use super::score::in_code;
 use super::{Hit, HitKind, Locality, Run, Scored};
 use crate::addr::Loose;
 use crate::geo::P;
-use crate::normalize::{loose_key, street_key, tokens};
+use crate::normalize::{loose_key, split_suffix, street_key, tokens};
 use crate::query::Number;
 use crate::search::{self, Found, Kind};
 
@@ -21,10 +21,12 @@ const WRONG_CODE: f64 = 15.0;
 /// surroundings and no town was given. Below a street in the code without the number.
 const ELSEWHERE: f64 = 35.0;
 
-/// A house number as shown: "123A", "123 1/2", "123-125", "12 bis".
+/// A house number as shown: "123A", "123 1/2", "123-125", "12 bis", "N95W16500".
 pub fn number_text(number: u32, suffix: &str) -> String {
+    let (before, suffix) = split_suffix(suffix);
+    let number = format!("{before}{number}");
     match suffix {
-        "" => number.to_string(),
+        "" => number,
         s if s.starts_with('-') => format!("{number}{s}"),
         s if s.contains('/') => format!("{number} {s}"),
         s if s.len() == 1 => format!("{number}{s}"),
@@ -172,5 +174,7 @@ mod tests {
         assert_eq!(number_text(123, "1/2"), "123 1/2");
         assert_eq!(number_text(123, "-125"), "123-125");
         assert_eq!(number_text(12, "BIS"), "12 bis");
+        assert_eq!(number_text(16500, "N95W|"), "N95W16500");
+        assert_eq!(number_text(50, "1N0|A"), "1N050A");
     }
 }

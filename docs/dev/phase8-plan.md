@@ -9,7 +9,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-8-the-builder-keeps
 | 8.0 A builder for 16 GB machines | **Done** 2026-12-28, `791d888` |
 | 8.1 Report what is dropped | **Done** 2026-12-28 |
 | 8.2 Builds that cannot go wrong quietly | **Done** 2026-12-28 |
-| 8.3 Addresses | |
+| 8.3 Addresses | **Done** 2026-12-28 |
 | 8.4 Search index | |
 | 8.5 Areas and roads | |
 
@@ -41,3 +41,24 @@ What it shows that the review did not have:
 - **Saved stages** (`--reuse-stages`) are written through to the disk before they are marked complete, and the graph's key includes the routing profile and the graph's own code, so that a changed speed cannot reuse an old graph.
 - **Address nodes** that neither the map nor search uses are no longer read: the nodes needed for the tiles fall from 26.0 to 22.0 million in Ohio, 1.80 to 1.41 in Delaware and 116.5 to 112.6 in Quebec.
 - **[`tools/build-north-america.sh`](../../tools/build-north-america.sh)** holds the North America command, including `--clip-poly`. Tried from start to finish with Delaware's extract in place of the continent's; not yet with the real one. `fetch` no longer gets the 2021 Open Database of Addresses, which `build` does not read.
+
+## 8.3 Addresses
+
+> **Done 2026-12-28.** Pack format 0.8. Checked on Wisconsin too (the extract of 2026-12-27), since none of the three regions has grid numbers.
+
+- **Grid house numbers.** The part that grows along the street is the number, and what is written before it goes into the suffix, ended by `|` ([format.md](../format.md#asuf-and-auni-suffixes-postcode-exceptions-and-units-contiguous)). So the sections keep their layout, and "1N050" keeps its zero. The search box takes them in either case, also as "N95 W16500". A number before the letter has at most two digits, and three or more follow: "1204E3" is a unit.
+- **Units in the number** ("758 6", "1517 APT 301", "S1892A A") now give the number and the unit.
+- **Town names.** A town is matched after leaving out its state, its county's abbreviation, "City of" and the like, and with "St", "Mt", "Ft" and "Twp" written out; last, against the area it lies in without the word for its kind ("Concord", Concord Township). Lists of towns, addresses in the wrong column and codes of up to three letters are not towns, and the street gets its area's name instead. The report has a row for the towns that match nothing: 804 of 226,148 stretches of street in Ohio.
+- **One copy of an address.** Records are grouped by the street's own name, whichever name each found it by. A record under another name joins within 50 m, and one without a direction joins one that has it within 30 m; North and South stay apart.
+
+| Pack | Addresses before | After |
+|---|---|---|
+| Delaware | 511,839 | 511,106 |
+| Ohio | 4,941,837 | 4,898,453 |
+| Quebec | 4,232,265 | 3,952,023 |
+
+In Quebec the National Address Register and OpenAddresses often name a street in two ways, so the gain is largest there.
+
+**Search.** The Ohio address set was drawn again: 331 of 334 are first at their point and 332 are found; no town ends in "Ham Oh" (22 of the old set's lines did). The queries and Quebec's addresses are as before. In Wisconsin 2,836 of 3,000 random addresses are first at their point and 2,947 are found; of the 579 on a grid, 520 and 552.
+
+**Left open:** most of Wisconsin's misses are county roads written "CTH O", taken up in 8.4. TIGER ranges with a letter are still dropped, and so are Puerto Rico's `D-9` numbers (60,000).

@@ -1,6 +1,6 @@
 # Pack format
 
-*Version 0.7 (draft), 2026-11-04. Written in phase 0 step 0.6 from the measurements in [phase0-plan.md](dev/phase0-plan.md) and [size-table.md](dev/size-table.md). 0.2 (phase 1 step 1.5b): a tile that is not stored is drawn from its nearest stored ancestor, and tiles that one polygon covers (open ocean, mostly) are left out. 0.3 (phase 1 step 1.5c): tile frames have no magic number and no checksum, and a layer may stop at a `maxzoom` (land cover and water areas at z13), above which it is drawn from the tile at that zoom. 0.4 (phase 2 step 2.5): the search, address, admin and street sections are specified, with their readers in `omp-core`; `SGRD` (the spatial grid) is new, and `SAPL` takes the block layout the other sections share. 0.5 (phase 3 step 3.3): the routing sections are specified, and a blocked section may be spanning. 0.6 (phase 4 step 4.5): the time zones (`TZON`). 0.7 (phase 5 step 5.12): `RCHE`'s blocks are zstd frames, and every blocked section has a dictionary field in its header (empty, or a zstd dictionary for `RCHE`, `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG`); 0.6 and older packs keep the old header and a raw `RCHE`, which the reader still opens.*
+*Version 0.8 (draft), 2026-12-28. Written in phase 0 step 0.6 from the measurements in [phase0-plan.md](dev/phase0-plan.md) and [size-table.md](dev/size-table.md). 0.2 (phase 1 step 1.5b): a tile that is not stored is drawn from its nearest stored ancestor, and tiles that one polygon covers (open ocean, mostly) are left out. 0.3 (phase 1 step 1.5c): tile frames have no magic number and no checksum, and a layer may stop at a `maxzoom` (land cover and water areas at z13), above which it is drawn from the tile at that zoom. 0.4 (phase 2 step 2.5): the search, address, admin and street sections are specified, with their readers in `omp-core`; `SGRD` (the spatial grid) is new, and `SAPL` takes the block layout the other sections share. 0.5 (phase 3 step 3.3): the routing sections are specified, and a blocked section may be spanning. 0.6 (phase 4 step 4.5): the time zones (`TZON`). 0.7 (phase 5 step 5.12): `RCHE`'s blocks are zstd frames, and every blocked section has a dictionary field in its header (empty, or a zstd dictionary for `RCHE`, `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG`); 0.6 and older packs keep the old header and a raw `RCHE`, which the reader still opens. 0.8 (phase 8): a suffix may hold what is written before the house number.*
 
 A **pack** holds everything the app needs for one region: map tiles, addresses, and later routing and search data. It is built by `omp-builder` and read by `omp-app`, usually from a USB flash drive. This document is the contract between the two.
 
@@ -103,7 +103,7 @@ Each section ID appears at most once. Sections do not overlap. The table itself 
 
 - **Major** version: the reader opens a pack only if the major version equals its own. Any change that an old reader would misread bumps it: a changed field, encoding or meaning.
 - **Minor** version: additions only. New sections, and new fields in space that older versions wrote as zero (the header's tail, reserved flag bits). A reader ignores section IDs it does not know, and accepts any minor version. It may show "built by a newer builder".
-- Version 0.x is the development series. Until 1.0, the app and builder are released together and the major version stays 0. Breaking changes bump the minor version, and the reader requires a minor version it knows: 0.7, 0.6, 0.5, 0.4, and 0.3, since 0.4 only changed sections the 0.3 reader never read (`SAPL`) and added others, 0.5 only added the routing sections, 0.6 only `TZON`, and 0.7 changed the blocked layout and `RCHE` (the reader tells the old and new apart by the pack's minor version). A 0.3 pack opens with its tiles; the search readers need 0.4, the routing reader 0.5 and the time zones 0.6, so the app hides what an older pack lacks (without `TZON`, a schedule's times are all in the computer's zone).
+- Version 0.x is the development series. Until 1.0, the app and builder are released together and the major version stays 0. Breaking changes bump the minor version, and the reader requires a minor version it knows: 0.8, 0.7, 0.6, 0.5, 0.4, and 0.3, since 0.4 only changed sections the 0.3 reader never read (`SAPL`) and added others, 0.5 only added the routing sections, 0.6 only `TZON`, and 0.7 changed the blocked layout and `RCHE` (the reader tells the old and new apart by the pack's minor version). 0.8 only gives a suffix a new form. A 0.3 pack opens with its tiles; the search readers need 0.4, the routing reader 0.5 and the time zones 0.6, so the app hides what an older pack lacks (without `TZON`, a schedule's times are all in the computer's zone).
 
 ## Checksums
 
@@ -115,7 +115,7 @@ Every section has an XXH3-64 checksum in the section table. The app does **not**
 ## `META`: metadata and attribution (contiguous)
 
 A UTF-8 JSON object, zstd-compressed (one frame). Fields:
-- `region`, `bbox` (west, south, east, north in degrees), `build_time` (Unix seconds), `builder_version`, `format_version` (`"0.7"`).
+- `region`, `bbox` (west, south, east, north in degrees), `build_time` (Unix seconds), `builder_version`, `format_version` (`"0.8"`).
 - `sources`: the `fetch` manifest. For each input: `name`, `url`, `date` (of download, RFC 3339), `sha256`, `license`, and optionally `license_url` and `attribution`. Every OpenAddresses source is listed, including those whose license is `unspecified` (decision 13).
 - `attribution`: the text the app shows on its "About this map" screen, built from `sources` (e.g. "© OpenStreetMap contributors, ODbL", the Statistics Canada NAR licence, each OpenAddresses source's attribution).
 - `settings`: the build options that shaped the data (whitelist version, simplification tolerances, address dedup and attach distances).
@@ -277,7 +277,7 @@ AUNI block = (ordinal_delta:varint  nunits:varint  unit:str*)*
 ```
 
 - Ordinal deltas run from 0 within each list of each block.
-- `suffix`: "A", "1/2", "-125", … `postcode` (an index + 1 into `APCD`): the address's postcode, where it differs from its street's.
+- `suffix`: "A", "1/2", "-125", … From 0.8, a house number on a county's grid has what is written before the number too, ended by `|`: "N7168" is number 7168 with suffix `N|`, "N95W16500" 16500 with `N95W|`, "28W680" 680 with `28W|`, "1N050" 50 with `1N0|`, and "N7168A" 7168 with `N|A`. So `number` is the part that grows along the street. The same holds for `ALSE`. `postcode` (an index + 1 into `APCD`): the address's postcode, where it differs from its street's.
 - `unit`: "Apt 2", "Unit 101", …, in natural order ("Apt 2" before "Apt 10").
 - `count` is the number of suffixes in `ASUF` and of units in `AUNI`.
 

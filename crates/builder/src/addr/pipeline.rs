@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::ValueEnum;
 use omp_core::geo;
-use omp_core::normalize::{house_number, postcode};
+use omp_core::normalize::{HouseNumber, NumberKind, house_number, postcode};
 use rayon::prelude::*;
 
 use super::attach::{self, How};
@@ -76,6 +76,13 @@ const LOOSE_FROM_M: f64 = 100.0;
 /// Approximate points (NAR blockface) join a cluster of the same address on the same street
 /// within this distance, whatever the dedup distance: they are only mid-block estimates.
 const APPROX_DEDUP_M: f64 = 1000.0;
+/// An address without a direction ("Ardwick Avenue") is the same as one with ("Ardwick Avenue
+/// NW") on the same street within this distance.
+const UNDIRECTED_M: f64 = 30.0;
+/// An address found under another name of the street ("Trevett Drive" on Trevett Boulevard) is
+/// the same as one of that name within this distance. Further off it may be a house on a
+/// street the map does not have.
+const OTHER_NAME_M: f64 = 50.0;
 /// A range "has a point" if an address on the same street, in the range, lies within this
 /// distance of the segment.
 const TIGER_NEAR_M: f64 = 100.0;
@@ -100,7 +107,8 @@ const SGC: &[(&str, &str)] = &[
 /// The street a record attached to.
 #[derive(Clone, Copy)]
 pub struct Att {
-    /// Its street component, and the way within it.
+    /// The street component of the way's own name, whichever name the record found it by,
+    /// and the way.
     pub comp: u32,
     pub way: u32,
     pub how: How,
@@ -289,6 +297,62 @@ fn no_number(raw: &str) -> &'static str {
     }
 }
 
+/// The house number a source writes as `raw`, and the unit written with it if there is one
+/// ("" if not): as [`house_number`], and in the ways only sources write them.
+fn source_number(raw: &str) -> Option<(HouseNumber, String)> {
+    if let Some(h) = house_number(raw) {
+        return Some((h, String::new()));
+    }
+    let raw = raw.trim();
+    if raw.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        let grid = |s: &str| house_number(s).filter(|h| h.kind == NumberKind::Grid);
+        let (head, rest) = raw.split_once([' ', '-'])?;
+        // "S1892A A", "W5410-36": a unit; not "N95W 16500", nor "N95 W16500".
+        let more = head.ends_with(['N', 'S', 'E', 'W']) || grid(rest.trim()).is_some();
+        if let Some(h) = grid(head).filter(|_| !more) {
+            return Some((h, written_unit(rest)?));
+        }
+        // "N 1234" (Michigan), "N95W 16500": spaces in a number on a grid.
+        let joined: String = raw.split_whitespace().collect();
+        return Some((grid(&joined)?, String::new()));
+    }
+    let (number, unit) = raw.split_once(char::is_whitespace)?;
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((house_number(number)?, written_unit(unit)?))
+}
+
+/// Words that say a unit follows.
+const UNIT_WORDS: &[&str] = &[
+    "APT", "BLDG", "FL", "LOT", "RM", "SPC", "SPACE", "STE", "SUITE", "TRLR", "UNIT", "UT",
+];
+
+/// The unit written after a house number: "6", "A9", "9A", "#9", "- 9B", "APT 301", "UNIT B".
+/// `None` for anything else, a street's name above all.
+fn written_unit(text: &str) -> Option<String> {
+    let text = text
+        .trim_start_matches(['-', ' '])
+        .trim_end_matches('-')
+        .trim();
+    let (word, value) = match text.split_once(char::is_whitespace) {
+        Some((w, v)) => (Some(w), v.trim_start()),
+        None => (None, text),
+    };
+    let value = value.trim_start_matches(['#', ' ']);
+    let marked = match word {
+        Some(w) if w == "#" || UNIT_WORDS.iter().any(|u| u.eq_ignore_ascii_case(w)) => true,
+        Some(_) => return None,
+        None => text.starts_with('#'),
+    };
+    let short = (1..=6).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric());
+    let digit = value.bytes().any(|b| b.is_ascii_digit());
+    (short && (digit || value.len() == 1 || marked)).then(|| match word.filter(|w| *w != "#") {
+        Some(w) => format!("{w} {value}"),
+        None => value.to_owned(),
+    })
+}
+
 impl Records {
     pub fn new() -> Self {
         Self {
@@ -305,7 +369,7 @@ impl Records {
     /// Adds `r`, unless it is outside `clip`, has no street, or no number, one that does not
     /// parse, or 0 (OpenAddresses' "unknown").
     pub fn push(&mut self, r: Raw, clip: Option<&Poly>) {
-        let Some(hn) = house_number(r.number).filter(|hn| hn.number != 0) else {
+        let Some((hn, unit)) = source_number(r.number).filter(|(hn, _)| hn.number != 0) else {
             return self.tally.drop(no_number(r.number), r.number);
         };
         if r.street.is_empty() {
@@ -321,7 +385,9 @@ impl Records {
             suffix: self.suffixes.intern(&hn.suffix),
             street: self.street_names.intern(r.street),
             key: NONE,
-            unit: self.units.intern(r.unit),
+            unit: self
+                .units
+                .intern(if r.unit.is_empty() { &unit } else { r.unit }),
             city: self.cities.intern(r.city),
             postcode: postcode(r.postcode).map_or(0, |c| self.codes.intern(&c)),
             p: r.p,
@@ -445,9 +511,9 @@ pub fn attach_records(
     let find = attach::attach(names, cities, streets, keys, admin, attach_m, loose_from);
     recs.par_iter_mut().for_each(|r| {
         r.att = find(r).and_then(|(h, k, how)| {
-            let (comp, _) = streets.locate(&h, k)?;
+            streets.locate(&h, k)?;
             Some(Att {
-                comp,
+                comp: streets.component(h.way),
                 way: h.way,
                 how,
             })
@@ -463,12 +529,12 @@ pub struct Merge {
     assign: Vec<u32>,
 }
 
-/// Groups the records by (street component or unattached key, direction set, number,
-/// suffix), sources in priority order, and clusters each group at `dedup_m` ([`cluster`]).
+/// Groups the records by (street component or unattached key, number, suffix), sources in
+/// priority order, and clusters each group at `dedup_m` ([`cluster`]).
 pub fn dedup(recs: &[Rec], keys: &streets::Keys, dedup_m: f64) -> Merge {
     let group = |r: &Rec| match r.att {
-        Some(a) => (false, a.comp, keys.dirs[r.key as usize], r.num, r.suffix),
-        None => (true, r.key, 0, r.num, r.suffix),
+        Some(a) => (false, a.comp, r.num, r.suffix),
+        None => (true, r.key, r.num, r.suffix),
     };
     let mut order: Vec<u32> = (0..recs.len() as u32).collect();
     order.par_sort_unstable_by_key(|&i| {
@@ -483,7 +549,7 @@ pub fn dedup(recs: &[Rec], keys: &streets::Keys, dedup_m: f64) -> Merge {
             s = i;
         }
     }
-    cluster(recs, &order, &bounds, dedup_m)
+    cluster(recs, keys, &order, &bounds, dedup_m)
 }
 
 /// Per merged address: its units as `(address, unit)` pairs (sorted, distinct), and its kept
@@ -616,13 +682,22 @@ pub fn fallback_ranges(
     (kept, tally)
 }
 
-/// Greedy clustering within each group: a record joins the first cluster whose kept record
-/// is within `d` metres, else starts a new one.
-fn cluster(recs: &[Rec], order: &[u32], bounds: &[(usize, usize)], d: f64) -> Merge {
+/// Greedy clustering within each group: a record joins the first cluster of its directions
+/// whose kept record is within `d` metres, else starts a new one. Less far, it joins one that
+/// spells the street another way ([`OTHER_NAME_M`]), or that has directions where it has none
+/// or the reverse ([`UNDIRECTED_M`]); North and South stay apart.
+fn cluster(
+    recs: &[Rec],
+    keys: &streets::Keys,
+    order: &[u32],
+    bounds: &[(usize, usize)],
+    d: f64,
+) -> Merge {
     let mut reps: Vec<u32> = Vec::new();
     let mut assign = vec![NONE; recs.len()];
-    // `(cluster, kept record)` of the group's clusters.
-    let mut local: Vec<(u32, u32)> = Vec::new();
+    let none = keys.no_direction();
+    // `(cluster, kept record, directions)` of the group's clusters.
+    let mut local: Vec<(u32, u32, u32)> = Vec::new();
     for &(s, e) in bounds {
         local.clear();
         for &i in &order[s..e] {
@@ -632,14 +707,33 @@ fn cluster(recs: &[Rec], order: &[u32], bounds: &[(usize, usize)], d: f64) -> Me
             } else {
                 d
             };
-            let joined = local
+            let dirs = keys.dirs[r.key as usize];
+            // Approximate points are too far off for the shorter distances.
+            let at_most = |m: f64| if r.src.approx() { d } else { m };
+            let within = |rep: u32, limit: f64| {
+                let rep = &recs[rep as usize];
+                let dist = geo::dist_m(rep.p, r.p);
+                dist <= limit && (dist <= at_most(OTHER_NAME_M) || keys.same_name(rep.key, r.key))
+            };
+            let same = local
                 .iter()
-                .find(|&&(_, rep)| geo::dist_m(recs[rep as usize].p, r.p) <= limit);
+                .position(|&(_, rep, x)| x == dirs && within(rep, limit));
+            let joined = same.or_else(|| {
+                local.iter().position(|&(_, rep, x)| {
+                    (x == none || dirs == none) && within(rep, limit.min(at_most(UNDIRECTED_M)))
+                })
+            });
             assign[i as usize] = match joined {
-                Some(&(cid, _)) => cid,
+                Some(c) => {
+                    let (cid, _, x) = &mut local[c];
+                    if *x == none {
+                        *x = dirs;
+                    }
+                    *cid
+                }
                 None => {
                     let cid = reps.len() as u32;
-                    local.push((cid, i));
+                    local.push((cid, i, dirs));
                     reps.push(i);
                     cid
                 }
@@ -647,4 +741,104 @@ fn cluster(recs: &[Rec], order: &[u32], bounds: &[(usize, usize)], d: f64) -> Me
         }
     }
     Merge { reps, assign }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_as_sources_write_them() {
+        let of = |raw: &str| source_number(raw).map(|(h, unit)| (h.number, h.suffix, unit));
+        let n = |number: u32, suffix: &str, unit: &str| {
+            Some((number, suffix.to_owned(), unit.to_owned()))
+        };
+        assert_eq!(of("123 1/2"), n(123, "1/2", ""));
+        assert_eq!(of("N 1234"), n(1234, "N|", ""));
+        assert_eq!(of("N95W 16500"), n(16500, "N95W|", ""));
+        assert_eq!(of("N95 W16500"), n(16500, "N95W|", ""));
+        assert_eq!(of("S1892A A"), n(1892, "S|A", "A"));
+        assert_eq!(of("W5410-36"), n(5410, "W|", "36"));
+        assert_eq!(of("758 6"), n(758, "", "6"));
+        assert_eq!(of("1517 APT 301"), n(1517, "", "APT 301"));
+        assert_eq!(of("5 E6"), n(5, "", "E6"));
+        assert_eq!(of("5 #9"), n(5, "", "9"));
+        assert_eq!(of("5 # 9"), n(5, "", "9"));
+        assert_eq!(of("5 #AB"), n(5, "", "AB"));
+        assert_eq!(of("5 -9B"), n(5, "", "9B"));
+        for bad in [
+            "D-9",
+            "RD 9",
+            "5 OAK RD",
+            "5 OAK",
+            "5 ST 9",
+            "V",
+            "-9",
+            "E OAK 5",
+            "5 9/9 9/9",
+        ] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+    }
+
+    /// Records of 123 on one street, `(source, directions, metres along)`, and the cluster of
+    /// each.
+    fn clustered(recs: &[(Src, &str, f64)]) -> Vec<u32> {
+        let mut keys = streets::Keys::default();
+        let recs: Vec<Rec> = recs
+            .iter()
+            .map(|&(src, dirs, m)| Rec {
+                src,
+                num: 123,
+                suffix: 0,
+                street: 0,
+                key: keys.intern(format!("wren {dirs}").trim_end().to_owned()),
+                unit: 0,
+                city: 0,
+                postcode: 0,
+                p: geo::project(40.0 + m / 111_200.0, -83.0),
+                att: Some(Att {
+                    comp: 0,
+                    way: 0,
+                    how: How::Strict,
+                }),
+            })
+            .collect();
+        dedup(&recs, &keys, 250.0).assign
+    }
+
+    #[test]
+    fn one_copy_of_an_address_from_two_sources() {
+        use Src::{OpenAddresses, Osm};
+        let (n, s) = ("north", "south");
+        assert_eq!(
+            clustered(&[(Osm, "", 0.0), (OpenAddresses, "", 200.0)]),
+            [0, 0]
+        );
+        assert_eq!(
+            clustered(&[(Osm, "", 0.0), (OpenAddresses, n, 20.0)]),
+            [0, 0]
+        );
+        assert_eq!(
+            clustered(&[(Osm, "", 0.0), (OpenAddresses, n, 60.0)]),
+            [0, 1]
+        );
+        assert_eq!(clustered(&[(Osm, n, 0.0), (OpenAddresses, s, 1.0)]), [0, 1]);
+        // The one without a direction is the north one, once that has joined it.
+        let three = [
+            (Osm, "", 0.0),
+            (OpenAddresses, n, 5.0),
+            (OpenAddresses, s, 9.0),
+        ];
+        assert_eq!(clustered(&three), [0, 0, 1]);
+        // Another spelling, as "wren drive" is of "wren".
+        assert_eq!(
+            clustered(&[(Osm, "", 0.0), (OpenAddresses, "drive", 40.0)]),
+            [0, 0]
+        );
+        assert_eq!(
+            clustered(&[(Osm, "", 0.0), (OpenAddresses, "drive", 60.0)]),
+            [0, 1]
+        );
+    }
 }

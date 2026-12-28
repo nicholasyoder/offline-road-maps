@@ -526,8 +526,14 @@ pub fn address_streets(m: &Merged, unattached: &[Unattached], admin: &Admin) -> 
                 .or_else(|| commonest(&mut us.iter().map(|u| u.name)))
                 .unwrap();
             let chain = admin.chain(p);
-            let postal = commonest(&mut us.iter().map(|u| u.city).filter(|&c| c != 0))
-                .map(|c| towns::display(admin, m.cities.names.get(c), &chain, p));
+            let postal = commonest(
+                &mut us
+                    .iter()
+                    .map(|u| u.city)
+                    .filter(|&c| towns::is_town(m.cities.names.get(c))),
+            )
+            .map(|c| towns::display(admin, m.cities.names.get(c), &chain, p))
+            .filter(|t| !t.is_empty());
             AddressStreet {
                 name: m.names.names.get(name).to_owned(),
                 p,

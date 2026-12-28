@@ -434,6 +434,8 @@ pub enum NumberKind {
     Fraction,
     /// "123-125".
     Range,
+    /// On a county's grid: "N7168", "N95W16500", "28W680".
+    Grid,
 }
 
 impl NumberKind {
@@ -443,6 +445,7 @@ impl NumberKind {
             Self::Letter => "letter",
             Self::Fraction => "fraction",
             Self::Range => "range",
+            Self::Grid => "grid",
         }
     }
 }
@@ -450,16 +453,70 @@ impl NumberKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HouseNumber {
     pub number: u32,
-    /// Canonical suffix: "" for plain numbers, else e.g. "A", "BIS", "1/2" or "-125".
+    /// Canonical suffix: "" for plain numbers, else e.g. "A", "BIS", "1/2" or "-125". That
+    /// of a grid number begins with what is written before `number`, ended by [`BEFORE`]:
+    /// "N95W16500" is 16500 with "N95W|", "N7168A" 7168 with "N|A". So `number` is always
+    /// the part that grows along the street.
     pub suffix: String,
     pub kind: NumberKind,
 }
 
+/// Ends the part of a [`HouseNumber::suffix`] that is written before the number.
+pub const BEFORE: char = '|';
+
+/// What a suffix says to write before the number and after it.
+pub fn split_suffix(suffix: &str) -> (&str, &str) {
+    suffix.split_once(BEFORE).unwrap_or(("", suffix))
+}
+
+/// A house number on a grid, as rural Wisconsin and the counties west of Chicago have them:
+/// "N7168", "W2328A", "N95W16500", "28W680", "1N050". A number before the letter has at
+/// most two digits and three or more after it: "1204E3" is a unit, not a place on a grid.
+fn grid_number(s: &str) -> Option<HouseNumber> {
+    let letter = |b: u8| matches!(b.to_ascii_uppercase(), b'N' | b'S' | b'E' | b'W');
+    let b = s.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    // The runs: digits, a letter, digits, and perhaps a letter and digits again.
+    let first = digits(0);
+    let mut at = first;
+    let mut last = 0;
+    let mut letters = 0;
+    while letters < 2 && b.get(at).is_some_and(|&c| letter(c)) {
+        let n = digits(at + 1);
+        if n == 0 {
+            break;
+        }
+        (last, at) = (at + 1, at + 1 + n);
+        letters += 1;
+    }
+    let run = at - last;
+    let shape = if first == 0 {
+        letters > 0
+    } else {
+        letters == 1 && first <= 2 && run >= 3
+    };
+    let end = &s[at..];
+    let one_letter = end.is_empty() || end.len() == 1 && end.as_bytes()[0].is_ascii_alphabetic();
+    if !shape || !one_letter || run > 9 {
+        return None;
+    }
+    // "1N050" is not "1N50": the zeros belong to what is written before the number.
+    let zeros = b[last..at - 1].iter().take_while(|&&c| c == b'0').count();
+    Some(HouseNumber {
+        number: s[last..at].parse().ok()?,
+        suffix: format!("{}{BEFORE}{end}", &s[..last + zeros]).to_uppercase(),
+        kind: NumberKind::Grid,
+    })
+}
+
 /// Parses a house number. Returns `None` for anything that is not a number with an
-/// optional letter, fraction or range suffix (e.g. "N1234", "12-A-3", "Lot 5"); callers
+/// optional letter, fraction or range suffix or on a grid (e.g. "12-A-3", "Lot 5"); callers
 /// count those as normalization exceptions.
 pub fn house_number(raw: &str) -> Option<HouseNumber> {
     let s = raw.trim().trim_end_matches('.').replace('½', " 1/2");
+    if let Some(h) = grid_number(&s) {
+        return Some(h);
+    }
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 || digits > 9 {
         return None;
@@ -630,9 +687,22 @@ mod tests {
         assert_eq!(hn("2100."), Some((2100, String::new(), Plain)));
         assert_eq!(hn("123-125"), Some((123, "-125".into(), Range)));
         assert_eq!(hn("123 - 125"), Some((123, "-125".into(), Range)));
+        assert_eq!(hn("N7168"), Some((7168, "N|".into(), Grid)));
+        assert_eq!(hn("w2328a"), Some((2328, "W|A".into(), Grid)));
+        assert_eq!(hn("N95W16500"), Some((16500, "N95W|".into(), Grid)));
+        assert_eq!(hn("28W680"), Some((680, "28W|".into(), Grid)));
+        assert_eq!(hn("1N050"), Some((50, "1N0|".into(), Grid)));
+        assert_eq!(hn("0S123"), Some((123, "0S|".into(), Grid)));
+        assert_eq!(hn("12W"), Some((12, "W".into(), Letter)));
+        assert_eq!(split_suffix("N95W|A"), ("N95W", "A"));
+        assert_eq!(split_suffix("1/2"), ("", "1/2"));
         for bad in [
             "",
-            "N1234",
+            "N 1234",
+            "D-9",
+            "1204E3",
+            "N95W16500E4",
+            "W",
             "Lot 5",
             "12-A-3",
             "12 34",
