@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::{Context, Result, ensure};
-use omp_core::pack::read_at;
+use omp_core::pack::{read_at, write_at};
 use rayon::prelude::*;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -107,13 +107,13 @@ impl TempFile {
         self.file.as_ref().expect("open until dropped")
     }
 
-    /// Writes `bytes` after what was written before.
+    /// Writes `bytes` after what was written before. By its offset, not at the file's cursor,
+    /// which on Windows every read moves.
     fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
-        self.file().write_all(bytes)?;
         let n = bytes.len() as u64;
-        self.bytes.fetch_add(n, Relaxed);
+        let at = self.bytes.fetch_add(n, Relaxed);
         MOST_ON_DISK.fetch_max(ON_DISK.fetch_add(n, Relaxed) + n, Relaxed);
-        Ok(())
+        write_at(self.file(), bytes, at)
     }
 
     /// Leaves the file on disk when it is dropped. For files made by
@@ -154,8 +154,7 @@ pub struct Chunk {
 }
 
 /// A file of compressed chunks, which several threads may write at once; whoever adds a chunk
-/// keeps its [`Chunk`]. Write everything before reading anything back: on Windows a read moves
-/// the place the next write goes to.
+/// keeps its [`Chunk`].
 pub struct SpillFile {
     file: TempFile,
     end: Mutex<u64>,
@@ -495,6 +494,12 @@ mod tests {
             .collect();
         for (i, c) in chunks.iter().enumerate() {
             assert_eq!(f.get::<Vec<u32>>(c).unwrap(), vec![i as u32; i % 90]);
+        }
+        // Reading does not move the place the next chunk goes to.
+        for i in 0..100u32 {
+            let c = f.add(&vec![i; 50]).unwrap();
+            assert_eq!(f.get::<Vec<u32>>(&chunks[7]).unwrap(), [7; 7]);
+            assert_eq!(f.get::<Vec<u32>>(&c).unwrap(), [i; 50]);
         }
         assert_eq!(f.bytes(), f.file.file().metadata().unwrap().len());
         assert!(on_disk().1 >= f.bytes());

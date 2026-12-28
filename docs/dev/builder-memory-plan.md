@@ -354,7 +354,7 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 > - **Passes are not shared.** The address and graph stages' own way and node passes take about 200 s of the 1,904, part of it their own work, so sharing might save 2 minutes. That is not worth three stages running, and holding memory and disk, at once.
 > - **Temporary files go away even when the build is killed**: on Unix they lose their name as soon as they are made, on Windows they are opened as delete-on-close. (So they no longer show in the folder; the build's last line gives their peak.) Tried on Delaware with SIGKILL and with full disks. A killed build still leaves `.building` in the output folder, which the next build there clears; a failed one now removes it. After a power cut, exFAT may count the space as used until the disk is checked.
 > - **A full disk** is an error that says how much to keep free: 1.5 bytes per byte of the extract for temporary files, 0.8 for the map. Measured for temporary files: 0.95 for North America, 1.2 for Delaware and Ohio, 1.4 for Quebec.
-> - On Windows only the unit tests run (CI); no pack was built there for this step.
+> - On Windows only the unit tests run (CI); no pack was built there for this step. CI had failed there now and then since M4: a test read a spill file before its last write, and on Windows a read moves the place the next write goes to. Spill files are now written by offset, so the order no longer matters.
 
 
 - A complete build at 13 GiB from a cold cache; then 12.
