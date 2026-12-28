@@ -4,7 +4,8 @@ use std::io;
 
 use anyhow::Result;
 use omp_core::blocked::{FIXED, section as blocked_section};
-use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
+use omp_core::columns::{self, put_text};
+use omp_core::varint::{Reader, invalid, put, zigzag};
 use omp_core::zframe;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -41,23 +42,91 @@ pub fn source_code(s: Source) -> u8 {
     }
 }
 
-fn record(s: Street, out: &mut Vec<u8>) {
-    put(
-        out,
-        u64::from(s.class()) | u64::from(source_code(s.town_source())) << 5,
-    );
-    put_str(out, s.name());
-    put_str(out, s.town());
-    put(out, s.admin().map_or(0, |a| u64::from(a) + 1));
-    put(out, s.length_m().round() as u64);
-    put(out, s.alt_names().len() as u64);
-    for a in s.alt_names() {
-        put_str(out, a);
+/// An `SSTR` block being filled: its columns (`docs/format.md`).
+#[derive(Default)]
+struct Columns<'a> {
+    flags: Vec<u8>,
+    admins: Vec<u8>,
+    lengths: Vec<u8>,
+    alts: Vec<u8>,
+    refs: Vec<u8>,
+    names: Vec<u8>,
+    /// Each street's town.
+    towns: Vec<&'a str>,
+}
+
+impl<'a> Columns<'a> {
+    fn add(&mut self, s: Street<'a>) {
+        put(
+            &mut self.flags,
+            u64::from(s.class()) | u64::from(source_code(s.town_source())) << 5,
+        );
+        put(&mut self.admins, s.admin().map_or(0, |a| u64::from(a) + 1));
+        put(&mut self.lengths, s.length_m().round() as u64);
+        put(&mut self.alts, s.alt_names().len() as u64);
+        put(&mut self.refs, s.refs().len() as u64);
+        put_text(&mut self.names, s.name());
+        for n in s.alt_names().chain(s.refs()) {
+            put_text(&mut self.names, n);
+        }
+        self.towns.push(s.town());
     }
-    put(out, s.refs().len() as u64);
-    for r in s.refs() {
-        put_str(out, r);
+
+    /// The bytes so far, but for the table of towns, with a byte for each street's.
+    fn len(&self) -> usize {
+        [
+            &self.flags,
+            &self.admins,
+            &self.lengths,
+            &self.alts,
+            &self.refs,
+            &self.names,
+        ]
+        .iter()
+        .map(|c| c.len())
+        .sum::<usize>()
+            + self.towns.len()
     }
+
+    fn block(self) -> Vec<u8> {
+        let mut table = self.towns.clone();
+        table.sort_unstable();
+        table.dedup();
+        let (mut towns, mut town_names) = (Vec::new(), Vec::new());
+        for t in &self.towns {
+            put(&mut towns, table.partition_point(|x| x < t) as u64);
+        }
+        for t in table {
+            put_text(&mut town_names, t);
+        }
+        columns::join([
+            self.flags,
+            towns,
+            self.admins,
+            self.lengths,
+            self.alts,
+            self.refs,
+            town_names,
+            self.names,
+        ])
+    }
+}
+
+/// `SSTR`'s blocks of about `block` bytes.
+fn record_blocks(table: &Table, block: usize) -> Blocks {
+    let mut out = Vec::new();
+    let (mut cur, mut first) = (Columns::default(), 0u32);
+    for i in 0..table.len() {
+        if cur.len() >= block {
+            out.push((first, std::mem::take(&mut cur).block()));
+            first = i as u32;
+        }
+        cur.add(table.street(i));
+    }
+    if cur.len() > 0 {
+        out.push((first, cur.block()));
+    }
+    out
 }
 
 /// Appends a street's parts as deltas from `cur`, in units of 2^[`SHIFT`].
@@ -125,38 +194,34 @@ pub fn blocked(count: usize, blocks: Blocks, dict_kib: usize) -> Result<(Vec<u8>
     Ok((out, frames.len() as u64))
 }
 
-/// Cuts the streets into blocks of about `block` bytes; `enc` appends one street, with a
-/// cursor that starts at (0, 0) in each block.
-fn blocks(
-    table: &Table,
-    block: usize,
-    enc: impl Fn(Street, &mut [i32; 2], &mut Vec<u8>),
-) -> (Blocks, u64) {
+/// `SGEO`'s blocks of about `block` bytes; the cursor starts at (0, 0) in each.
+fn geometry_blocks(table: &Table, block: usize) -> Blocks {
     let mut out = Vec::new();
-    let (mut cur, mut first, mut raw) = (Vec::new(), 0u32, 0u64);
+    let (mut cur, mut first) = (Vec::new(), 0u32);
     let mut cursor = [0i32; 2];
     for i in 0..table.len() {
         if cur.len() >= block {
-            raw += cur.len() as u64;
             out.push((first, std::mem::take(&mut cur)));
             first = i as u32;
             cursor = [0, 0];
         }
-        enc(table.street(i), &mut cursor, &mut cur);
+        geometry(table.street(i), &mut cursor, &mut cur);
     }
     if !cur.is_empty() {
-        raw += cur.len() as u64;
         out.push((first, cur));
     }
-    (out, raw)
+    out
 }
 
 /// The two sections' bytes and their sizes, with blocks of about `block` bytes.
 pub fn sections(table: &Table, block: usize) -> Result<(Vec<u8>, Vec<u8>, Sizes)> {
     let n = table.len();
-    let (b, sstr_raw) = blocks(table, block, |s, _, out| record(s, out));
+    let raw = |b: &Blocks| b.iter().map(|(_, b)| b.len() as u64).sum();
+    let b = record_blocks(table, block);
+    let sstr_raw = raw(&b);
     let (sstr, sstr_blocks) = blocked(n, b, DICT_KIB)?;
-    let (b, sgeo_raw) = blocks(table, block, geometry);
+    let b = geometry_blocks(table, block);
+    let sgeo_raw = raw(&b);
     let (sgeo, sgeo_blocks) = blocked(n, b, 0)?;
     let sizes = Sizes {
         block_kib: block >> 10,
@@ -235,28 +300,16 @@ pub fn decode(sstr: &[u8], sgeo: &[u8]) -> io::Result<Vec<(Record, Vec<Vec<P>>)>
         if *first as usize != records.len() {
             return Err(invalid("SSTR block out of order"));
         }
-        let mut r = Reader::new(b);
-        while !r.at_end() {
-            let flags = r.varint()?;
-            let name = string(&mut r)?;
-            let town = string(&mut r)?;
-            let admin = r.varint()?;
-            let length_m = r.varint()?;
-            let alt_names = (0..r.count()?)
-                .map(|_| string(&mut r))
-                .collect::<io::Result<_>>()?;
-            let refs = (0..r.count()?)
-                .map(|_| string(&mut r))
-                .collect::<io::Result<_>>()?;
+        for s in omp_core::street::decode_records(b)? {
             records.push(Record {
-                class: (flags & 31) as u8,
-                town_source: (flags >> 5) as u8,
-                name,
-                town,
-                admin: admin.checked_sub(1).map(|a| a as u32),
-                length_m,
-                alt_names,
-                refs,
+                class: s.class,
+                town_source: s.town_source as u8,
+                name: s.name,
+                town: s.town,
+                admin: s.admin,
+                length_m: s.length_m,
+                alt_names: s.alt_names,
+                refs: s.refs,
             });
         }
     }

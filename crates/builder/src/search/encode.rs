@@ -4,8 +4,10 @@
 use std::io;
 
 use anyhow::Result;
+use omp_core::columns::{self, put_text};
+use omp_core::geo::morton;
 use omp_core::search::order_key;
-use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
+use omp_core::varint::{Reader, delta, invalid, put, put_str};
 use serde::Serialize;
 
 use super::{Entry, Index, Kind};
@@ -53,45 +55,94 @@ impl Sections {
     }
 }
 
-/// Appends one entry, its point as a delta from `cur` in units of 2^[`SHIFT`].
-fn record(e: &Entry, cur: &mut [i32; 2], out: &mut Vec<u8>) {
-    put(out, u64::from(e.class) << 3 | e.kind as u64);
-    out.push(e.importance);
-    put_str(out, &e.name);
-    let q = [(e.p[0] >> SHIFT) as i32, (e.p[1] >> SHIFT) as i32];
-    put(out, zigzag(q[0] - cur[0]));
-    put(out, zigzag(q[1] - cur[1]));
-    *cur = q;
-    put(out, e.admin.map_or(0, |a| u64::from(a) + 1));
-    put(out, u64::from(e.town));
-    put(out, e.reference);
-    put(out, e.alts.len() as u64);
-    for a in &e.alts {
-        put_str(out, a);
+/// A `SENT` block being filled: its columns (`docs/format.md`).
+#[derive(Default)]
+struct Columns {
+    kinds: Vec<u8>,
+    importances: Vec<u8>,
+    points: Vec<u8>,
+    admins: Vec<u8>,
+    towns: Vec<u8>,
+    references: Vec<u8>,
+    alts: Vec<u8>,
+    names: Vec<u8>,
+    /// The last entry's importance bucket and Morton code.
+    last: Option<(u8, u64)>,
+    /// The last reference of each kind.
+    last_reference: [u64; Kind::ALL.len()],
+}
+
+impl Columns {
+    fn add(&mut self, e: &Entry) {
+        put(&mut self.kinds, u64::from(e.class) << 3 | e.kind as u64);
+        self.importances.push(e.importance);
+        // The entries of a bucket ascend along the curve.
+        let bucket = e.importance >> 4;
+        let point = morton(e.p.map(|c| c >> SHIFT));
+        let from = self.last.filter(|l| l.0 == bucket).map_or(0, |l| l.1);
+        put(&mut self.points, delta(point, from));
+        self.last = Some((bucket, point));
+        put(&mut self.admins, e.admin.map_or(0, |a| u64::from(a) + 1));
+        put(&mut self.towns, u64::from(e.town));
+        let last = &mut self.last_reference[e.kind as usize];
+        put(&mut self.references, delta(e.reference, *last));
+        *last = e.reference;
+        put(&mut self.alts, e.alts.len() as u64);
+        put_text(&mut self.names, &e.name);
+        for a in &e.alts {
+            put_text(&mut self.names, a);
+        }
+    }
+
+    fn len(&self) -> usize {
+        [
+            &self.kinds,
+            &self.importances,
+            &self.points,
+            &self.admins,
+            &self.towns,
+            &self.references,
+            &self.alts,
+            &self.names,
+        ]
+        .iter()
+        .map(|c| c.len())
+        .sum()
+    }
+
+    fn block(self) -> Vec<u8> {
+        columns::join([
+            self.kinds,
+            self.importances,
+            self.points,
+            self.admins,
+            self.towns,
+            self.references,
+            self.alts,
+            self.names,
+        ])
     }
 }
 
-/// The entries cut into blocks of about `block` raw bytes, each with a cursor from (0, 0);
-/// also the raw bytes per kind.
+/// The entries cut into blocks of about `block` raw bytes; also the raw bytes per kind.
 fn blocks(entries: &[Entry], block: usize) -> (Blocks, u64, Vec<u64>) {
     let mut out = Vec::new();
-    let (mut cur, mut first, mut raw) = (Vec::new(), 0u32, 0u64);
+    let (mut cur, mut first, mut raw) = (Columns::default(), 0u32, 0u64);
     let mut by_kind = vec![0u64; Kind::ALL.len()];
-    let mut cursor = [0i32; 2];
     for (i, e) in entries.iter().enumerate() {
-        if cur.len() >= block {
-            raw += cur.len() as u64;
-            out.push((first, std::mem::take(&mut cur)));
+        let mut before = cur.len();
+        if before >= block {
+            out.push((first, std::mem::take(&mut cur).block()));
             first = i as u32;
-            cursor = [0, 0];
+            before = 0;
         }
-        let before = cur.len();
-        record(e, &mut cursor, &mut cur);
-        by_kind[e.kind as usize] += (cur.len() - before) as u64;
+        cur.add(e);
+        let bytes = (cur.len() - before) as u64;
+        by_kind[e.kind as usize] += bytes;
+        raw += bytes;
     }
-    if !cur.is_empty() {
-        raw += cur.len() as u64;
-        out.push((first, cur));
+    if cur.len() > 0 {
+        out.push((first, cur.block()));
     }
     (out, raw, by_kind)
 }
@@ -188,31 +239,17 @@ pub fn decode_entries(sent: &[u8]) -> io::Result<Vec<Decoded>> {
         if *first as usize != out.len() {
             return Err(invalid("SENT block out of order"));
         }
-        let mut r = Reader::new(b);
-        let mut cur = [0i32; 2];
-        while !r.at_end() {
-            let kc = r.varint()?;
-            let kind = Kind::from_code((kc & 7) as u8).ok_or_else(|| invalid("bad kind"))?;
-            let importance = r.bytes(1)?[0];
-            let name = string(&mut r)?;
-            cur[0] += r.zvarint()?;
-            cur[1] += r.zvarint()?;
-            let admin = r.varint()?;
-            let town = r.varint()? as u32;
-            let reference = r.varint()?;
-            let alts = (0..r.count()?)
-                .map(|_| string(&mut r))
-                .collect::<io::Result<_>>()?;
+        for e in omp_core::search::decode_entries(b)? {
             out.push(Decoded {
-                kind,
-                class: (kc >> 3) as u16,
-                importance,
-                name,
-                p: [(cur[0] as u32) << SHIFT, (cur[1] as u32) << SHIFT],
-                admin: admin.checked_sub(1).map(|a| a as u32),
-                town,
-                reference,
-                alts,
+                kind: Kind::from_code(e.kind as u8).ok_or_else(|| invalid("bad kind"))?,
+                class: e.class,
+                importance: e.importance,
+                name: e.name,
+                p: e.p,
+                admin: e.admin,
+                town: e.town.map_or(0, |t| t + 1),
+                reference: e.reference,
+                alts: e.alts,
             });
         }
     }

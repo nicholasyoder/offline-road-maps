@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use crate::addr::{self, Address, Loose, Range};
 use crate::admin::{self, Area};
+use crate::columns::{self, put_text};
 use crate::geo::{self, P};
 use crate::grid::{self, Cell};
 use crate::pack::{Info, PAGE, Pack, Writer};
 use crate::search::{self, Entry, Found, Kind, NearAddress, Search};
 use crate::street::{self, Geometry, STEP_M, Street, TownSource};
-use crate::varint::{put, put_str, zigzag};
+use crate::varint::{delta, put, put_str, zigzag};
 
 fn frame(raw: &[u8]) -> Vec<u8> {
     zstd::bulk::compress(raw, 3).unwrap()
@@ -360,20 +361,25 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
     let mut sstr = Vec::new();
     let mut sgeo = Vec::new();
     for (b, chunk) in f.streets.chunks(per).enumerate() {
-        let (mut rec, mut geom) = (Vec::new(), Vec::new());
+        let mut c = <[Vec<u8>; 8]>::default();
+        let mut geom = Vec::new();
         let mut cur = [0i32; 2];
+        let mut towns: Vec<&str> = chunk.iter().map(|(s, _)| &s.town[..]).collect();
+        towns.sort_unstable();
+        towns.dedup();
+        for t in &towns {
+            put_text(&mut c[6], t);
+        }
         for (s, parts) in chunk {
             // Town source 0: from addresses.
-            put(&mut rec, u64::from(s.class));
-            put_str(&mut rec, &s.name);
-            put_str(&mut rec, &s.town);
-            put(&mut rec, s.admin.map_or(0, |a| u64::from(a) + 1));
-            put(&mut rec, s.length_m);
-            for list in [&s.alt_names, &s.refs] {
-                put(&mut rec, list.len() as u64);
-                for a in list {
-                    put_str(&mut rec, a);
-                }
+            put(&mut c[0], u64::from(s.class));
+            put(&mut c[1], towns.binary_search(&&s.town[..]).unwrap() as u64);
+            put(&mut c[2], s.admin.map_or(0, |a| u64::from(a) + 1));
+            put(&mut c[3], s.length_m);
+            put(&mut c[4], s.alt_names.len() as u64);
+            put(&mut c[5], s.refs.len() as u64);
+            for n in [&s.name].into_iter().chain(&s.alt_names).chain(&s.refs) {
+                put_text(&mut c[7], n);
             }
             put(&mut geom, parts.len() as u64);
             for part in parts {
@@ -386,7 +392,7 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
                 }
             }
         }
-        sstr.push(((b * per) as u32, rec));
+        sstr.push(((b * per) as u32, columns::join(c)));
         sgeo.push(((b * per) as u32, geom));
     }
     out.push((street::SSTR, blocked(f.streets.len(), &sstr)));
@@ -403,22 +409,35 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
     let (mut astr, mut asuf, mut auni) = (Vec::new(), Vec::new(), Vec::new());
     for chunk in runs.chunks(per) {
         let first = chunk[0].0;
-        let (mut a, mut sufs, mut codes, mut units) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut prev, mut ordinal) = (first, 0u64);
+        let mut a = <[Vec<u8>; 6]>::default();
+        let (mut sufs, mut codes, mut units) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut prev, mut ordinal, mut last_code) = (first, 0u64, 0);
         let (mut ls, mut lc, mut lu) = (0, 0, 0);
         let (mut ns, mut nc) = (0, 0);
         for (s, list) in chunk {
             // The street's postcode: its commonest.
             let code = list[0].postcode;
-            put(&mut a, u64::from(s - prev));
-            put(&mut a, list.len() as u64);
-            put(&mut a, code.map_or(0, |c| u64::from(c) + 1));
+            put(&mut a[0], u64::from(s - prev));
+            put(&mut a[1], list.len() as u64);
+            let c = code.map_or(0, |c| u64::from(c) + 1);
+            put(&mut a[2], delta(c, last_code));
+            last_code = c;
             let (mut num, mut off) = (0, 0);
+            // The side of the last number of each parity, even and odd.
+            let mut sides: [Option<bool>; 2] = [None; 2];
             for x in list {
-                let flags = u64::from(x.left) << 2 | u64::from(x.osm) << 1 | u64::from(x.approx);
-                put(&mut a, u64::from(x.number - num) << 3 | flags);
-                put(&mut a, zigzag(x.offset - off));
+                put(&mut a[3], u64::from(x.number - num));
+                put(&mut a[4], zigzag(x.offset - off));
+                let k = (x.number % 2) as usize;
+                let guess = match (sides[k], sides[1 - k]) {
+                    (Some(l), _) => l,
+                    (None, Some(l)) => !l,
+                    (None, None) => false,
+                };
+                sides[k] = Some(x.left);
+                a[5].push(
+                    u8::from(x.left != guess) << 2 | u8::from(x.osm) << 1 | u8::from(x.approx),
+                );
                 (num, off) = (x.number, x.offset);
                 if !x.suffix.is_empty() {
                     put(&mut sufs, ordinal - ls);
@@ -447,7 +466,7 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
         s.extend_from_slice(&sufs);
         put(&mut s, nc);
         s.extend_from_slice(&codes);
-        astr.push((first, a));
+        astr.push((first, columns::join(a)));
         asuf.push((first, s));
         auni.push((first, units));
     }
@@ -463,33 +482,29 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
         let mut names: Vec<&str> = group.iter().map(|l| l.street.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        let mut raw = Vec::new();
-        put(&mut raw, names.len() as u64);
+        let mut c = <[Vec<u8>; 9]>::default();
         for n in &names {
-            put_str(&mut raw, n);
+            put_text(&mut c[8], n);
         }
-        let mut cur = [0i32; 2];
+        let mut point = 0;
+        let mut last = vec![0; names.len()];
         for l in group {
-            let q = [(l.p[0] >> 7) as i32, (l.p[1] >> 7) as i32];
-            put(&mut raw, zigzag(q[0] - cur[0]));
-            put(&mut raw, zigzag(q[1] - cur[1]));
-            cur = q;
-            put(
-                &mut raw,
-                names.binary_search(&l.street.as_str()).unwrap() as u64,
-            );
-            put(
-                &mut raw,
-                u64::from(l.number) << 2 | u64::from(l.osm) << 1 | u64::from(l.approx),
-            );
-            put_str(&mut raw, &l.suffix);
-            put(&mut raw, l.postcode.map_or(0, |c| u64::from(c) + 1));
-            put(&mut raw, l.units.len() as u64);
+            let m = geo::morton(l.p.map(|v| v >> 7));
+            put(&mut c[0], delta(m, point));
+            point = m;
+            let name = names.binary_search(&l.street.as_str()).unwrap();
+            put(&mut c[1], name as u64);
+            put(&mut c[2], delta(l.number.into(), last[name]));
+            last[name] = l.number.into();
+            c[3].push(u8::from(l.osm) << 1 | u8::from(l.approx));
+            put(&mut c[4], l.postcode.map_or(0, |c| u64::from(c) + 1));
+            put(&mut c[5], l.units.len() as u64);
+            put_text(&mut c[6], &l.suffix);
             for u in &l.units {
-                put_str(&mut raw, u);
+                put_text(&mut c[7], u);
             }
         }
-        alse.push((addr::cell_of(group[0].p), raw));
+        alse.push((addr::cell_of(group[0].p), columns::join(c)));
     }
     out.push((addr::ALSE, blocked(f.loose.len(), &alse)));
 
@@ -574,25 +589,29 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
         .chunks(per)
         .enumerate()
         .map(|(b, chunk)| {
-            let mut raw = Vec::new();
-            let mut cur = [0i32; 2];
+            let mut c = <[Vec<u8>; 8]>::default();
+            let (mut bucket, mut point) = (16, 0);
+            let mut references = [0; 7];
             for e in chunk {
-                put(&mut raw, u64::from(e.class) << 3 | e.kind as u64);
-                raw.push(e.importance);
-                put_str(&mut raw, &e.name);
-                let q = [(e.p[0] >> 6) as i32, (e.p[1] >> 6) as i32];
-                put(&mut raw, zigzag(q[0] - cur[0]));
-                put(&mut raw, zigzag(q[1] - cur[1]));
-                cur = q;
-                put(&mut raw, e.admin.map_or(0, |a| u64::from(a) + 1));
-                put(&mut raw, e.town.map_or(0, |t| u64::from(t) + 1));
-                put(&mut raw, e.reference);
-                put(&mut raw, e.alts.len() as u64);
-                for a in &e.alts {
-                    put_str(&mut raw, a);
+                put(&mut c[0], u64::from(e.class) << 3 | e.kind as u64);
+                c[1].push(e.importance);
+                if e.importance >> 4 != bucket {
+                    (bucket, point) = (e.importance >> 4, 0);
+                }
+                let m = geo::morton(e.p.map(|v| v >> 6));
+                put(&mut c[2], delta(m, point));
+                point = m;
+                put(&mut c[3], e.admin.map_or(0, |a| u64::from(a) + 1));
+                put(&mut c[4], e.town.map_or(0, |t| u64::from(t) + 1));
+                let last = &mut references[e.kind as usize];
+                put(&mut c[5], delta(e.reference, *last));
+                *last = e.reference;
+                put(&mut c[6], e.alts.len() as u64);
+                for n in [&e.name].into_iter().chain(&e.alts) {
+                    put_text(&mut c[7], n);
                 }
             }
-            ((b * per) as u32, raw)
+            ((b * per) as u32, columns::join(c))
         })
         .collect();
     out.push((search::SENT, blocked(f.entries.len(), &blocks)));

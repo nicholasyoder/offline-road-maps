@@ -14,7 +14,9 @@ use std::io;
 use std::path::Path;
 
 use anyhow::Result;
-use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
+use omp_core::addr::Sides;
+use omp_core::columns::{self, put_text};
+use omp_core::varint::{self, Reader, delta, invalid, put, put_str, zigzag};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -434,38 +436,72 @@ impl Side {
     }
 }
 
-/// Appends a street's `ASTR` record, `delta` after the street before it; returns its postcode.
-fn street_record(run: &[Entry], delta: u32, out: &mut Vec<u8>) -> u32 {
-    // The street's postcode: its addresses' commonest, the lowest on a tie.
-    let mut counts: HashMap<u32, u32> = HashMap::new();
-    for x in run.iter().filter(|x| x.code != 0) {
-        *counts.entry(x.code).or_default() += 1;
+/// An `ASTR` block being filled: its columns (`docs/format.md`).
+#[derive(Default)]
+struct Columns {
+    streets: Vec<u8>,
+    counts: Vec<u8>,
+    postcodes: Vec<u8>,
+    numbers: Vec<u8>,
+    offsets: Vec<u8>,
+    flags: Vec<u8>,
+    /// The last street's postcode.
+    code: u32,
+}
+
+impl Columns {
+    /// Adds a street's addresses, `delta` after the street before it; returns its postcode.
+    fn add(&mut self, run: &[Entry], delta: u32) -> u32 {
+        // The street's postcode: its addresses' commonest, the lowest on a tie.
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for x in run.iter().filter(|x| x.code != 0) {
+            *counts.entry(x.code).or_default() += 1;
+        }
+        let code = counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map_or(0, |c| c.0);
+        put(&mut self.streets, u64::from(delta));
+        put(&mut self.counts, run.len() as u64);
+        put(
+            &mut self.postcodes,
+            varint::delta(code.into(), self.code.into()),
+        );
+        self.code = code;
+        let (mut num, mut off) = (0u32, 0i32);
+        let mut sides = Sides::default();
+        for x in run {
+            put(&mut self.numbers, u64::from(x.num - num));
+            put(&mut self.offsets, zigzag(x.off - off));
+            (num, off) = (x.num, x.off);
+            let other_side = x.left != sides.guess(x.num);
+            sides.set(x.num, x.left);
+            self.flags
+                .push(u8::from(other_side) << 2 | u8::from(x.osm) << 1 | u8::from(x.approx));
+        }
+        code
     }
-    let code = counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map_or(0, |c| c.0);
-    put(out, u64::from(delta));
-    put(out, run.len() as u64);
-    put(out, u64::from(code));
-    let (mut num, mut off) = (0u32, 0i32);
-    for x in run {
-        let flags = u64::from(x.left) << 2 | u64::from(x.osm) << 1 | u64::from(x.approx);
-        put(out, u64::from(x.num - num) << 3 | flags);
-        put(out, zigzag(x.off - off));
-        (num, off) = (x.num, x.off);
+
+    fn block(self) -> Vec<u8> {
+        columns::join([
+            self.streets,
+            self.counts,
+            self.postcodes,
+            self.numbers,
+            self.offsets,
+            self.flags,
+        ])
     }
-    code
 }
 
 /// Whole streets' entries as one block of `ASTR`, with its side tables.
 fn street_block(inp: &Input, entries: &[Entry]) -> (Vec<u8>, Side) {
-    let mut out = Vec::new();
+    let mut out = Columns::default();
     let mut side = Side::default();
     let mut prev = entries[0].street;
     let mut ordinal = 0u64;
     for run in entries.chunk_by(|a, b| a.street == b.street) {
-        let code = street_record(run, run[0].street - prev, &mut out);
+        let code = out.add(run, run[0].street - prev);
         prev = run[0].street;
         side.streets += 1;
         for x in run {
@@ -493,38 +529,24 @@ fn street_block(inp: &Input, entries: &[Entry]) -> (Vec<u8>, Side) {
             ordinal += 1;
         }
     }
-    (out, side)
+    (out.block(), side)
 }
 
-/// Where each block of `entries` (whole streets) ends: before the first street that starts
-/// with `block` bytes of `ASTR` or more behind it. The last may have room for more.
+/// Where each block of `entries` (whole streets) ends: before the first street with `block`
+/// bytes of numbers and offsets or more behind it in its block. The last may have room for more.
 fn block_ends(entries: &[Entry], block: usize) -> Vec<usize> {
-    let runs: Vec<&[Entry]> = entries.chunk_by(|a, b| a.street == b.street).collect();
-    // Each record's bytes, and those of its delta, which is 0 at the start of a block.
-    let sizes: Vec<(usize, usize)> = runs
-        .par_iter()
-        .enumerate()
-        .map_init(Vec::new, |buf, (i, run)| {
-            buf.clear();
-            put(
-                buf,
-                i.checked_sub(1)
-                    .map_or(0, |p| u64::from(run[0].street - runs[p][0].street)),
-            );
-            let delta = buf.len();
-            buf.clear();
-            street_record(run, 0, buf);
-            (buf.len(), delta)
-        })
-        .collect();
     let mut ends = Vec::new();
     let (mut at, mut size) = (0, 0);
-    for (run, (first, delta)) in runs.iter().zip(sizes) {
-        if size >= block {
+    for run in entries.chunk_by(|a, b| a.street == b.street) {
+        if size >= block as u64 {
             ends.push(at);
             size = 0;
         }
-        size += if size == 0 { first } else { first - 1 + delta };
+        let (mut num, mut off) = (0u32, 0i32);
+        for x in run {
+            size += varint::len(u64::from(x.num - num)) + varint::len(zigzag(x.off - off));
+            (num, off) = (x.num, x.off);
+        }
         at += run.len();
     }
     if at > 0 {
@@ -598,33 +620,52 @@ fn point_blocks(inp: &Input, block: usize) -> Blocks {
             .collect();
         names.sort_unstable();
         names.dedup();
-        let mut out = Vec::new();
-        put(&mut out, names.len() as u64);
+        let [
+            mut points,
+            mut streets,
+            mut numbers,
+            mut flags,
+            mut postcodes,
+            mut unit_counts,
+            mut suffixes,
+            mut units,
+            mut table,
+        ] = <[Vec<u8>; 9]>::default();
         for n in &names {
-            put_str(&mut out, n);
+            put_text(&mut table, n);
         }
-        let mut cur = [0i32; 2];
+        let mut point = 0;
+        // The last number on each street name.
+        let mut last = vec![0; names.len()];
         for &i in members {
             let pt = &inp.points[i as usize];
-            let q = [(pt.p[0] >> LSE_SHIFT) as i32, (pt.p[1] >> LSE_SHIFT) as i32];
-            put(&mut out, zigzag(q[0] - cur[0]));
-            put(&mut out, zigzag(q[1] - cur[1]));
-            cur = q;
-            let name = inp.names.get(pt.name);
-            put(&mut out, names.binary_search(&name).unwrap() as u64);
-            put(
-                &mut out,
-                u64::from(pt.num) << 2 | u64::from(pt.osm) << 1 | u64::from(pt.approx),
-            );
-            put_str(&mut out, inp.suffixes[pt.suffix as usize]);
-            put(&mut out, u64::from(pt.code));
-            let units = inp.units_of(pt.addr);
-            put(&mut out, units.len() as u64);
-            for u in units {
-                put_str(&mut out, u);
+            let m = morton(pt.p.map(|c| c >> LSE_SHIFT));
+            put(&mut points, delta(m, point));
+            point = m;
+            let name = names.binary_search(&inp.names.get(pt.name)).unwrap();
+            put(&mut streets, name as u64);
+            put(&mut numbers, delta(pt.num.into(), last[name]));
+            last[name] = pt.num.into();
+            flags.push(u8::from(pt.osm) << 1 | u8::from(pt.approx));
+            put(&mut postcodes, u64::from(pt.code));
+            put_text(&mut suffixes, inp.suffixes[pt.suffix as usize]);
+            let list = inp.units_of(pt.addr);
+            put(&mut unit_counts, list.len() as u64);
+            for u in list {
+                put_text(&mut units, u);
             }
         }
-        out
+        columns::join([
+            points,
+            streets,
+            numbers,
+            flags,
+            postcodes,
+            unit_counts,
+            suffixes,
+            units,
+            table,
+        ])
     };
     // Cut at cell boundaries once a block's estimate reaches `block`.
     let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -839,59 +880,21 @@ pub fn decode_streets(astr: &[u8], asuf: &[u8], auni: &[u8]) -> io::Result<Vec<A
 }
 
 fn decode_street_block((first, b, s, u): StreetBlock) -> io::Result<Vec<Address>> {
-    let mut out = Vec::new();
-    let mut r = Reader::new(b);
-    let mut street = first;
-    while !r.at_end() {
-        street += r.varint()? as u32;
-        let n = r.count()?;
-        let code = r.varint()? as u32;
-        let (mut num, mut off) = (0u32, 0i32);
-        for _ in 0..n {
-            let v = r.varint()?;
-            num += (v >> 3) as u32;
-            off += r.zvarint()?;
-            out.push(Address {
-                street,
-                num,
-                suffix: String::new(),
-                off,
-                left: v & 4 != 0,
-                osm: v & 2 != 0,
-                approx: v & 1 != 0,
-                code,
-                units: Vec::new(),
-            });
-        }
-    }
-    let len = out.len();
-    let at = |o: u64| -> io::Result<usize> {
-        let i = o as usize;
-        (i < len)
-            .then_some(i)
-            .ok_or_else(|| invalid("ordinal past the block"))
-    };
-    let mut r = Reader::new(s);
-    let mut o = 0;
-    for _ in 0..r.count()? {
-        o += r.varint()?;
-        out[at(o)?].suffix = string(&mut r)?;
-    }
-    let mut o = 0;
-    for _ in 0..r.count()? {
-        o += r.varint()?;
-        out[at(o)?].code = r.varint()? as u32;
-    }
-    let mut r = Reader::new(u);
-    let mut o = 0;
-    while !r.at_end() {
-        o += r.varint()?;
-        let i = at(o)?;
-        out[i].units = (0..r.count()?)
-            .map(|_| string(&mut r))
-            .collect::<io::Result<_>>()?;
-    }
-    Ok(out)
+    let list = omp_core::addr::decode_addresses(first, b, s, u)?;
+    Ok(list
+        .into_iter()
+        .map(|a| Address {
+            street: a.street,
+            num: a.number,
+            suffix: a.suffix,
+            off: a.offset,
+            left: a.left,
+            osm: a.osm,
+            approx: a.approx,
+            code: a.postcode.map_or(0, |c| c + 1),
+            units: a.units,
+        })
+        .collect())
 }
 
 /// An address as decoded from `ALSE`: its point to 2^7 world units.
@@ -939,42 +942,24 @@ pub fn decode_points(alse: &[u8]) -> io::Result<Vec<Loose>> {
 }
 
 fn decode_point_block(cell: u32, b: &[u8]) -> io::Result<Vec<Loose>> {
-    let mut out = Vec::new();
-    let mut r = Reader::new(b);
-    let names: Vec<String> = (0..r.count()?)
-        .map(|_| string(&mut r))
-        .collect::<io::Result<_>>()?;
-    let mut cur = [0i32; 2];
-    while !r.at_end() {
-        cur[0] += r.zvarint()?;
-        cur[1] += r.zvarint()?;
-        let p = [(cur[0] as u32) << LSE_SHIFT, (cur[1] as u32) << LSE_SHIFT];
-        let name = names
-            .get(r.varint()? as usize)
-            .ok_or_else(|| invalid("bad name"))?
-            .clone();
-        let v = r.varint()?;
-        let suffix = string(&mut r)?;
-        let code = r.varint()? as u32;
-        let units = (0..r.count()?)
-            .map(|_| string(&mut r))
-            .collect::<io::Result<_>>()?;
-        if cell_of(p) < cell {
-            return Err(invalid("point before its block's first cell"));
-        }
-        out.push(Loose {
-            cell: cell_of(p),
-            p,
-            name,
-            num: (v >> 2) as u32,
-            osm: v & 2 != 0,
-            approx: v & 1 != 0,
-            suffix,
-            code,
-            units,
-        });
+    let list = omp_core::addr::decode_loose(b)?;
+    if list.iter().any(|l| cell_of(l.p) < cell) {
+        return Err(invalid("point before its block's first cell"));
     }
-    Ok(out)
+    Ok(list
+        .into_iter()
+        .map(|l| Loose {
+            cell: cell_of(l.p),
+            p: l.p,
+            name: l.street,
+            num: l.number,
+            osm: l.osm,
+            approx: l.approx,
+            suffix: l.suffix,
+            code: l.postcode.map_or(0, |c| c + 1),
+            units: l.units,
+        })
+        .collect())
 }
 
 pub fn decode_ranges(arng: &[u8]) -> io::Result<Vec<RangeRec>> {

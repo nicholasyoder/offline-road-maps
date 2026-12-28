@@ -4,7 +4,8 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::blocked::{Blocked, Cache, string, strings};
+use crate::blocked::{Blocked, Cache};
+use crate::columns::{self, Text};
 use crate::geo::{self, P};
 use crate::grid::Grid;
 use crate::pack::Pack;
@@ -236,28 +237,42 @@ pub struct Streets {
     geometry: Cache<usize, Vec<Arc<Geometry>>>,
 }
 
-fn decode_records(raw: &[u8]) -> io::Result<Vec<Street>> {
-    let mut r = Reader::new(raw);
+/// An `SSTR` block.
+pub fn decode_records(raw: &[u8]) -> io::Result<Vec<Street>> {
+    let [
+        mut flags,
+        mut towns,
+        mut admins,
+        mut lengths,
+        mut alts,
+        mut refs,
+        town_names,
+        names,
+    ] = columns::split(raw)?;
+    let (mut town_names, mut names) = (Text::new(town_names)?, Text::new(names)?);
+    let mut town_table = Vec::new();
+    while !town_names.at_end() {
+        town_table.push(town_names.read()?);
+    }
     let mut out = Vec::new();
-    while !r.at_end() {
-        let flags = r.varint()?;
-        let name = string(&mut r)?;
-        let town = string(&mut r)?;
-        let admin = r.varint()?;
-        let length_m = r.varint()?;
-        let alt_names = strings(&mut r)?;
-        let refs = strings(&mut r)?;
+    while !flags.at_end() {
+        let f = flags.varint()?;
+        let town = usize::try_from(towns.varint()?)
+            .ok()
+            .and_then(|t| town_table.get(t))
+            .ok_or_else(|| invalid("bad SSTR town"))?;
         out.push(Street {
-            class: (flags & 31).min(CLASSES.len() as u64 - 1) as u8,
-            town_source: TownSource::from_code(flags >> 5)?,
-            name,
-            town,
-            admin: admin.checked_sub(1).map(|a| a as u32),
-            length_m,
-            alt_names,
-            refs,
+            class: (f & 31).min(CLASSES.len() as u64 - 1) as u8,
+            town_source: TownSource::from_code(f >> 5)?,
+            name: names.read()?.to_owned(),
+            town: (*town).to_owned(),
+            admin: admins.varint()?.checked_sub(1).map(|a| a as u32),
+            length_m: lengths.varint()?,
+            alt_names: names.list(alts.varint()?)?,
+            refs: names.list(refs.varint()?)?,
         });
     }
+    columns::finish(&[towns, admins, lengths, alts, refs], &[names])?;
     Ok(out)
 }
 

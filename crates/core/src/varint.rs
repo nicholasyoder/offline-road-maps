@@ -33,6 +33,17 @@ pub fn unzigzag(v: u64) -> i32 {
     ((v >> 1) as i32) ^ -((v & 1) as i32)
 }
 
+/// The difference `v - from` of two `u64`s, wrapping, so that small ones either way are short.
+pub fn delta(v: u64, from: u64) -> u64 {
+    let d = v.wrapping_sub(from) as i64;
+    ((d << 1) ^ (d >> 63)) as u64
+}
+
+/// `v` again from [`delta`]'s result and `from`.
+pub fn undelta(d: u64, from: u64) -> u64 {
+    from.wrapping_add((d >> 1) ^ (d & 1).wrapping_neg())
+}
+
 /// An `InvalidData` error: the bytes do not decode.
 pub fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
@@ -140,5 +151,9 @@ mod tests {
         for v in [0, -1, 1, i32::MIN, i32::MAX] {
             assert_eq!(unzigzag(zigzag(v)), v);
         }
+        for (a, b) in [(5, 7), (7, 5), (0, u64::MAX), (u64::MAX, 0), (1 << 63, 0)] {
+            assert_eq!(undelta(delta(a, b), b), a);
+        }
+        assert_eq!((delta(5, 7), delta(7, 5)), (3, 4));
     }
 }

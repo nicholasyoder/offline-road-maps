@@ -131,6 +131,19 @@ pub fn morton(p: P) -> u64 {
     spread(p[0]) | (spread(p[1]) << 1)
 }
 
+/// The point of a Morton code.
+pub fn unmorton(m: u64) -> P {
+    let gather = |v: u64| {
+        let mut v = v & 0x5555_5555_5555_5555;
+        v = (v | (v >> 1)) & 0x3333_3333_3333_3333;
+        v = (v | (v >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
+        v = (v | (v >> 4)) & 0x00ff_00ff_00ff_00ff;
+        v = (v | (v >> 8)) & 0x0000_ffff_0000_ffff;
+        (v | (v >> 16)) as u32
+    };
+    [gather(m), gather(m >> 1)]
+}
+
 /// Morton code ranges, inclusive and ascending, whose union covers `bbox` (`min_x, min_y,
 /// max_x, max_y`): at most nine aligned squares about the bbox's size, each one range.
 pub fn morton_ranges(bbox: [u32; 4]) -> Vec<(u64, u64)> {
@@ -210,6 +223,13 @@ mod tests {
         assert!(lonlat_to_unit(0.0, 89.0)[1] >= 0.0);
         assert_eq!(from_unit(to_unit([123, u32::MAX])), [123, u32::MAX]);
         assert_eq!(morton([0b11, 0b01]), 0b0111);
+    }
+
+    #[test]
+    fn morton_codes_turn_back() {
+        for p in [[0, 0], [1, 0], [u32::MAX, 5], [123_456_789, 987_654_321]] {
+            assert_eq!(unmorton(morton(p)), p);
+        }
     }
 
     #[test]

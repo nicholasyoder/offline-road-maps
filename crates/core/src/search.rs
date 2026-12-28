@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use crate::addr::{self, Address, Addresses, Loose, Range};
 use crate::admin::Admin;
-use crate::blocked::{Blocked, Cache, string, strings};
+use crate::blocked::{Blocked, Cache, strings};
+use crate::columns::{self, Text};
 use crate::geo::{self, P};
 use crate::grid::Grid;
 use crate::normalize::{self, BEFORE};
 use crate::pack::{Pack, Section};
 use crate::street::{STEP_M, Spot, Streets};
-use crate::varint::{Reader, invalid};
+use crate::varint::{Reader, invalid, undelta};
 use crate::zframe;
 
 pub const SENT: [u8; 4] = *b"SENT";
@@ -143,33 +144,52 @@ pub struct Postings {
     pub total: u64,
 }
 
-fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
-    let mut r = Reader::new(raw);
-    let mut cur = [0i32; 2];
-    let mut out = Vec::new();
-    while !r.at_end() {
-        let kc = r.varint()?;
+/// A `SENT` block.
+pub fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
+    let [
+        mut kinds,
+        mut importances,
+        mut points,
+        mut admins,
+        mut towns,
+        mut references,
+        mut alts,
+        names,
+    ] = columns::split(raw)?;
+    let mut names = Text::new(names)?;
+    let mut out: Vec<Entry> = Vec::new();
+    let mut point = 0;
+    let mut last = [0; 8];
+    while !kinds.at_end() {
+        let kc = kinds.varint()?;
         let kind = Kind::from_code(kc & 7).ok_or_else(|| invalid("bad entry kind"))?;
-        let importance = r.bytes(1)?[0];
-        let name = string(&mut r)?;
-        cur[0] = cur[0].wrapping_add(r.zvarint()?);
-        cur[1] = cur[1].wrapping_add(r.zvarint()?);
-        let admin = r.varint()?;
-        let town = r.varint()?;
-        let reference = r.varint()?;
-        let alts = strings(&mut r)?;
+        let importance = importances.bytes(1)?[0];
+        // Each importance bucket begins again at the start of the curve.
+        if out
+            .last()
+            .is_some_and(|e| e.importance >> 4 != importance >> 4)
+        {
+            point = 0;
+        }
+        point = undelta(points.varint()?, point);
+        let reference = &mut last[kind as usize];
+        *reference = undelta(references.varint()?, *reference);
         out.push(Entry {
             kind,
             class: (kc >> 3) as u16,
             importance,
-            name,
-            p: [(cur[0] as u32) << SHIFT, (cur[1] as u32) << SHIFT],
-            admin: admin.checked_sub(1).map(|a| a as u32),
-            town: town.checked_sub(1).map(|t| t as u32),
-            reference,
-            alts,
+            name: names.read()?.to_owned(),
+            p: geo::unmorton(point).map(|c| c << SHIFT),
+            admin: admins.varint()?.checked_sub(1).map(|a| a as u32),
+            town: towns.varint()?.checked_sub(1).map(|t| t as u32),
+            reference: *reference,
+            alts: names.list(alts.varint()?)?,
         });
     }
+    columns::finish(
+        &[importances, points, admins, towns, references, alts],
+        &[names],
+    )?;
     Ok(out)
 }
 

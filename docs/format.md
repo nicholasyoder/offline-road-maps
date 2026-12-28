@@ -248,24 +248,38 @@ section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (f
 
 `hash` is the XXH3-64 of the 16 bytes before it, the index and the dictionary. `dict` is a zstd dictionary the blocks were compressed with, `dict_length` bytes at `dict_offset` (0 for none: then `dict_offset` is not read); in a spanning section it is a record of its own between the index and the first block. The builder trains one (112 KiB, from blocks sampled evenly) for `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG` when the section has at least 16 times that much data; the rest have none. The frames have no checksum and no dictionary ID.
 
-`offset` is from the start of the section. What `count` and `first` mean depends on the section. Blocks hold about 16 KiB uncompressed. 4 KiB blocks would make the sections 5.1% larger (North America) and save about 0.3 ms per USB 2 read, which the 1 s cold-lookup target does not need.
+`offset` is from the start of the section. What `count` and `first` mean depends on the section. Blocks hold about 16 KiB uncompressed (`ASTR`'s 16 KiB of numbers and offsets, before the other columns). 4 KiB blocks would make the sections 5.1% larger (North America) and save about 0.3 ms per USB 2 read, which the 1 s cold-lookup target does not need.
 
 The sizes for North America are in the [size table](dev/size-table.md#phase-2-step-24-addresses).
+
+### Blocks by columns
+
+The blocks of `ASTR`, `ALSE`, `SSTR` and `SENT` hold their records by **columns**: the first field of every record, then the second of every record, and so on, which zstd takes 10 to 25% better than whole records (phase 9 step 9.4).
+
+```
+block = length:varint × (columns - 1)  column*
+```
+
+- `length` is each column's bytes, but the last one's, which runs to the end of the block. The first column says how many records there are: it is read to its end. The others hold exactly what those records need.
+- A string in a column (**text** below) is its UTF-8 bytes and a zero byte, not a `str`.
+- A **delta** of a `u64` is the difference from another value modulo 2⁶⁴, zigzag encoded, as a varint.
+- A **point** is the Morton code (x bits even, y bits odd) of its coordinates in the section's unit. The records follow the Morton curve, so its delta from the record before is one small number.
 
 ### `ASTR`: street runs (contiguous)
 
 `count` is the number of addresses; `first` is the first street ID in the block. A street's addresses are one run, and a run never spans two blocks.
 
-```
-block = run*
-run   = street_delta:varint  count:varint  postcode:varint  entry*
-entry = (number_delta << 3 | left << 2 | osm << 1 | approx):varint  offset_delta:zvarint
-```
+| Column | Per | Holds |
+|---|---|---|
+| `street_delta` | street | varint: from the previous run's street, or from the block's `first` for its first run (so that one is 0) |
+| `count` | street | varint: its addresses |
+| `postcode` | street | delta from the previous street's in the block (from 0): the commonest among its addresses, the lowest on a tie, as an index + 1 into `APCD`; 0 for none. An address shows it unless `ASUF` gives it another |
+| `number_delta` | address | varint, from the previous address of the street (from 0) |
+| `offset_delta` | address | zvarint, likewise |
+| `flags` | address | u8: `other_side << 2 \| osm << 1 \| approx` |
 
-- `street_delta` is from the previous run's street, or from the block's `first` for its first run (so that one is 0).
-- `postcode` is the street's postcode: the commonest among its addresses, the lowest on a tie, as an index + 1 into `APCD`; 0 for none. An address shows the street's postcode unless `ASUF` gives it another.
-- Entries are sorted by house number, then suffix (by bytes), then offset. `number_delta` and `offset_delta` start from 0 for each street.
-- `left`: the address is on the left side when walking in the offset direction. `osm`: it comes from OSM, which wins in the dedup and affects the attribution shown. `approx`: its position is approximate (an NAR blockface-only point).
+- Entries are sorted by house number, then suffix (by bytes), then offset.
+- An address is on the left side when walking in the offset direction, or on the right. `other_side` is set when it is not on the side it is expected on: that of the street's last address whose number has the same parity; before there is one, across from the last one of the other parity; and the right for the street's first address. `osm`: it comes from OSM, which wins in the dedup and affects the attribution shown. `approx`: its position is approximate (an NAR blockface-only point).
 - An entry's **ordinal** is its position in its `ASTR` block, from 0.
 
 ### `ASUF` and `AUNI`: suffixes, postcode exceptions and units (contiguous)
@@ -286,15 +300,17 @@ AUNI block = (ordinal_delta:varint  nunits:varint  unit:str*)*
 
 Addresses that matched no OSM street within 200 m, with their own position and street name. `count` is the number of addresses. Blocks hold whole **z14 cells**; `first` is the Morton code (x bits even, y bits odd) of the block's first cell, at z14 (`(x >> 18, y >> 18)` of world coordinates). Addresses are sorted by cell, then along a Morton curve of their point, then by number. To find the addresses near a point, binary-search `first` for each z14 cell around it.
 
-```
-block = nnames:varint  name:str*  point*
-point = dx:zvarint  dy:zvarint  name:varint  (number << 2 | osm << 1 | approx):varint
-        suffix:str  postcode:varint  nunits:varint  unit:str*
-```
-
-- `dx`, `dy` are deltas in units of 2⁷ world units (about 1 m at the equator and 0.7 m at 45°), from a cursor that starts at (0, 0) in each block.
-- `name` indexes the block's name table (sorted by bytes), which holds the street names as the source spells them.
-- `postcode` is an index + 1 into `APCD`, or 0.
+| Column | Per | Holds |
+|---|---|---|
+| `point` | address | delta of its point from the previous address's (from 0), in units of 2⁷ world units (about 1 m at the equator and 0.7 m at 45°) |
+| `name` | address | varint: its street name, as an index into the last column |
+| `number` | address | delta from the last number in the block with that street name (from 0) |
+| `flags` | address | u8: `osm << 1 \| approx`, as in `ASTR` |
+| `postcode` | address | varint: an index + 1 into `APCD`, or 0 |
+| `nunits` | address | varint |
+| `suffix` | address | text |
+| `unit` | unit | text: each address's `nunits` |
+| `names` | name | text: the street names in the block as the source spells them, sorted by bytes |
 
 ### `ARNG`: interpolation ranges (contiguous)
 
@@ -478,17 +494,21 @@ section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (f
 
 ### `SSTR`: street table (contiguous)
 
-```
-block  = street*
-street = flags:varint  name:str  town:str  admin:varint  length:varint
-         nalt:varint  alt:str*  nref:varint  ref:str*
-```
+[By columns](#blocks-by-columns):
+
+| Column | Per | Holds |
+|---|---|---|
+| `flags` | street | varint, below |
+| `town` | street | varint: an index into `towns` |
+| `admin` | street | varint: the admin ID + 1 of the deepest area holding the street's middle point, or 0; its parents give the rest of the chain |
+| `length` | street | varint: metres, rounded (the end of its last part, below) |
+| `nalt`, `nref` | street | varint, a column each |
+| `towns` | town | text: the towns of the block's streets, sorted by bytes, each once |
+| `names` | street | text: its `name`, its `nalt` alternate names, then its `nref` refs |
 
 - `flags`: bits 0–4 the road class, the most important `highway` of its ways (0 `motorway`, 1 `trunk`, 2 `primary`, 3 `secondary`, 4 `tertiary`, 5–9 their `_link`s in the same order, 10 `unclassified`, 11 `residential`, 12 `living_street`, 13 `busway`, 14 `road`, 15 `service`, 16 `pedestrian`, 17 `track`, 18 other). Bits 5–7: where `town` comes from: 0 the street's addresses, 1 the admin 8 town it lies in, 2 neighbouring streets, 3 the nearest place node, 4 none (`town` empty).
 - `name`: the commonest `name` of its ways, by length (a way with no `name` is named by its first alternate or `ref`). `town`: the postal town shown with it (decision 4).
-- `admin`: the admin ID + 1 of the deepest area holding the street's middle point, or 0; its parents give the rest of the chain.
-- `length`: metres, rounded (the end of its last part, below).
-- `alt`: the ways' other names (`name` variants, `alt_name`, `official_name`, `old_name`, `short_name`, `loc_name`, `name:en`, `name:fr`) whose normalized key differs from `name`'s, sorted. `ref`: the ways' `ref` values, sorted.
+- Alternate names: the ways' other names (`name` variants, `alt_name`, `official_name`, `old_name`, `short_name`, `loc_name`, `name:en`, `name:fr`) whose normalized key differs from `name`'s, sorted. Refs: the ways' `ref` values, sorted.
 
 ### `SGEO`: street geometry (contiguous)
 
@@ -531,10 +551,20 @@ zstd blocks (level 19) of consecutive entries, about 16 KiB uncompressed each, i
 
 ```
 section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first_entry:u32  offset:u32  length:u32)*  dict  block*
-block   = entry*
-entry   = (class << 3 | kind):varint  importance:u8  name:str  dx:zvarint  dy:zvarint
-          admin:varint  town:varint  ref:varint  nalt:varint  alt:str*
 ```
+
+A block is [by columns](#blocks-by-columns):
+
+| Column | Per | Holds |
+|---|---|---|
+| `kind` | entry | varint: `class << 3 \| kind` |
+| `importance` | entry | u8 |
+| `point` | entry | delta of its point, in units of 2⁶ world units, from that of the entry before it, or from 0 for the first of the block and of an importance bucket |
+| `admin` | entry | varint |
+| `town` | entry | varint |
+| `ref` | entry | delta from the last entry in the block of the same `kind` (from 0) |
+| `nalt` | entry | varint |
+| `names` | entry | text: its `name`, then its `nalt` `alt`s |
 
 - **Entry IDs** are positions in this section. Entries are ordered by importance bucket (`importance >> 4`, highest first), then along a Morton curve of their point (the stored point, to 2⁶ units). So a postings list, which is in ID order, lists the most important candidates first, and nearby entries of one bucket share blocks. It also makes this section a spatial index: in each bucket, the entries in an aligned square of the Morton curve are one run of IDs, which a reader finds by binary search on the blocks' first entries; the search engine cuts postings lists to a town or the view that way (phase 2 step 2.6).
 - `kind` and `class`, and what `ref` means for each:
@@ -552,7 +582,7 @@ entry   = (class << 3 | kind):varint  importance:u8  name:str  dx:zvarint  dy:zv
   A place node and an admin area are one entry when the node lies in an area of a matching level (country 2; state 3–4; city, town, village, hamlet 5–8; suburb, neighbourhood, locality 7–10) whose name has the same key: the place entry refers to the area, and the area has no entry of its own.
 - `importance` (0–255) ranks entries before distance is known: places by class and population, admin areas by level, streets by road class and length, POIs by class, labels by the zoom they first show at, postcodes at 110, streets known only from addresses at 80. The builder's `search::*_importance` functions are the reference. Step 2.6 left them as they are and does the rest of the ranking at query time (`omp_core::find`).
 - `name` is the name shown, as on the map (decision 6). For a postcode it is the display form ("45201", "K7L 3N6").
-- `dx`, `dy`: the entry's point in units of 2⁶ world units, as deltas from a cursor that starts at (0, 0) in each block: a street's middle (half its length along its parts), a place or POI node (an area POI's centroid), a label's polylabel point, an admin area's label point, a postcode's or an address-only street's median address (one entry per street key and deepest admin area).
+- `point`: a street's middle (half its length along its parts), a place or POI node (an area POI's centroid), a label's polylabel point, an admin area's label point, a postcode's or an address-only street's median address (one entry per street key and deepest admin area).
 - `admin`: the admin ID + 1 of the deepest area holding the point, or 0; for an admin area or a place that stands for one, that area's parent. Its parents give the rest of the chain.
 - `town`: the index + 1 into `STWN` of the town shown with the entry (decision 4), or 0. A street's is its `SSTR` town; an address-only street's is the postal town most of its addresses give; POIs, places smaller than a village, postcodes and address-only streets without one take theirs from the decision 4 fallbacks; admin areas, larger places and labels have none.
 - `alt`: searchable names that are not shown, sorted: `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` (decision 6), `brand` and `iata` for POIs, a street's `SSTR` alternate names and refs. Names whose tokens are the name's are left out.

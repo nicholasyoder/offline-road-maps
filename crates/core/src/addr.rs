@@ -6,9 +6,10 @@ use std::io;
 use std::sync::Arc;
 
 use crate::blocked::{Blocked, Cache, string, strings};
+use crate::columns::{self, Text};
 use crate::geo::{self, P};
 use crate::pack::Pack;
-use crate::varint::{Reader, invalid};
+use crate::varint::{Reader, invalid, undelta};
 
 pub const ASTR: [u8; 4] = *b"ASTR";
 pub const ASUF: [u8; 4] = *b"ASUF";
@@ -141,36 +142,79 @@ fn code(v: u64) -> Option<u32> {
     v.checked_sub(1).map(|c| c as u32)
 }
 
+/// The side each parity of a street's numbers was last on. `ASTR` stores where an address is
+/// not on the side of the last one of its parity, which is seldom.
+#[derive(Default)]
+pub struct Sides([Option<bool>; 2]);
+
+impl Sides {
+    /// Whether `number` is probably on the left: as the last of its parity, else across from
+    /// the other parity.
+    pub fn guess(&self, number: u32) -> bool {
+        let k = (number & 1) as usize;
+        self.0[k].or(self.0[1 - k].map(|l| !l)).unwrap_or(false)
+    }
+
+    pub fn set(&mut self, number: u32, left: bool) {
+        self.0[(number & 1) as usize] = Some(left);
+    }
+}
+
+/// The addresses of an `ASTR` block and its `ASUF` and `AUNI` blocks.
+pub fn decode_addresses(
+    first: u32,
+    astr: &[u8],
+    asuf: &[u8],
+    auni: &[u8],
+) -> io::Result<Vec<Address>> {
+    Ok(decode_runs(first, astr, asuf, auni)?.addresses)
+}
+
 fn decode_runs(first: u32, astr: &[u8], asuf: &[u8], auni: &[u8]) -> io::Result<RunBlock> {
+    let [
+        mut streets,
+        mut counts,
+        mut postcodes,
+        mut numbers,
+        mut offsets,
+        mut flags,
+    ] = columns::split(astr)?;
     let mut runs = Vec::new();
-    let mut addresses = Vec::new();
-    let mut r = Reader::new(astr);
-    let mut street = first;
-    while !r.at_end() {
+    let mut addresses = Vec::with_capacity(flags.b.len());
+    let (mut street, mut last_code) = (first, 0);
+    while !streets.at_end() {
         street = street
-            .checked_add(r.varint()? as u32)
+            .checked_add(streets.varint()? as u32)
             .ok_or_else(|| invalid("ASTR street out of range"))?;
-        let n = r.count()?;
-        let postcode = code(r.varint()?);
+        let n = counts.varint()?;
+        if n > flags.b.len() as u64 {
+            return Err(invalid("count larger than the data"));
+        }
+        last_code = undelta(postcodes.varint()?, last_code);
+        let postcode = code(last_code);
         runs.push((street, addresses.len() as u32));
         let (mut number, mut offset) = (0u32, 0i32);
+        let mut sides = Sides::default();
         for _ in 0..n {
-            let v = r.varint()?;
-            number = number.wrapping_add((v >> 3) as u32);
-            offset = offset.wrapping_add(r.zvarint()?);
+            number = number.wrapping_add(numbers.varint()? as u32);
+            offset = offset.wrapping_add(offsets.zvarint()?);
+            let f = flags.bytes(1)?[0];
+            let left = (f & 4 != 0) ^ sides.guess(number);
+            sides.set(number, left);
             addresses.push(Address {
                 street,
                 number,
                 suffix: String::new(),
                 offset,
-                left: v & 4 != 0,
-                osm: v & 2 != 0,
-                approx: v & 1 != 0,
+                left,
+                osm: f & 2 != 0,
+                approx: f & 1 != 0,
                 postcode,
                 units: Vec::new(),
             });
         }
     }
+    columns::finish(&[counts, postcodes, numbers, offsets, flags], &[])?;
     let len = addresses.len();
     let at = |o: u64| -> io::Result<usize> {
         usize::try_from(o)
@@ -204,33 +248,51 @@ pub fn cell_of(p: P) -> u32 {
     geo::morton([p[0] >> s, p[1] >> s]) as u32
 }
 
-fn decode_loose(raw: &[u8]) -> io::Result<Vec<Loose>> {
-    let mut r = Reader::new(raw);
-    let names = strings(&mut r)?;
-    let mut cur = [0i32; 2];
+/// An `ALSE` block.
+pub fn decode_loose(raw: &[u8]) -> io::Result<Vec<Loose>> {
+    let [
+        mut points,
+        mut streets,
+        mut numbers,
+        mut flags,
+        mut postcodes,
+        mut unit_counts,
+        suffixes,
+        units,
+        names,
+    ] = columns::split(raw)?;
+    let (mut suffixes, mut units) = (Text::new(suffixes)?, Text::new(units)?);
+    let mut names = Text::new(names)?;
+    // The street names, each with the last number seen on it.
+    let mut table: Vec<(&str, u64)> = Vec::new();
+    while !names.at_end() {
+        table.push((names.read()?, 0));
+    }
+    let mut point = 0;
     let mut out = Vec::new();
-    while !r.at_end() {
-        cur[0] = cur[0].wrapping_add(r.zvarint()?);
-        cur[1] = cur[1].wrapping_add(r.zvarint()?);
-        let street = names
-            .get(r.varint()? as usize)
-            .ok_or_else(|| invalid("bad ALSE name"))?
-            .clone();
-        let v = r.varint()?;
-        let suffix = string(&mut r)?;
-        let postcode = code(r.varint()?);
-        let units = strings(&mut r)?;
+    while !points.at_end() {
+        point = undelta(points.varint()?, point);
+        let (street, number) = usize::try_from(streets.varint()?)
+            .ok()
+            .and_then(|i| table.get_mut(i))
+            .ok_or_else(|| invalid("bad ALSE name"))?;
+        *number = undelta(numbers.varint()?, *number);
+        let f = flags.bytes(1)?[0];
         out.push(Loose {
-            p: [(cur[0] as u32) << LSE_SHIFT, (cur[1] as u32) << LSE_SHIFT],
-            street,
-            number: (v >> 2) as u32,
-            suffix,
-            osm: v & 2 != 0,
-            approx: v & 1 != 0,
-            postcode,
-            units,
+            p: geo::unmorton(point).map(|c| c << LSE_SHIFT),
+            street: (*street).to_owned(),
+            number: *number as u32,
+            suffix: suffixes.read()?.to_owned(),
+            osm: f & 2 != 0,
+            approx: f & 1 != 0,
+            postcode: code(postcodes.varint()?),
+            units: units.list(unit_counts.varint()?)?,
         });
     }
+    columns::finish(
+        &[streets, numbers, flags, postcodes, unit_counts],
+        &[suffixes, units],
+    )?;
     Ok(out)
 }
 

@@ -6,6 +6,7 @@
 pub mod addr;
 pub mod admin;
 pub mod blocked;
+pub mod columns;
 pub mod coords;
 pub mod find;
 pub mod fuzzy;
