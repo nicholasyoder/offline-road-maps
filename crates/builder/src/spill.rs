@@ -220,9 +220,24 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
 
     /// `f` of each chunk's items, in parallel; the results are in the list's order.
     pub fn map<R: Send>(&self, f: impl Fn(Vec<T>) -> R + Sync) -> Result<Vec<R>> {
+        self.map_from(|_, items| f(items))
+    }
+
+    /// Like [`Spill::map`]; `f` is also given the index in the list of the chunk's first item.
+    pub fn map_from<R: Send>(&self, f: impl Fn(usize, Vec<T>) -> R + Sync) -> Result<Vec<R>> {
+        let mut next = 0;
+        let firsts: Vec<usize> = self
+            .chunks
+            .iter()
+            .map(|c| {
+                next += c.1;
+                next - c.1
+            })
+            .collect();
         self.chunks
             .par_iter()
-            .map(|c| self.load(c).map(&f))
+            .zip(firsts)
+            .map(|(c, first)| Ok(f(first, self.load(c)?)))
             .collect()
     }
 
@@ -331,6 +346,10 @@ mod tests {
         s.push(&items[..10]).unwrap();
         s.push(&[]).unwrap();
         s.push(&items[10..]).unwrap();
+        // Chunks of 3, but each push ends one.
+        let firsts = s.map_from(|first, v| (first, v[0].clone())).unwrap();
+        assert_eq!((firsts[3].0, firsts[4].0), (9, 10));
+        assert!(firsts.iter().all(|(i, v)| *v == items[*i]));
         let batches: Vec<_> = s.batches().map(Result::unwrap).collect();
         assert_eq!(batches.concat(), items);
         assert_eq!((s.len(), s.to_vec().unwrap()), (1000, items.clone()));

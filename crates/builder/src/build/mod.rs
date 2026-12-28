@@ -689,7 +689,7 @@ fn addresses_and_streets(
         });
     };
     let unattached = m.unattached.to_vec()?;
-    let (inp, dropped) = store::place(&table, &unattached, &m)?;
+    let (inp, dropped) = store::place(&table, &unattached, &m, &setup.spill("placed"))?;
     // The table is not needed once they are placed.
     drop(table);
     let (secs, mut sizes) = store::sections(&inp, store::BLOCK)?;

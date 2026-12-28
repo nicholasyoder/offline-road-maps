@@ -26,7 +26,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M5 Tiles | **Done** 2026-12-27: 6.9 GiB, was 41.1 |
 | M6 Address merge | **Done** 2026-12-27: 9.8 GiB, was 38.3 |
 | M7 Graph and hierarchy | **Done** 2026-12-28: 9.0 and 9.4 GiB, were 36.6 and 28.2 |
-| M8 Search, address tables, finished sections | In progress: finished sections wait on disk (done in M4) |
+| M8 Search, address tables, finished sections | **Done** 2026-12-28: 7.4 GiB, was 33.1; the whole build peaks at 9.7 |
 | M9 The whole build under the limit | |
 
 ## How to work
@@ -309,6 +309,24 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 **Done when** both stages peak at 11 GiB or less, with the same counts as above.
 
 ### M8. Search, address tables, finished sections
+
+> **Done 2026-12-28**, in the commit that adds `Entries` to `addr/store.rs`.
+>
+> | North America, full build | Before | Now |
+> |---|---:|---:|
+> | Address tables, peak of own memory | 33.1 GiB | **7.4 GiB** |
+> | Address tables, time | 63 s | 39 s |
+> | Search, peak | 12.8 GiB | 8.1 GiB |
+> | Whole build | 2,853 s, 41.1 GiB | 1,706 s, 9.7 GiB |
+>
+> The full North America build without reused stages, and Ohio with and without addresses, are byte-identical to the references. "Before" is M1's build; M3 to M7 made part of the gains, all of search's among them.
+>
+> - **Placed addresses go to disk in parts of 131,072 streets**, and the table is freed before they are read back. The parts are sorted and encoded one at a time; a block that is not full at the end of a part goes on in the next, so the parts do not show in the pack.
+> - **The self-check** still decodes every address and point, but a block per thread at a time. It made the old peak.
+> - Cutting, encoding and checking the blocks now use all threads.
+> - No stage is over 11 GiB any more. The highest are the address merge (9.7), the routing segments (9.4) and the hierarchy (9.3).
+> - **Left open, for M9:** this run had a 56 GiB limit, so the whole build is still untried at 13 GiB. The temporary disk's peak was not measured again.
+
 
 - Address tables: 13.2 GiB in the prototype. An `Entry` smaller than 28 bytes, or tables built part by part.
 - The self-check counts while streaming.

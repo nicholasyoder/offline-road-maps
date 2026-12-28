@@ -11,16 +11,18 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io;
+use std::path::Path;
 
 use anyhow::Result;
 use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use super::merge::{APPROX, Merged, OSM, UNATTACHED, Unattached};
+use super::merge::{APPROX, Attached, Merged, OSM, UNATTACHED, Unattached};
 use super::names::Names;
 use super::streets::morton;
 use crate::geom::P;
+use crate::spill::{Chunk, SpillFile};
 use crate::street::encode::{Blocks, DICT_KIB, blocked, read_blocks, string};
 use crate::street::{STEP_M, Table};
 
@@ -33,7 +35,7 @@ pub const BLOCK: usize = 16 << 10;
 
 /// An attached address on its street. `suffix` and `code` are ranks in the sorted suffix and
 /// postcode lists (0 for none); `addr` finds its units.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Entry {
     pub street: u32,
     pub num: u32,
@@ -45,6 +47,86 @@ pub struct Entry {
     pub approx: bool,
     pub code: u32,
     pub addr: u32,
+}
+
+/// Streets whose addresses are in memory together: about 2 million addresses.
+const PART_STREETS: usize = 1 << 17;
+
+/// The attached addresses on disk, in parts of [`PART_STREETS`] streets.
+pub struct Entries {
+    file: SpillFile,
+    /// Streets per part.
+    streets: usize,
+    /// Per part, its chunks and their numbers of entries.
+    parts: Vec<Vec<(Chunk, usize)>>,
+}
+
+/// A chunk of [`Entries`] as written: its part, and its number of entries.
+type Piece = (usize, Chunk, usize);
+
+impl Entries {
+    /// Writes to `path` what `fill` adds with the [`EntryWriter`] it is given; it returns the
+    /// pieces. `streets`: per part.
+    fn create(
+        path: &Path,
+        streets: usize,
+        fill: impl FnOnce(&EntryWriter) -> Result<Vec<Piece>>,
+    ) -> Result<Self> {
+        let w = EntryWriter {
+            file: SpillFile::create(path)?,
+            streets,
+        };
+        let mut parts: Vec<Vec<(Chunk, usize)>> = Vec::new();
+        for (part, chunk, n) in fill(&w)? {
+            if parts.len() <= part {
+                parts.resize_with(part + 1, Vec::new);
+            }
+            parts[part].push((chunk, n));
+        }
+        Ok(Self {
+            file: w.file,
+            streets,
+            parts,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts.iter().flatten().map(|c| c.1).sum()
+    }
+
+    /// The entries of a part, sorted by street, number, suffix and offset.
+    fn load(&self, part: usize) -> Result<Vec<Entry>> {
+        let lists: Vec<Vec<Entry>> = self.parts[part]
+            .par_iter()
+            .map(|(c, _)| self.file.get(c))
+            .collect::<Result<_>>()?;
+        let mut all = lists.concat();
+        let n: usize = self.parts[part].iter().map(|c| c.1).sum();
+        anyhow::ensure!(
+            all.len() == n && all.iter().all(|e| e.street as usize / self.streets == part),
+            "{}: wrong entries",
+            self.file.reading()
+        );
+        all.par_sort_unstable_by_key(|e| (e.street, e.num, e.suffix, e.off, e.addr));
+        Ok(all)
+    }
+}
+
+struct EntryWriter {
+    file: SpillFile,
+    streets: usize,
+}
+
+impl EntryWriter {
+    /// Writes `entries`, in any order and from any thread.
+    fn add(&self, mut entries: Vec<Entry>) -> Result<Vec<Piece>> {
+        let part = |e: &Entry| e.street as usize / self.streets;
+        entries.sort_unstable_by_key(|e| (e.street, e.addr));
+        entries
+            .chunk_by(|a, b| part(a) == part(b))
+            .map(|g| Ok((part(&g[0]), self.file.add(g)?, g.len())))
+            .collect()
+    }
 }
 
 /// An address with no street.
@@ -75,8 +157,7 @@ pub struct RangeRec {
 
 /// Everything the sections hold, in the order they store it.
 pub struct Input<'a> {
-    /// Sorted by street, number, suffix, offset.
-    pub entries: Vec<Entry>,
+    pub entries: Entries,
     pub points: Vec<Point>,
     pub ranges: Vec<RangeRec>,
     /// Sorted; rank 0 is the empty suffix.
@@ -156,11 +237,13 @@ fn ranks(list: &Names, keep: impl Fn(u32) -> bool + Sync) -> (Vec<u32>, Vec<u32>
 }
 
 /// Places the merged addresses and ranges on `table`. `unattached`: [`Merged::unattached`],
-/// read back. Also returns the number of ranges dropped.
+/// read back. `path`: where the placed addresses wait. Also returns the number of ranges
+/// dropped.
 pub fn place<'a>(
     table: &Table,
     unattached: &[Unattached],
     m: &'a Merged,
+    path: &Path,
 ) -> Result<(Input<'a>, u64)> {
     let (suf_order, suf_rank) = ranks(&m.suffixes.names, |_| true);
     // Interner ID 0 is the empty string, which sorts first.
@@ -182,27 +265,27 @@ pub fn place<'a>(
     for &i in &code_order {
         code_rank[i as usize] += 1;
     }
-    let mut entries: Vec<Entry> = Vec::with_capacity(m.attached.len());
-    let mut first = 0;
-    for batch in m.attached.batches() {
-        let batch = batch?;
-        entries.par_extend(batch.par_iter().enumerate().filter_map(|(i, a)| {
-            let s = table.locate(a.way, a.p)?;
-            Some(Entry {
-                street: s.street,
-                num: a.num,
-                suffix: suf_rank[a.suffix as usize],
-                off: (s.offset_m / STEP_M).round() as i32,
-                left: s.left,
-                osm: a.flags & OSM != 0,
-                approx: a.flags & APPROX != 0,
-                code: code_rank[a.code as usize],
-                addr: first + i as u32,
-            })
-        }));
-        first += batch.len() as u32;
-    }
-    entries.par_sort_unstable_by_key(|e| (e.street, e.num, e.suffix, e.off, e.addr));
+    let entries = Entries::create(path, PART_STREETS, |w| {
+        let place = |first: usize, chunk: Vec<Attached>| {
+            let entries = chunk.iter().enumerate().filter_map(|(i, a)| {
+                let s = table.locate(a.way, a.p)?;
+                Some(Entry {
+                    street: s.street,
+                    num: a.num,
+                    suffix: suf_rank[a.suffix as usize],
+                    off: (s.offset_m / STEP_M).round() as i32,
+                    left: s.left,
+                    osm: a.flags & OSM != 0,
+                    approx: a.flags & APPROX != 0,
+                    code: code_rank[a.code as usize],
+                    addr: (first + i) as u32,
+                })
+            });
+            w.add(entries.collect())
+        };
+        let pieces: Result<Vec<_>> = m.attached.map_from(place)?.into_iter().collect();
+        Ok(pieces?.concat())
+    })?;
     let points = unattached
         .iter()
         .enumerate()
@@ -310,6 +393,7 @@ impl Input<'_> {
 /// One block's side tables: entries are counted from 0 in each block.
 #[derive(Default)]
 struct Side {
+    streets: u64,
     suffixes: Vec<u8>,
     nsuffixes: u64,
     last_suffix: u64,
@@ -331,45 +415,41 @@ impl Side {
     }
 }
 
-/// `ASTR`, `ASUF` and `AUNI` blocks, and the number of postcode exceptions.
-fn street_blocks(inp: &Input, block: usize) -> (Blocks, Blocks, Blocks, u64) {
-    let (mut astr, mut asuf, mut auni) = (Vec::new(), Vec::new(), Vec::new());
-    let mut cur: Vec<u8> = Vec::new();
+/// Appends a street's `ASTR` record, `delta` after the street before it; returns its postcode.
+fn street_record(run: &[Entry], delta: u32, out: &mut Vec<u8>) -> u32 {
+    // The street's postcode: its addresses' commonest, the lowest on a tie.
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for x in run.iter().filter(|x| x.code != 0) {
+        *counts.entry(x.code).or_default() += 1;
+    }
+    let code = counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map_or(0, |c| c.0);
+    put(out, u64::from(delta));
+    put(out, run.len() as u64);
+    put(out, u64::from(code));
+    let (mut num, mut off) = (0u32, 0i32);
+    for x in run {
+        let flags = u64::from(x.left) << 2 | u64::from(x.osm) << 1 | u64::from(x.approx);
+        put(out, u64::from(x.num - num) << 3 | flags);
+        put(out, zigzag(x.off - off));
+        (num, off) = (x.num, x.off);
+    }
+    code
+}
+
+/// Whole streets' entries as one block of `ASTR`, with its side tables.
+fn street_block(inp: &Input, entries: &[Entry]) -> (Vec<u8>, Side) {
+    let mut out = Vec::new();
     let mut side = Side::default();
-    let (mut first, mut prev, mut ordinal, mut exceptions) = (0u32, 0u32, 0u64, 0u64);
-    let e = &inp.entries;
-    let mut i = 0;
-    while i < e.len() {
-        let s = e[i].street;
-        let end = i + e[i..].iter().take_while(|x| x.street == s).count();
-        if cur.len() >= block {
-            astr.push((first, std::mem::take(&mut cur)));
-            asuf.push((first, side.asuf()));
-            auni.push((first, std::mem::take(&mut side.units)));
-            side = Side::default();
-            ordinal = 0;
-        }
-        if cur.is_empty() {
-            (first, prev) = (s, s);
-        }
-        // The street's postcode: its addresses' commonest, the lowest on a tie.
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        for x in e[i..end].iter().filter(|x| x.code != 0) {
-            *counts.entry(x.code).or_default() += 1;
-        }
-        let code = counts
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-            .map_or(0, |c| c.0);
-        put(&mut cur, u64::from(s - prev));
-        put(&mut cur, (end - i) as u64);
-        put(&mut cur, u64::from(code));
-        let (mut num, mut off) = (0u32, 0i32);
-        for x in &e[i..end] {
-            let flags = u64::from(x.left) << 2 | u64::from(x.osm) << 1 | u64::from(x.approx);
-            put(&mut cur, u64::from(x.num - num) << 3 | flags);
-            put(&mut cur, zigzag(x.off - off));
-            (num, off) = (x.num, x.off);
+    let mut prev = entries[0].street;
+    let mut ordinal = 0u64;
+    for run in entries.chunk_by(|a, b| a.street == b.street) {
+        let code = street_record(run, run[0].street - prev, &mut out);
+        prev = run[0].street;
+        side.streets += 1;
+        for x in run {
             if x.suffix != 0 {
                 put(&mut side.suffixes, ordinal - side.last_suffix);
                 put_str(&mut side.suffixes, inp.suffixes[x.suffix as usize]);
@@ -381,7 +461,6 @@ fn street_blocks(inp: &Input, block: usize) -> (Blocks, Blocks, Blocks, u64) {
                 put(&mut side.codes, u64::from(x.code));
                 side.ncodes += 1;
                 side.last_code = ordinal;
-                exceptions += 1;
             }
             let units = inp.units_of(x.addr);
             if !units.is_empty() {
@@ -394,15 +473,90 @@ fn street_blocks(inp: &Input, block: usize) -> (Blocks, Blocks, Blocks, u64) {
             }
             ordinal += 1;
         }
-        prev = s;
-        i = end;
     }
-    if !cur.is_empty() {
-        astr.push((first, cur));
-        asuf.push((first, side.asuf()));
-        auni.push((first, side.units));
+    (out, side)
+}
+
+/// Where each block of `entries` (whole streets) ends: before the first street that starts
+/// with `block` bytes of `ASTR` or more behind it. The last may have room for more.
+fn block_ends(entries: &[Entry], block: usize) -> Vec<usize> {
+    let runs: Vec<&[Entry]> = entries.chunk_by(|a, b| a.street == b.street).collect();
+    // Each record's bytes, and those of its delta, which is 0 at the start of a block.
+    let sizes: Vec<(usize, usize)> = runs
+        .par_iter()
+        .enumerate()
+        .map_init(Vec::new, |buf, (i, run)| {
+            buf.clear();
+            put(
+                buf,
+                i.checked_sub(1)
+                    .map_or(0, |p| u64::from(run[0].street - runs[p][0].street)),
+            );
+            let delta = buf.len();
+            buf.clear();
+            street_record(run, 0, buf);
+            (buf.len(), delta)
+        })
+        .collect();
+    let mut ends = Vec::new();
+    let (mut at, mut size) = (0, 0);
+    for (run, (first, delta)) in runs.iter().zip(sizes) {
+        if size >= block {
+            ends.push(at);
+            size = 0;
+        }
+        size += if size == 0 { first } else { first - 1 + delta };
+        at += run.len();
     }
-    (astr, asuf, auni, exceptions)
+    if at > 0 {
+        ends.push(at);
+    }
+    ends
+}
+
+/// The `ASTR`, `ASUF` and `AUNI` blocks, and what is counted on the way.
+#[derive(Default)]
+struct StreetBlocks {
+    astr: Blocks,
+    asuf: Blocks,
+    auni: Blocks,
+    streets: u64,
+    suffixes: u64,
+    exceptions: u64,
+}
+
+fn street_blocks(inp: &Input, block: usize) -> Result<StreetBlocks> {
+    let mut out = StreetBlocks::default();
+    // The last block of a part may go on in the next.
+    let mut open: Vec<Entry> = Vec::new();
+    let parts = inp.entries.parts.len();
+    for part in 0..parts {
+        open.extend(inp.entries.load(part)?);
+        let mut ends = block_ends(&open, block);
+        if part + 1 < parts {
+            ends.pop();
+        }
+        let starts = std::iter::once(0).chain(ends.iter().copied());
+        let ranges: Vec<_> = starts.zip(&ends).map(|(a, &b)| a..b).collect();
+        let blocks: Vec<(u32, Vec<u8>, Side)> = ranges
+            .into_par_iter()
+            .map(|r| {
+                let first = open[r.start].street;
+                let (astr, side) = street_block(inp, &open[r]);
+                (first, astr, side)
+            })
+            .collect();
+        for (first, astr, side) in blocks {
+            out.streets += side.streets;
+            out.suffixes += side.nsuffixes;
+            out.exceptions += side.ncodes;
+            out.astr.push((first, astr));
+            out.asuf.push((first, side.asuf()));
+            out.auni.push((first, side.units));
+        }
+        open.drain(..ends.last().copied().unwrap_or(0));
+    }
+    Ok(out)
 }
 
 /// The z14 cell of a point, as a Morton code.
@@ -537,43 +691,32 @@ fn code_blocks(codes: &[&str], block: usize) -> Blocks {
 
 /// The six sections, with blocks of about `block` bytes, and their sizes.
 pub fn sections(inp: &Input, block: usize) -> Result<(Sections, Sizes)> {
-    let (astr_b, asuf_b, auni_b, exceptions) = street_blocks(inp, block);
-    let astr_raw = astr_b.iter().map(|b| b.1.len() as u64).sum();
-    let streets = {
-        let mut n = 0;
-        for (k, e) in inp.entries.iter().enumerate() {
-            n += u64::from(k == 0 || e.street != inp.entries[k - 1].street);
-        }
-        n
-    };
-    let nsuf = inp.entries.iter().filter(|e| e.suffix != 0).count();
+    let b = street_blocks(inp, block)?;
+    let (streets, nsuf, exceptions) = (b.streets, b.suffixes, b.exceptions);
+    let astr_raw = b.astr.iter().map(|b| b.1.len() as u64).sum();
     let nunit = inp.units.iter().filter(|u| u.0 & UNATTACHED == 0).count();
-    let (astr, astr_blocks) = blocked(inp.entries.len(), astr_b, 0)?;
-    let (asuf, _) = blocked(nsuf, asuf_b, DICT_KIB)?;
-    let (auni, _) = blocked(nunit, auni_b, DICT_KIB)?;
+    let (astr, astr_blocks) = blocked(inp.entries.len(), b.astr, 0)?;
+    let (asuf, _) = blocked(nsuf as usize, b.asuf, DICT_KIB)?;
+    let (auni, _) = blocked(nunit, b.auni, DICT_KIB)?;
     let alse_b = point_blocks(inp, block);
     let alse_raw = alse_b.iter().map(|b| b.1.len() as u64).sum();
     let (alse, alse_blocks) = blocked(inp.points.len(), alse_b, DICT_KIB)?;
     let (arng, _) = blocked(inp.ranges.len(), range_blocks(&inp.ranges, block), DICT_KIB)?;
     let (apcd, _) = blocked(inp.codes.len(), code_blocks(&inp.codes, block), 0)?;
 
-    // Every section is read back, as a check of the encoding.
-    let decoded = decode_streets(&astr, &asuf, &auni)?;
+    // Every section is read back, as a check of the encoding; the addresses a block at a time.
+    let n = count_streets(&astr, &asuf, &auni)?;
     anyhow::ensure!(
-        decoded.len() == inp.entries.len(),
-        "ASTR decodes to {} addresses, not {}",
-        decoded.len(),
+        n == inp.entries.len(),
+        "ASTR decodes to {n} addresses, not {}",
         inp.entries.len()
     );
-    drop(decoded);
-    let points = decode_points(&alse)?;
+    let n = count_points(&alse)?;
     anyhow::ensure!(
-        points.len() == inp.points.len() && points.iter().all(|p| !p.name.is_empty()),
-        "ALSE decodes to {} points, not {}",
-        points.len(),
+        n == inp.points.len(),
+        "ALSE decodes to {n} named points, not {}",
         inp.points.len()
     );
-    drop(points);
     anyhow::ensure!(
         decode_ranges(&arng)? == inp.ranges,
         "ARNG does not decode to its ranges"
@@ -586,7 +729,7 @@ pub fn sections(inp: &Input, block: usize) -> Result<(Sections, Sizes)> {
         block_kib: block >> 10,
         addresses: inp.entries.len() as u64,
         streets_with_addresses: streets,
-        suffixes: nsuf as u64,
+        suffixes: nsuf,
         units: inp.units.len() as u64,
         exceptions,
         points: inp.points.len() as u64,
@@ -630,74 +773,104 @@ pub struct Address {
     pub units: Vec<String>,
 }
 
-/// Every address in `ASTR`, with its suffix, postcode and units.
-pub fn decode_streets(astr: &[u8], asuf: &[u8], auni: &[u8]) -> io::Result<Vec<Address>> {
+/// A block of `ASTR` with its first street, and its blocks of `ASUF` and `AUNI`.
+type StreetBlock<'a> = (u32, &'a [u8], &'a [u8], &'a [u8]);
+
+/// `f` of each block of the three sections, in parallel, with the count `ASTR` gives.
+fn map_streets<R: Send>(
+    astr: &[u8],
+    asuf: &[u8],
+    auni: &[u8],
+    f: impl Fn(StreetBlock) -> io::Result<R> + Sync,
+) -> io::Result<(usize, Vec<R>)> {
     let (count, blocks) = read_blocks(astr)?;
     let (_, sufs) = read_blocks(asuf)?;
     let (_, units) = read_blocks(auni)?;
     if sufs.len() != blocks.len() || units.len() != blocks.len() {
         return Err(invalid("ASUF or AUNI blocks do not match ASTR's"));
     }
-    let mut out = Vec::with_capacity(count);
-    for (((first, b), (sf, s)), (uf, u)) in blocks.iter().zip(&sufs).zip(&units) {
-        if sf != first || uf != first {
-            return Err(invalid("ASUF or AUNI block for another street"));
-        }
-        let base = out.len();
-        let mut r = Reader::new(b);
-        let mut street = *first;
-        while !r.at_end() {
-            street += r.varint()? as u32;
-            let n = r.count()?;
-            let code = r.varint()? as u32;
-            let (mut num, mut off) = (0u32, 0i32);
-            for _ in 0..n {
-                let v = r.varint()?;
-                num += (v >> 3) as u32;
-                off += r.zvarint()?;
-                out.push(Address {
-                    street,
-                    num,
-                    suffix: String::new(),
-                    off,
-                    left: v & 4 != 0,
-                    osm: v & 2 != 0,
-                    approx: v & 1 != 0,
-                    code,
-                    units: Vec::new(),
-                });
+    let out = blocks
+        .par_iter()
+        .zip(&sufs)
+        .zip(&units)
+        .map(|(((first, b), (sf, s)), (uf, u))| {
+            if sf != first || uf != first {
+                return Err(invalid("ASUF or AUNI block for another street"));
             }
-        }
-        let len = out.len();
-        let at = |o: u64| -> io::Result<usize> {
-            let i = base + o as usize;
-            (i < len)
-                .then_some(i)
-                .ok_or_else(|| invalid("ordinal past the block"))
-        };
-        let mut r = Reader::new(s);
-        let mut o = 0;
-        for _ in 0..r.count()? {
-            o += r.varint()?;
-            out[at(o)?].suffix = string(&mut r)?;
-        }
-        let mut o = 0;
-        for _ in 0..r.count()? {
-            o += r.varint()?;
-            out[at(o)?].code = r.varint()? as u32;
-        }
-        let mut r = Reader::new(u);
-        let mut o = 0;
-        while !r.at_end() {
-            o += r.varint()?;
-            let i = at(o)?;
-            out[i].units = (0..r.count()?)
-                .map(|_| string(&mut r))
-                .collect::<io::Result<_>>()?;
+            f((*first, b, s, u))
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((count, out))
+}
+
+/// The number of addresses in `ASTR`, all decoded, a block per thread at a time.
+fn count_streets(astr: &[u8], asuf: &[u8], auni: &[u8]) -> io::Result<usize> {
+    let (count, lens) = map_streets(astr, asuf, auni, |b| Ok(decode_street_block(b)?.len()))?;
+    if lens.iter().sum::<usize>() != count {
+        return Err(invalid("ASTR holds a different number of addresses"));
+    }
+    Ok(count)
+}
+
+/// Every address in `ASTR`, with its suffix, postcode and units.
+#[cfg(test)]
+pub fn decode_streets(astr: &[u8], asuf: &[u8], auni: &[u8]) -> io::Result<Vec<Address>> {
+    let (_, blocks) = map_streets(astr, asuf, auni, decode_street_block)?;
+    Ok(blocks.into_iter().flatten().collect())
+}
+
+fn decode_street_block((first, b, s, u): StreetBlock) -> io::Result<Vec<Address>> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(b);
+    let mut street = first;
+    while !r.at_end() {
+        street += r.varint()? as u32;
+        let n = r.count()?;
+        let code = r.varint()? as u32;
+        let (mut num, mut off) = (0u32, 0i32);
+        for _ in 0..n {
+            let v = r.varint()?;
+            num += (v >> 3) as u32;
+            off += r.zvarint()?;
+            out.push(Address {
+                street,
+                num,
+                suffix: String::new(),
+                off,
+                left: v & 4 != 0,
+                osm: v & 2 != 0,
+                approx: v & 1 != 0,
+                code,
+                units: Vec::new(),
+            });
         }
     }
-    if out.len() != count {
-        return Err(invalid("ASTR holds a different number of addresses"));
+    let len = out.len();
+    let at = |o: u64| -> io::Result<usize> {
+        let i = o as usize;
+        (i < len)
+            .then_some(i)
+            .ok_or_else(|| invalid("ordinal past the block"))
+    };
+    let mut r = Reader::new(s);
+    let mut o = 0;
+    for _ in 0..r.count()? {
+        o += r.varint()?;
+        out[at(o)?].suffix = string(&mut r)?;
+    }
+    let mut o = 0;
+    for _ in 0..r.count()? {
+        o += r.varint()?;
+        out[at(o)?].code = r.varint()? as u32;
+    }
+    let mut r = Reader::new(u);
+    let mut o = 0;
+    while !r.at_end() {
+        o += r.varint()?;
+        let i = at(o)?;
+        out[i].units = (0..r.count()?)
+            .map(|_| string(&mut r))
+            .collect::<io::Result<_>>()?;
     }
     Ok(out)
 }
@@ -716,44 +889,71 @@ pub struct Loose {
     pub units: Vec<String>,
 }
 
-pub fn decode_points(alse: &[u8]) -> io::Result<Vec<Loose>> {
+/// The number of points in `ALSE`, all decoded, a block per thread at a time.
+fn count_points(alse: &[u8]) -> io::Result<usize> {
     let (count, blocks) = read_blocks(alse)?;
-    let mut out = Vec::with_capacity(count);
-    for (cell, b) in &blocks {
-        let mut r = Reader::new(b);
-        let names: Vec<String> = (0..r.count()?)
+    let lens: Vec<usize> = blocks
+        .par_iter()
+        .map(|(cell, b)| {
+            let points = decode_point_block(*cell, b)?;
+            if points.iter().any(|p| p.name.is_empty()) {
+                return Err(invalid("ALSE point without a name"));
+            }
+            Ok(points.len())
+        })
+        .collect::<io::Result<_>>()?;
+    if lens.iter().sum::<usize>() != count {
+        return Err(invalid("ALSE holds a different number of points"));
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+pub fn decode_points(alse: &[u8]) -> io::Result<Vec<Loose>> {
+    let (_, blocks) = read_blocks(alse)?;
+    let lists = blocks.iter().map(|(cell, b)| decode_point_block(*cell, b));
+    Ok(lists
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+fn decode_point_block(cell: u32, b: &[u8]) -> io::Result<Vec<Loose>> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(b);
+    let names: Vec<String> = (0..r.count()?)
+        .map(|_| string(&mut r))
+        .collect::<io::Result<_>>()?;
+    let mut cur = [0i32; 2];
+    while !r.at_end() {
+        cur[0] += r.zvarint()?;
+        cur[1] += r.zvarint()?;
+        let p = [(cur[0] as u32) << LSE_SHIFT, (cur[1] as u32) << LSE_SHIFT];
+        let name = names
+            .get(r.varint()? as usize)
+            .ok_or_else(|| invalid("bad name"))?
+            .clone();
+        let v = r.varint()?;
+        let suffix = string(&mut r)?;
+        let code = r.varint()? as u32;
+        let units = (0..r.count()?)
             .map(|_| string(&mut r))
             .collect::<io::Result<_>>()?;
-        let mut cur = [0i32; 2];
-        while !r.at_end() {
-            cur[0] += r.zvarint()?;
-            cur[1] += r.zvarint()?;
-            let p = [(cur[0] as u32) << LSE_SHIFT, (cur[1] as u32) << LSE_SHIFT];
-            let name = names
-                .get(r.varint()? as usize)
-                .ok_or_else(|| invalid("bad name"))?
-                .clone();
-            let v = r.varint()?;
-            let suffix = string(&mut r)?;
-            let code = r.varint()? as u32;
-            let units = (0..r.count()?)
-                .map(|_| string(&mut r))
-                .collect::<io::Result<_>>()?;
-            if cell_of(p) < *cell {
-                return Err(invalid("point before its block's first cell"));
-            }
-            out.push(Loose {
-                cell: cell_of(p),
-                p,
-                name,
-                num: (v >> 2) as u32,
-                osm: v & 2 != 0,
-                approx: v & 1 != 0,
-                suffix,
-                code,
-                units,
-            });
+        if cell_of(p) < cell {
+            return Err(invalid("point before its block's first cell"));
         }
+        out.push(Loose {
+            cell: cell_of(p),
+            p,
+            name,
+            num: (v >> 2) as u32,
+            osm: v & 2 != 0,
+            approx: v & 1 != 0,
+            suffix,
+            code,
+            units,
+        });
     }
     Ok(out)
 }
@@ -900,8 +1100,10 @@ mod tests {
                 left: false,
             },
         ];
-        let inp = Input {
-            entries,
+        let dir = tempfile::tempdir().unwrap();
+        let none = Entries::create(&dir.path().join("e.spill"), 1, |_| Ok(Vec::new()));
+        let mut inp = Input {
+            entries: none.unwrap(),
             points,
             ranges: ranges.clone(),
             suffixes: vec!["", "1/2", "A"],
@@ -910,7 +1112,16 @@ mod tests {
             unit_names: &unit_names,
             units,
         };
-        for block in [16, 1 << 20] {
+        let mut whole: HashMap<usize, Vec<u8>> = HashMap::new();
+        // As few as one street per part: blocks go on across them, and some are empty.
+        for (block, part) in [(16, 1), (16, 1 << 17), (1 << 20, 1), (1 << 20, 4)] {
+            let dir = tempfile::tempdir().unwrap();
+            let shuffled: Vec<Entry> = entries.iter().rev().copied().collect();
+            inp.entries = Entries::create(&dir.path().join("e.spill"), part, |w| {
+                let lists = shuffled.par_chunks(5).map(|c| w.add(c.to_vec()));
+                Ok(lists.collect::<Result<Vec<_>>>()?.concat())
+            })
+            .unwrap();
             let (s, sizes) = sections(&inp, block).unwrap();
             if block == 16 {
                 assert!(sizes.astr_blocks > 3, "{}", sizes.astr_blocks);
@@ -918,8 +1129,14 @@ mod tests {
             // Street 3's postcode is 1; address 2's 2 is an exception.
             assert_eq!(sizes.exceptions, 1);
             let got = decode_streets(&s.astr, &s.asuf, &s.auni).unwrap();
-            assert_eq!(got.len(), inp.entries.len());
-            for (g, e) in got.iter().zip(&inp.entries) {
+            assert_eq!(
+                (got.len(), inp.entries.len()),
+                (entries.len(), entries.len())
+            );
+            assert_eq!(sizes.streets_with_addresses, 33);
+            whole.entry(block).or_insert_with(|| s.astr.clone());
+            assert_eq!(s.astr, whole[&block], "the parts change nothing");
+            for (g, e) in got.iter().zip(&entries) {
                 assert_eq!((g.street, g.num, g.off), (e.street, e.num, e.off));
                 assert_eq!((g.left, g.osm, g.approx), (e.left, e.osm, e.approx));
                 assert_eq!(g.suffix, inp.suffixes[e.suffix as usize]);
