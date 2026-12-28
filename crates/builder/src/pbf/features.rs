@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::locate::Ways;
 use super::{Kinds, Pbf};
-use crate::geom::{self, Assembly, BBox, Deltas, Geometry, P};
+use crate::geom::{self, BBox, Deltas, Geometry, P};
 use crate::poly::Poly;
 use crate::tally::{Report, Tally};
 use crate::tiles::cells::Cells;
@@ -558,24 +558,22 @@ pub fn read(
         }
     };
     rels.into_par_iter().try_for_each(|r| {
-        let ways: Option<Vec<(Vec<P>, bool)>> = r
+        let ways: Vec<(Option<Vec<P>>, bool)> = r
             .members
             .iter()
-            .map(|&(id, inner)| Some((members.get(id)?, inner)))
+            .map(|&(id, inner)| (members.get(id), inner))
             .collect();
-        let Some(ways) = ways else {
-            lose(&r, "a member way is not in the file");
+        let refs: Vec<(Option<&[P]>, bool)> = ways
+            .iter()
+            .map(|(c, inner)| (c.as_deref(), *inner))
+            .collect();
+        let area = geom::assemble(&refs);
+        if let Some(reason) = area.lost() {
+            lose(&r, reason);
             return Ok(());
-        };
-        let refs: Vec<(&[P], bool)> = ways.iter().map(|(c, inner)| (&c[..], *inner)).collect();
-        let (rings, broken) = match geom::assemble(&refs) {
-            Assembly::Broken(rings) if rings.is_empty() => {
-                lose(&r, "no ring closes");
-                return Ok(());
-            }
-            Assembly::Ok(rings) => (rings, false),
-            Assembly::Broken(rings) => (rings, true),
-        };
+        }
+        let partial = area.partial();
+        let rings = area.rings;
         drop(ways);
         let id = r.id * 4 + 2;
         let mut read = Tallies::new();
@@ -586,8 +584,8 @@ pub fn read(
             match ctx.area_feature(id, o, rings.clone()) {
                 Some(f) => {
                     t.keep();
-                    if broken {
-                        t.change("not every ring closes", &sample);
+                    if let Some(reason) = partial {
+                        t.change(reason, &sample);
                     }
                     features.push(f);
                 }

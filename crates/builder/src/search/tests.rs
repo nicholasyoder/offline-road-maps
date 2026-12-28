@@ -1,5 +1,7 @@
 use super::encode::{decode_entries, decode_towns, lookup, sections};
 use super::*;
+use omp_core::street::class_of;
+
 use crate::geom::project;
 
 fn entry(kind: Kind, importance: u8, name: &str, lat: f64, lon: f64, town: u32) -> Entry {
@@ -172,8 +174,8 @@ fn importance_orders_kinds_sensibly() {
     assert_eq!(place_importance("country", Some(300_000_000)), 255);
     assert!(admin_importance(4, false, None) > admin_importance(6, false, None));
     assert!(admin_importance(8, true, None) > admin_importance(8, false, None));
-    let motorway = HIGHWAYS.iter().position(|h| *h == "motorway").unwrap() as u8;
-    let residential = HIGHWAYS.iter().position(|h| *h == "residential").unwrap() as u8;
+    let motorway = class_of("motorway").unwrap();
+    let residential = class_of("residential").unwrap();
     assert!(street_importance(motorway, 100.0) > street_importance(residential, 20_000.0));
     assert!(street_importance(residential, 4_000.0) > street_importance(residential, 200.0));
     assert!(poi_importance("airport") > poi_importance("parking"));

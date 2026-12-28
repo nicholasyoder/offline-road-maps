@@ -43,6 +43,14 @@ pub const CLASSES: [&str; 19] = [
     "other",
 ];
 
+/// A `highway` value's index in [`CLASSES`]; `None` if it is not a street. This is the one
+/// rule for what a street is: a value it does not know (`services`, `rest_area`, `escape`, a
+/// typo) is not one.
+pub fn class_of(highway: &str) -> Option<u8> {
+    let streets = &CLASSES[..CLASSES.len() - 1];
+    streets.iter().position(|c| *c == highway).map(|c| c as u8)
+}
+
 /// Where a street's town comes from (`SSTR` flags bits 5–7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TownSource {
@@ -424,6 +432,19 @@ impl Streets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn which_highways_are_streets() {
+        assert_eq!(class_of("motorway"), Some(0));
+        assert_eq!(class_of("track"), Some(17));
+        for h in ["services", "rest_area", "footway", "other", "escape", ""] {
+            assert_eq!(class_of(h), None, "{h}");
+        }
+        // Whatever a car may drive on is one.
+        for (h, _) in crate::profile::HIGHWAYS {
+            assert!(class_of(h).is_some(), "{h}");
+        }
+    }
 
     #[test]
     fn offsets_run_on_across_parts() {

@@ -11,7 +11,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-8-the-builder-keeps
 | 8.2 Builds that cannot go wrong quietly | **Done** 2026-12-28 |
 | 8.3 Addresses | **Done** 2026-12-28 |
 | 8.4 Search index | **Done** 2026-12-28 |
-| 8.5 Areas and roads | |
+| 8.5 Areas and roads | **Done** 2026-12-28 |
 
 ## How it is tested
 
@@ -80,3 +80,23 @@ In Quebec the National Address Register and OpenAddresses often name a street in
 **The pack of October 2026** still opens. On it "Autoroute 40" is now right, the address set gives 966 of 1,000 (967 before), and a few road names whose key has changed ("County Road A") are not found until it is rebuilt.
 
 **Wisconsin**, with the address sets drawn again: 2,848 of 3,000 first at their point and 2,968 found; on a grid, 514 and 557 of 573. Where one source leaves the letter off a house number, the record with the letter now comes first.
+
+## 8.5 Areas and roads
+
+> **Done 2026-12-28.** The queries, address sets and route sets of the three regions give the same results as after 8.4, and 200 random routes in each agree with Dijkstra and drive no forbidden turn. No format change.
+
+- **Areas cut by the edge of the file** keep the outer rings that close, by one rule for map areas and administrative areas (`geom::assemble`). Delaware gets back 9 protected areas, Ohio 4 areas and Quebec 14 bays, protected areas and the like. A hole whose outer ring is gone is dropped: it was drawn as an area of its own before, which 5 administrative areas at the edges of Ohio and Quebec consisted of. A missing hole is not drawn as one; the report counts both kinds of cut.
+- **What a street is** is one list for every reader (`street::class_of`): a `highway` value not on it is not a street, where before every value not excluded was one. That takes 141 truck stops, rest areas and the like out of Ohio's streets, 202 out of Quebec's and 2 out of Delaware's. Rest areas are still found as places.
+- **`only_*` restrictions.** The review's explanation was wrong for most cases. Of Ohio's 95 junction approaches with no way out, one had an `only_*` onto a way that cannot be driven, which is now ignored and counted. In 4, two `only_*` ("only left", "only straight on") banned each other's way; now both ways are allowed. In most of the rest each turn is banned by a restriction of its own, or the approach leads onto a link that a longer restriction closes; those are what the map says and stay.
+- **Winter and ice roads** are not in the routing graph, since the app does not know the season: `winter_road`, `ice_road`, `seasonal=winter`, or a surface of ice or snow. They are still drawn. Quebec has 9, and North America's extract about 870. A ferry with `ice_road=yes` stays: it is a ferry in summer.
+- **Closed at times.** Roads with conditional access, a conditional one-way or a season are counted, and taken as their other tags have them: 71 in Ohio, 182 in Quebec, 3 in Delaware.
+- **Ignored speeds** are counted and named: 3 in Ohio, 2 in Quebec, 1 in Delaware. North America has about 1,200 `unposted` and about 300 under 5 or over 160 km/h, such as `2330 mph`. An advisory speed that cannot be read no longer hides the limit beside it.
+- **`polylabel`** starts from at most half of its 4,096 cells (R12), and says so in the log. None of the three regions has such a sliver.
+
+| Pack | Before | After |
+|---|---|---|
+| Delaware | 15,328,160 B | 15,340,448 B |
+| Ohio | 202,818,464 B | 202,851,232 B |
+| Quebec | 625,578,912 B | 625,492,896 B |
+
+**Left open:** using conditional access in routes, which would need the date and time of the trip.

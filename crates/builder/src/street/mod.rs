@@ -24,12 +24,13 @@ use anyhow::{Context, Result};
 use clap::Args;
 use omp_core::geo::{self, dist};
 use omp_core::normalize::street_key;
+use omp_core::street::CLASSES;
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::addr::merge::Vote;
 use crate::addr::names::Names;
-use crate::addr::osm::{self, HIGHWAYS, WayRef, Ways};
+use crate::addr::osm::{self, WayRef, Ways};
 use crate::addr::streets::morton;
 use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::admin::{self, Admin};
@@ -106,7 +107,7 @@ impl<'a> Street<'a> {
             .map(|&n| t.names.get(n))
     }
 
-    /// The most important [`HIGHWAYS`] class of its ways.
+    /// The most important [`CLASSES`] entry of its ways.
     pub fn class(self) -> u8 {
         self.rec.class
     }
@@ -1001,7 +1002,7 @@ impl Table {
             stats.with_refs += u64::from(s.refs().len() > 0);
             stats.without_admin += u64::from(s.admin().is_none());
             *stats.town_by_source.entry(s.town_source()).or_default() += 1;
-            let class = HIGHWAYS.get(s.class() as usize).copied().unwrap_or("other");
+            let class = CLASSES[s.class() as usize];
             *stats.classes.entry(class.to_owned()).or_default() += 1;
         }
     }

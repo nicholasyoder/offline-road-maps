@@ -9,7 +9,7 @@ use osmpbf::{Element, PrimitiveBlock, RelMemberType};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::geom::{self, Assembly, P};
+use crate::geom::{self, P};
 use crate::pbf::{
     Kinds, Pbf,
     nodes::{NodeSet, RankedLocations},
@@ -306,22 +306,23 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
     drop(locs);
 
     let mut tally = Tally::default();
-    let built: Vec<(u8, Result<Area, String>, bool, bool)> = rels
+    type Lost = (String, &'static str);
+    type Built = (u8, Result<Area, Lost>, bool, Option<&'static str>);
+    let built: Vec<Built> = rels
         .into_par_iter()
         .map(|mut r| {
-            let present: Vec<(&[P], bool)> = r
+            let members: Vec<(Option<&[P]>, bool)> = r
                 .ways
                 .iter()
-                .filter_map(|(id, inner)| ways.get(id).map(|c| (c.as_slice(), *inner)))
+                .map(|(id, inner)| (ways.get(id).map(Vec::as_slice), *inner))
                 .collect();
-            let missing = present.len() < r.ways.len();
-            let (rings, broken) = match geom::assemble(&present) {
-                Assembly::Ok(rings) => (rings, missing),
-                Assembly::Broken(rings) => (rings, true),
-            };
-            if rings.is_empty() {
+            let area = geom::assemble(&members);
+            let (missing, partial) = (area.missing, area.partial());
+            let lost = area.lost();
+            let rings = area.rings;
+            if let Some(reason) = lost {
                 let name = r.tags.remove("name").unwrap_or_default();
-                return (r.level, Err(name), missing, broken);
+                return (r.level, Err((name, reason)), missing, partial);
             }
             let node = |id: Option<i64>| id.and_then(|id| labels.get(&id));
             let inside = |p: P| omp_core::geo::rings_contain(&rings, p);
@@ -353,39 +354,31 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
                 place,
                 label,
                 rings,
-                broken,
+                broken: partial.is_some(),
             };
-            (area.level, Ok(area), missing, broken)
+            (area.level, Ok(area), missing, partial)
         })
         .collect();
     let mut areas = Vec::new();
-    for (level, a, missing, broken) in built {
+    for (level, a, missing, partial) in built {
         let s = stats.levels.entry(level).or_default();
         s.relations += 1;
         s.missing_members += u64::from(missing);
         // Counted even when dropped, so the extract's cut shows.
         let a = match a {
             Ok(a) => a,
-            Err(name) => {
+            Err((name, reason)) => {
                 s.empty += 1;
-                let reason = match missing {
-                    true => "cut by the edge of the file: no ring closes",
-                    false => "no ring closes",
-                };
                 tally.drop(reason, &format!("{name} (level {level})"));
                 continue;
             }
         };
         tally.keep();
-        if broken {
-            let reason = match missing {
-                true => "cut by the edge of the file: only the rings that close",
-                false => "not every ring closes",
-            };
+        if let Some(reason) = partial {
             tally.change(reason, &format!("{} (level {level})", a.name));
         }
-        s.broken += u64::from(broken && !missing);
-        s.ok += u64::from(!broken);
+        s.broken += u64::from(partial.is_some() && !missing);
+        s.ok += u64::from(partial.is_none());
         s.vertices += a.rings.iter().map(|r| r.len() as u64).sum::<u64>();
         s.with_iso += u64::from(a.iso.is_some());
         s.with_population += u64::from(a.population.is_some());

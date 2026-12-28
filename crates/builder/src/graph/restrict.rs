@@ -3,7 +3,7 @@
 //! Each restriction becomes forbidden paths of graph nodes: `no_left_turn` from way F
 //! through node v onto way T forbids `[u, v, x]`, where u is F's node next to v and x is
 //! T's; a via-way restriction forbids the whole path along the via ways; `only_*` forbids
-//! every other way out of the last via node. The paths go into a trie, read as an
+//! every other way out of the last via node that no other `only_*` of that approach allows. The paths go into a trie, read as an
 //! Aho–Corasick automaton over node IDs: a state is the longest suffix of the nodes walked
 //! so far that starts a forbidden path. The new graph has one node per state: the plain
 //! nodes, whose state is just themselves, and one copy of v per approach that a restriction
@@ -17,7 +17,7 @@
 //! them, u0, gets no copy: arriving from u0 reaches the plain node, which then knows it came
 //! from u0. Dead ends and nodes with two roads keep their free U-turn.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use omp_core::profile::Restriction;
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,10 @@ pub struct RestrictionStats {
     /// A member way or via node is not in the graph: cut at the extract's edge, or not a
     /// road a car may use.
     pub missing_members: u64,
+    /// `only_*` onto a way that cannot be driven from the junction: applied, they would leave
+    /// no way out of it.
+    #[serde(default)]
+    pub no_exit: u64,
     /// The members do not meet end to end.
     pub broken: u64,
     pub forbidden_paths: u64,
@@ -119,6 +123,8 @@ fn forbidden(
     st: &mut RestrictionStats,
 ) -> Vec<Vec<u32>> {
     let mut paths = Vec::new();
+    // The nodes each `only_*` approach may leave for.
+    let mut only: BTreeMap<Vec<u32>, Vec<u32>> = BTreeMap::new();
     for r in list {
         st.for_cars += 1;
         let v = match r.via {
@@ -142,8 +148,7 @@ fn forbidden(
             st.tally.drop("a member is not a road in the graph", &id);
             continue;
         }
-        let mut found = Vec::new();
-        let mut usable = false;
+        let (mut usable, mut no_exit) = (false, false);
         for prefix in prefixes(r, seqs, v) {
             let t = *prefix.last().unwrap();
             let mut allowed: Vec<u32> = r.to.iter().flat_map(|w| next_to(&seqs[w], t)).collect();
@@ -152,24 +157,25 @@ fn forbidden(
             if allowed.is_empty() {
                 continue;
             }
+            // The allowed way is one-way towards t, or a barrier is in between.
+            let drivable = |e: &Edge| allowed.binary_search(&e.to).is_ok();
+            if r.kind == Restriction::Only && !g.out(t).iter().any(drivable) {
+                no_exit = true;
+                continue;
+            }
             usable = true;
-            // `only_*` forbids every other node out of t (an edge to an allowed node on
-            // another way, which a node path cannot tell apart, stays).
-            let last = match r.kind {
-                Restriction::No => allowed,
-                Restriction::Only => {
-                    let mut others: Vec<u32> = g
-                        .out(t)
-                        .iter()
-                        .map(|e| e.to)
-                        .filter(|y| allowed.binary_search(y).is_err())
-                        .collect();
-                    others.sort_unstable();
-                    others.dedup();
-                    others
+            match r.kind {
+                Restriction::No => {
+                    paths.extend(allowed.iter().map(|&x| [&prefix[..], &[x]].concat()));
                 }
-            };
-            found.extend(last.into_iter().map(|x| [&prefix[..], &[x]].concat()));
+                Restriction::Only => only.entry(prefix).or_default().extend(allowed),
+            }
+        }
+        if !usable && no_exit {
+            st.no_exit += 1;
+            let reason = "only onto a way that cannot be driven from there";
+            st.tally.drop(reason, &r.id.to_string());
+            continue;
         }
         if !usable {
             st.broken += 1;
@@ -179,7 +185,14 @@ fn forbidden(
         st.applied += 1;
         st.tally.keep();
         st.via_ways += u64::from(matches!(r.via, Via::Ways(_)));
-        paths.extend(found);
+    }
+    // `only_*` forbids every other node out of the last one (an edge to an allowed node on
+    // another way, which a node path cannot tell apart, stays). Two of them from one approach
+    // ("only left", "only straight on") allow both ways: each alone would ban the other's.
+    for (prefix, allowed) in &only {
+        let t = *prefix.last().expect("a via node");
+        let others = g.out(t).iter().filter(|e| !allowed.contains(&e.to));
+        paths.extend(others.map(|e| [&prefix[..], &[e.to]].concat()));
     }
     paths.sort();
     paths.dedup();

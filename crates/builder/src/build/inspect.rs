@@ -92,9 +92,9 @@ fn search(pack: &Pack, schema: Option<&Schema>, query: &str) -> Result<()> {
             let class = match e.kind {
                 Kind::Admin => format!("level {}", e.class),
                 Kind::Place => layer_class("places", e.class),
-                Kind::Street => crate::addr::osm::HIGHWAYS
+                Kind::Street => omp_core::street::CLASSES
                     .get(e.class as usize)
-                    .map_or_else(|| "other".into(), |h| (*h).to_owned()),
+                    .map_or_else(|| "?".into(), |h| (*h).to_owned()),
                 Kind::Poi => layer_class("pois", e.class),
                 Kind::Postcode => ["numeric", "canadian"][usize::from(e.class.min(1))].into(),
                 Kind::Feature => layer_class("labels", e.class),

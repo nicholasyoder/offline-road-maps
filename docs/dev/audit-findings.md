@@ -25,7 +25,7 @@ The owner's triage is complete, so what is left is fixes. They are grouped by th
 
 ### Not in these sessions
 
-- **With the rebuild (decision 9):** R9 (speed bounds, with a stats count) and R12 (`polylabel` cap): both change the pack. Write them together when a step next touches the packs.
+- **With the rebuild (decision 9):** R9 (speed bounds, with a stats count) and R12 (`polylabel` cap): both change the pack. Write them together when a step next touches the packs. (R9 done in the code before; R12 and the count on 2026-12-28, roadmap 8.5.)
 - **In the phase's own steps:** R4 (Cancel button), D7, D8 and D9 (messages, wording, delete pattern) → 5.7; R5 and R6 (config read field by field, clamped) and D4 (constants as settings) → 5.3; D5 and D13 (colours, the Map tab) and B4's style signature → 5.4 and 5.5; the console warnings notice from D6 → 5.7. These need the screens they are for.
 - **Wait for 5.2's measurement:** D3 and D14 (how many times the pack is opened, the preview worker) and P1 (`Blocked::read`'s decompression context). Measured 2026-11-02: see their rows and [perf-findings.md](perf-findings.md).
 - **Builder performance, 5.12:** P4 and P5 ([perf-findings.md](perf-findings.md)), and R10's check of the inputs' SHA-256.

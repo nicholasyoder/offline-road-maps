@@ -573,6 +573,42 @@ fn uturn_penalty_matches_a_search_over_paths() {
     assert!(base.copy_of.is_empty());
 }
 
+/// Two `only_*` from one approach allow both ways; one onto a way that cannot be driven from
+/// the junction bans nothing.
+#[test]
+fn only_restrictions_leave_a_way_out() {
+    let oneway = &[("highway", "residential"), ("oneway", "yes")];
+    let build = |only: &[i64]| {
+        let mut i = In::default();
+        i.way(1, STREET, &[21, 22])
+            .way(2, STREET, &[22, 23])
+            .way(3, STREET, &[22, 32])
+            .way(4, STREET, &[22, 12])
+            .way(5, oneway, &[13, 22]);
+        for &to in only {
+            i.restriction(Restriction::Only, 1, Via::Node(22), to);
+        }
+        let g = i.build();
+        let v = edge(&g, 21, 22).to;
+        let mut outs: Vec<u32> = g.csr.out(v).iter().map(|e| orig(&g, e.to)).collect();
+        outs.sort_unstable();
+        let want = |list: &[i64]| {
+            let mut ids: Vec<u32> = list.iter().map(|&n| id(&g, n)).collect();
+            ids.sort_unstable();
+            assert_eq!(outs, ids, "only {only:?}");
+        };
+        match only {
+            [2] => want(&[23]),
+            [2, 3] => want(&[23, 32]),
+            _ => want(&[21, 23, 32, 12]),
+        }
+        g.stats.restrictions.no_exit
+    };
+    assert_eq!(build(&[2]), 0);
+    assert_eq!(build(&[2, 3]), 0);
+    assert_eq!(build(&[5]), 1);
+}
+
 /// A junction all of whose approaches have a restriction is reached only at its copies; it
 /// and the segments its copies leave by are still in the large network.
 #[test]

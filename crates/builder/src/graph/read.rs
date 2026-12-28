@@ -24,6 +24,8 @@ pub struct ReadStats {
     pub dropped_access: u64,
     pub dropped_closed: u64,
     pub dropped_size: u64,
+    #[serde(default)]
+    pub dropped_winter: u64,
     pub dropped_speed: u64,
     /// Ways left with fewer than two nodes found, and the nodes not found: counted when the
     /// graph is built.
@@ -160,6 +162,14 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                     Ok(way) => {
                         s.ways_read += 1;
                         s.ways.keep();
+                        for v in profile::ignored_speeds(&tags) {
+                            let sample = format!("{} {v}", w.id());
+                            s.ways.change("a speed limit that is ignored", &sample);
+                        }
+                        if profile::conditional(&tags) {
+                            let id = w.id().to_string();
+                            s.ways.change("closed at times, taken as open", &id);
+                        }
                         s.ferries += u64::from(way.ferry);
                         let (class, roundabout, label) = way_tags(&tags);
                         if !label.is_empty() {
@@ -177,6 +187,7 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                             Dropped::Access => (&mut s.dropped_access, "not open to cars"),
                             Dropped::Closed => (&mut s.dropped_closed, "closed"),
                             Dropped::Size => (&mut s.dropped_size, "too low or narrow"),
+                            Dropped::Winter => (&mut s.dropped_winter, "a winter or ice road"),
                             _ => (&mut s.dropped_speed, "no speed"),
                         };
                         *count += 1;
@@ -194,6 +205,7 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                 stats.dropped_access += b.stats.dropped_access;
                 stats.dropped_closed += b.stats.dropped_closed;
                 stats.dropped_size += b.stats.dropped_size;
+                stats.dropped_winter += b.stats.dropped_winter;
                 stats.dropped_speed += b.stats.dropped_speed;
                 stats.ways.merge(&b.stats.ways);
                 for (id, l) in b.labels {

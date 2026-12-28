@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::Result;
 use omp_core::normalize::{NumberKind, house_number};
+use omp_core::street::class_of;
 use osmpbf::{Element, PrimitiveBlock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ pub struct StreetWay {
     pub names: Vec<String>,
     /// How many of `names` are names; the rest are refs.
     pub nnames: usize,
-    /// Index of its `highway` value in [`HIGHWAYS`].
+    /// Its [`class_of`].
     pub class: u8,
     pub refs: Vec<i64>,
     pub coords: Vec<P>,
@@ -179,35 +180,6 @@ impl WaysBuilder {
     }
 }
 
-/// `highway` values of streets, roughly by importance; anything else is `HIGHWAYS.len()`.
-pub const HIGHWAYS: &[&str] = &[
-    "motorway",
-    "trunk",
-    "primary",
-    "secondary",
-    "tertiary",
-    "motorway_link",
-    "trunk_link",
-    "primary_link",
-    "secondary_link",
-    "tertiary_link",
-    "unclassified",
-    "residential",
-    "living_street",
-    "busway",
-    "road",
-    "service",
-    "pedestrian",
-    "track",
-];
-
-pub fn highway_class(v: &str) -> u8 {
-    HIGHWAYS
-        .iter()
-        .position(|h| *h == v)
-        .unwrap_or(HIGHWAYS.len()) as u8
-}
-
 /// What a PBF has for the merge, by subdivision.
 pub struct OsmAddresses {
     /// Every street way.
@@ -226,23 +198,6 @@ pub struct OsmAddresses {
     pub report: Report,
 }
 
-/// Highway values that are not streets an address can be on.
-const NOT_STREETS: &[&str] = &[
-    "abandoned",
-    "bridleway",
-    "bus_stop",
-    "construction",
-    "corridor",
-    "cycleway",
-    "elevator",
-    "footway",
-    "path",
-    "platform",
-    "proposed",
-    "raceway",
-    "razed",
-    "steps",
-];
 const NAME_KEYS: &[&str] = &[
     "name",
     "alt_name",
@@ -470,9 +425,7 @@ fn ways_block(block: &PrimitiveBlock, addresses: bool) -> (Vec<WayRec>, Vec<i64>
             interp: None,
             address: None,
         };
-        if let Some(h) = get(&tags, "highway")
-            && !NOT_STREETS.contains(&h)
-        {
+        if let Some(class) = get(&tags, "highway").and_then(class_of) {
             let split = |vs: &mut dyn Iterator<Item = &str>| {
                 let mut v: Vec<String> = vs
                     .flat_map(|v| v.split(';'))
@@ -486,7 +439,7 @@ fn ways_block(block: &PrimitiveBlock, addresses: bool) -> (Vec<WayRec>, Vec<i64>
             let nnames = names.len();
             names.extend(split(&mut get(&tags, "ref").into_iter()));
             if !names.is_empty() {
-                rec.street = Some((names, nnames, highway_class(h)));
+                rec.street = Some((names, nnames, class));
             }
         }
         if addresses {

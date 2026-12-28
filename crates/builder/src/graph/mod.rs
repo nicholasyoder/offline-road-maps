@@ -40,7 +40,7 @@ use clap::Args;
 use omp_core::geo;
 use omp_core::profile::{self, FERRY, TOLL};
 use omp_core::route::{FERRY_CLASS, Label};
-use omp_core::street::CLASSES;
+use omp_core::street::{CLASSES, class_of};
 use omp_core::varint::{put, zigzag};
 use serde::{Deserialize, Serialize};
 
@@ -99,10 +99,7 @@ pub fn way_tags(tags: &[(&str, &str)]) -> (u8, bool, Label) {
     let ferry = get("route") == "ferry";
     let class = match ferry {
         true => FERRY_CLASS,
-        false => CLASSES
-            .iter()
-            .position(|c| *c == get("highway"))
-            .unwrap_or(CLASSES.len() - 1) as u8,
+        false => class_of(get("highway")).unwrap_or(CLASSES.len() as u8 - 1),
     };
     let roundabout = matches!(get("junction"), "roundabout" | "circular");
     let mut label = Label {
@@ -1075,7 +1072,7 @@ pub fn print_stats(s: &Stats) {
     let r = &s.read;
     eprintln!(
         "  graph: {} road and ferry ways read, {} kept ({} ferries, {} left out for meeting \
-         no road); dropped: access {}, closed {}, size {}, speed {}; {} node refs missing",
+         no road); dropped: access {}, closed {}, size {}, winter {}, speed {}; {} node refs missing",
         r.ways_read,
         s.ways,
         r.ferries.saturating_sub(s.ferries_unconnected),
@@ -1083,6 +1080,7 @@ pub fn print_stats(s: &Stats) {
         r.dropped_access,
         r.dropped_closed,
         r.dropped_size,
+        r.dropped_winter,
         r.dropped_speed,
         r.missing_node_refs
     );
@@ -1094,13 +1092,14 @@ pub fn print_stats(s: &Stats) {
     let x = &s.restrictions;
     eprintln!(
         "  graph: restrictions: {} relations, {} for cars, {} applied ({} via ways), {} \
-         missing members, {} broken; {} forbidden paths, {} nodes added",
+         missing members, {} broken, {} without an exit; {} forbidden paths, {} nodes added",
         r.restriction_relations,
         x.for_cars,
         x.applied,
         x.via_ways,
         x.missing_members,
         x.broken,
+        x.no_exit,
         x.forbidden_paths,
         x.nodes_added
     );

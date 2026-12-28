@@ -197,6 +197,8 @@ pub enum Dropped {
     Closed,
     /// Too low or narrow for a car.
     Size,
+    /// Over ice or snow, so there in winter only.
+    Winter,
     /// No direction left (an impassable `smoothness`, a zero speed).
     Speed,
 }
@@ -214,6 +216,10 @@ pub fn way(tags: &[(&str, &str)]) -> Result<Way, Dropped> {
     }
     if too_small(tags) {
         return Err(Dropped::Size);
+    }
+    // A ferry with `ice_road=yes` is a ferry in summer.
+    if !ferry && winter_only(tags) {
+        return Err(Dropped::Winter);
     }
 
     let access = by_direction(tags, ACCESS_KEYS);
@@ -253,19 +259,7 @@ pub fn way(tags: &[(&str, &str)]) -> Result<Way, Dropped> {
         true => FERRY_KMH,
         false => class_kmh.unwrap_or(FERRY_KMH),
     };
-    let maxspeeds = by_direction(
-        tags,
-        &[
-            "maxspeed:advisory",
-            "maxspeed",
-            "source:maxspeed",
-            "maxspeed:type",
-        ],
-    )
-    .map(|v| {
-        v.and_then(parse_maxspeed)
-            .filter(|s| MAXSPEED_KMH.contains(s))
-    });
+    let maxspeeds = speed_limits(tags);
     let mut cap = f64::INFINITY;
     for (table, key) in [
         (SURFACE_KMH, "surface"),
@@ -323,6 +317,60 @@ fn closed(tags: &[(&str, &str)]) -> bool {
         || get(tags, "impassable") == Some("yes")
         || get(tags, "status") == Some("impassable")
         || get(tags, "service") == Some("emergency_access")
+}
+
+/// A road over a frozen lake or river, or over snow. The map does not know the date, and a
+/// route over one in summer ends at the water.
+fn winter_only(tags: &[(&str, &str)]) -> bool {
+    let is = |k: &str, values: &[&str]| get(tags, k).is_some_and(|v| values.contains(&v));
+    is("winter_road", &["yes", "y"])
+        || is("ice_road", &["yes", "y"])
+        || is("seasonal", &["winter"])
+        || is("surface", &["ice", "ice_road", "snow"])
+}
+
+/// The keys a speed limit comes from, the first that has one first.
+const SPEED_KEYS: &[&str] = &["maxspeed:advisory", "maxspeed"];
+const SPEED_ZONE_KEYS: &[&str] = &["source:maxspeed", "maxspeed:type"];
+
+/// The speed limits along a way and against it, km/h, of the first key that has a likely one.
+fn speed_limits(tags: &[(&str, &str)]) -> [Option<f64>; 2] {
+    let mut out = [None, None];
+    for key in SPEED_KEYS.iter().chain(SPEED_ZONE_KEYS) {
+        for (o, v) in out.iter_mut().zip(by_direction(tags, &[key])) {
+            *o = o.or_else(|| v.and_then(likely_speed));
+        }
+    }
+    out
+}
+
+fn likely_speed(v: &str) -> Option<f64> {
+    parse_maxspeed(v).filter(|s| MAXSPEED_KMH.contains(s))
+}
+
+/// The speed limits of a way that are ignored: no speed is known for them (`unposted`), or
+/// not one a road has (`2330 mph`).
+pub fn ignored_speeds<'a>(tags: &[(&str, &'a str)]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = SPEED_KEYS
+        .iter()
+        .flat_map(|key| by_direction(tags, &[key]))
+        .flatten()
+        .filter(|v| likely_speed(v).is_none())
+        .collect();
+    out.dedup();
+    out
+}
+
+/// Whether a way is open to cars, or one-way, only at some times or for some of them
+/// (`motor_vehicle:conditional`, `seasonal`), which the graph does not know: it takes the way
+/// as its other tags have it.
+pub fn conditional(tags: &[(&str, &str)]) -> bool {
+    let timed = |k: &str| {
+        k.strip_suffix(":conditional")
+            .is_some_and(|k| ACCESS_KEYS.contains(&k) || k == "oneway")
+    };
+    tags.iter()
+        .any(|(k, v)| timed(k) || *k == "seasonal" && *v != "no")
 }
 
 fn too_small(tags: &[(&str, &str)]) -> bool {
@@ -612,6 +660,53 @@ mod tests {
 
     fn kmh(d: Option<Direction>) -> f64 {
         d.map_or(0.0, |d| (d.kmh * 100.0).round() / 100.0)
+    }
+
+    #[test]
+    fn winter_roads_are_left_out() {
+        for t in [
+            ("winter_road", "yes"),
+            ("ice_road", "yes"),
+            ("seasonal", "winter"),
+            ("surface", "ice"),
+        ] {
+            assert_eq!(
+                way(&[("highway", "secondary"), t]),
+                Err(Dropped::Winter),
+                "{t:?}"
+            );
+        }
+        assert!(way(&[("route", "ferry"), ("ice_road", "yes")]).is_ok());
+        for t in [("winter_road", "no"), ("seasonal", "summer")] {
+            assert!(way(&[("highway", "secondary"), t]).is_ok());
+        }
+    }
+
+    #[test]
+    fn unlikely_speeds_are_ignored_and_named() {
+        let kmh = |tags: &[(&str, &str)]| way(tags).unwrap().forward.unwrap().kmh;
+        let bad = [("highway", "primary"), ("maxspeed", "2330 mph")];
+        assert_eq!(kmh(&bad), 65.0);
+        assert_eq!(ignored_speeds(&bad), ["2330 mph"]);
+        // The next key counts.
+        let both = [
+            ("highway", "primary"),
+            ("maxspeed:advisory", "yes"),
+            ("maxspeed", "50"),
+        ];
+        assert_eq!(kmh(&both), 40.0);
+        assert_eq!(ignored_speeds(&both), ["yes"]);
+        let good = [("maxspeed", "55 mph"), ("source:maxspeed", "sign")];
+        assert!(ignored_speeds(&good).is_empty());
+    }
+
+    #[test]
+    fn conditional_access() {
+        assert!(conditional(&[("motor_vehicle:conditional", "no @ winter")]));
+        assert!(conditional(&[("seasonal", "yes")]));
+        for t in [("seasonal", "no"), ("hgv:conditional", "no @ winter")] {
+            assert!(!conditional(&[t]));
+        }
     }
 
     #[test]

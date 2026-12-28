@@ -1,5 +1,5 @@
 use super::*;
-use omp_core::street::Geometry;
+use omp_core::street::{Geometry, class_of};
 
 use crate::addr::osm::StreetWay;
 use crate::admin::read::{AdminData, Area, ReadStats};
@@ -45,7 +45,7 @@ fn way(id: i64, name: &str, nodes: &[(i64, f64, f64)]) -> StreetWay {
         id,
         names: vec![name.into()],
         nnames: 1,
-        class: osm::highway_class("residential"),
+        class: class_of("residential").unwrap(),
         refs: nodes.iter().map(|n| n.0).collect(),
         coords: nodes.iter().map(|n| project(n.1, n.2)).collect(),
     }

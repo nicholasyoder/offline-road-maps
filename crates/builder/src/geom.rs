@@ -471,6 +471,9 @@ pub fn centroid(rings: &[Vec<P>]) -> P {
 /// as it gets to within `precision` world units, or after `max_cells` cells, whichever comes
 /// first. Unlike the centroid it stays inside long lakes and crescents. Holes count, and so
 /// do all outer rings: the point lands in the part with the most room.
+///
+/// The first cells are as wide as the shape is thin, but at most half of `max_cells`: a
+/// sliver 1 unit high and 1,000 km long would need 10^8 of them.
 pub fn polylabel(rings: &[Vec<P>], precision: f64, max_cells: usize) -> P {
     use std::collections::BinaryHeap;
 
@@ -488,9 +491,13 @@ pub fn polylabel(rings: &[Vec<P>], precision: f64, max_cells: usize) -> P {
         f64::from(b.max[0] - b.min[0]),
         f64::from(b.max[1] - b.min[1]),
     );
-    let size = w.min(h);
-    if size <= 0.0 {
+    if w.min(h) <= 0.0 {
         return centroid_or_middle(b);
+    }
+    let longest = w.max(h) / (max_cells / 2).max(1) as f64;
+    let size = w.min(h).max(longest);
+    if size > w.min(h) {
+        eprintln!("    a label for an area of {w} by {h} units starts from {size:.0}-unit cells");
     }
 
     struct Cell {
@@ -619,21 +626,48 @@ fn orient(ring: &mut [P], outer: bool) {
     }
 }
 
-pub enum Assembly {
-    Ok(Vec<Vec<P>>),
-    /// Some member ways do not join into closed rings. Holds whatever rings did close.
-    Broken(Vec<Vec<P>>),
+/// The area of a relation, from [`assemble`].
+pub struct Assembly {
+    /// The rings that close, outer ones first; none if no outer one does.
+    pub rings: Vec<Vec<P>>,
+    /// A member way is not in the file: the extract's edge cuts the area.
+    pub missing: bool,
+    /// Some member ways do not join into closed rings.
+    pub open: bool,
 }
 
-/// Joins member ways (`(coords, is_inner)`) end to end into closed rings.
-pub fn assemble(members: &[(&[P], bool)]) -> Assembly {
-    let mut rings = Vec::new();
-    let mut broken = false;
+impl Assembly {
+    /// Why there is nothing left of the area.
+    pub fn lost(&self) -> Option<&'static str> {
+        self.rings.is_empty().then_some(match self.missing {
+            true => "cut by the edge of the file: no ring closes",
+            false => "no ring closes",
+        })
+    }
+
+    /// Why what is left may not be the whole area.
+    pub fn partial(&self) -> Option<&'static str> {
+        match (self.missing, self.open) {
+            (true, _) => Some("cut by the edge of the file: only the rings that close"),
+            (false, true) => Some("not every ring closes"),
+            _ => None,
+        }
+    }
+}
+
+/// Joins the member ways of a relation (`(coords, is_inner)`, `None` for a way that is not in
+/// the file) end to end into closed rings. The one rule for every reader: an area keeps the
+/// outer rings that close, whatever became of the others, and the holes in those.
+pub fn assemble(members: &[(Option<&[P]>, bool)]) -> Assembly {
+    let missing = members.iter().any(|(c, _)| c.is_none());
+    let mut rings: Vec<Vec<P>> = Vec::new();
+    let mut open = false;
+    let mut outers = 0;
     for inner in [false, true] {
         let ways: Vec<&[P]> = members
             .iter()
-            .filter(|(c, i)| *i == inner && c.len() >= 2)
-            .map(|(c, _)| *c)
+            .filter(|(_, i)| *i == inner)
+            .filter_map(|(c, _)| c.filter(|c| c.len() >= 2))
             .collect();
         let mut by_end: HashMap<P, Vec<usize>> = HashMap::new();
         for (i, w) in ways.iter().enumerate() {
@@ -662,14 +696,24 @@ pub fn assemble(members: &[(&[P], bool)]) -> Assembly {
             }
             match closed_way_ring(&ring, !inner) {
                 Some(r) => rings.push(r),
-                None => broken = true,
+                None => open = true,
             }
         }
+        if !inner {
+            outers = rings.len();
+        }
     }
-    if broken {
-        Assembly::Broken(rings)
-    } else {
-        Assembly::Ok(rings)
+    if missing || open {
+        // A hole whose outer ring is gone would be an area of its own.
+        let holes = rings.split_off(outers);
+        let inside = |r: &Vec<P>| r.iter().any(|&p| geo::rings_contain(&rings, p));
+        let holes: Vec<Vec<P>> = holes.into_iter().filter(inside).collect();
+        rings.extend(holes);
+    }
+    Assembly {
+        rings,
+        missing,
+        open,
     }
 }
 
@@ -755,13 +799,46 @@ mod tests {
     fn assembles_split_rings() {
         let a: Vec<P> = vec![[0, 0], [10, 0], [10, 10]];
         let b: Vec<P> = vec![[0, 0], [0, 10], [10, 10]];
-        let Assembly::Ok(rings) = assemble(&[(&a, false), (&b, false)]) else {
-            panic!("should close");
-        };
-        assert_eq!(rings.len(), 1);
-        assert!(ring_area(&rings[0]) > 0.0);
+        let whole = assemble(&[(Some(&a), false), (Some(&b), false)]);
+        assert_eq!(whole.rings.len(), 1);
+        assert!(ring_area(&whole.rings[0]) > 0.0);
+        assert_eq!((whole.lost(), whole.partial()), (None, None));
         let open: Vec<P> = vec![[0, 0], [5, 5]];
-        assert!(matches!(assemble(&[(&open, false)]), Assembly::Broken(_)));
+        let a = assemble(&[(Some(&open), false)]);
+        assert_eq!(a.lost(), Some("no ring closes"));
+    }
+
+    #[test]
+    fn a_cut_relation_keeps_its_closed_outer_rings() {
+        let sq = |x: u32, s: u32| vec![[x, 0], [x + s, 0], [x + s, s], [x, s], [x, 0]];
+        let (lake, island) = (sq(100, 50), sq(110, 5));
+        // The other outer ring is outside the file; an island of it is not.
+        let (cut, stray) = ([[900, 0], [950, 0]], sq(910, 5));
+        let a = assemble(&[
+            (Some(&lake), false),
+            (Some(&island), true),
+            (Some(&cut), false),
+            (Some(&stray), true),
+            (None, false),
+        ]);
+        assert!(a.missing && a.open && a.lost().is_none());
+        assert!(a.partial().is_some());
+        assert_eq!(a.rings.len(), 2);
+        assert_eq!(BBox::of(a.rings.iter().flatten().copied()).max, [150, 50]);
+        // Only the island is left: nothing, not an area in its place.
+        let a = assemble(&[(None, false), (Some(&island), true)]);
+        assert!(a.rings.is_empty());
+        assert!(a.lost().unwrap().starts_with("cut by the edge"));
+    }
+
+    #[test]
+    fn a_label_in_a_sliver_takes_few_cells() {
+        // 1 by 50 million units: 5·10^7 cells as wide as it is thin.
+        let sliver = vec![[0, 0], [50_000_000, 0], [50_000_000, 1], [0, 1]];
+        let t = std::time::Instant::now();
+        let p = polylabel(&[sliver], 1.0, 4096);
+        assert!(p[1] <= 1 && p[0] <= 50_000_000);
+        assert!(t.elapsed().as_secs() < 5);
     }
 
     #[test]

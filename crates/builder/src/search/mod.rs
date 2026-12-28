@@ -20,11 +20,11 @@ use std::time::Instant;
 use anyhow::Result;
 use omp_core::normalize::search_tokens;
 use omp_core::search::entry_names;
+use omp_core::street::CLASSES;
 use omp_core::whitelist::Whitelist;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::addr::osm::HIGHWAYS;
 use crate::addr::postcodes::Postcode;
 use crate::addr::streets::morton;
 use crate::admin::Admin;
@@ -146,7 +146,7 @@ pub fn admin_importance(level: u8, town: bool, population: Option<u64>) -> u8 {
 
 /// By road class, plus up to 20 for length (4 per doubling over 250 m).
 pub fn street_importance(class: u8, length_m: f64) -> u8 {
-    let base: u32 = match HIGHWAYS.get(class as usize).copied() {
+    let base: u32 = match CLASSES.get(class as usize).copied() {
         Some("motorway") => 150,
         Some("trunk") => 140,
         Some("primary") => 130,
