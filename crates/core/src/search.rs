@@ -15,7 +15,7 @@ use crate::admin::Admin;
 use crate::blocked::{Blocked, Cache, string, strings};
 use crate::geo::{self, P};
 use crate::grid::Grid;
-use crate::normalize::BEFORE;
+use crate::normalize::{self, BEFORE};
 use crate::pack::{Pack, Section};
 use crate::street::{STEP_M, Spot, Streets};
 use crate::varint::{Reader, invalid};
@@ -25,6 +25,8 @@ pub const SENT: [u8; 4] = *b"SENT";
 pub const STWN: [u8; 4] = *b"STWN";
 pub const SFST: [u8; 4] = *b"SFST";
 pub const SPST: [u8; 4] = *b"SPST";
+/// The [`order_key`] of each `SENT` block's first entry (0.8).
+pub const SKEY: [u8; 4] = *b"SKEY";
 /// `SENT` points are in units of 2^6 world units.
 pub const SHIFT: u32 = 6;
 /// Decoded entry blocks kept, in bytes.
@@ -92,6 +94,50 @@ impl Entry {
     }
 }
 
+/// The tokens of one of an entry's names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    pub tokens: Vec<String>,
+    /// The name they are of: 0 the entry's own, else 1 + the index of the alternative.
+    pub of: usize,
+}
+
+impl AsRef<[String]> for Name {
+    fn as_ref(&self) -> &[String] {
+        &self.tokens
+    }
+}
+
+/// The names an entry is found by, as their search tokens: its own, the alternatives in
+/// order, and the other names of the routes among a street's ([`normalize::route_names`]).
+/// `state` is the code of the state it is in. The postings hold all these tokens, and the
+/// query compares with them.
+pub fn entry_names(kind: Kind, name: &str, alts: &[String], state: Option<&str>) -> Vec<Name> {
+    if kind == Kind::Postcode {
+        let tokens = vec![normalize::postcode_token(name)];
+        return vec![Name { tokens, of: 0 }];
+    }
+    let given = || std::iter::once(name).chain(alts.iter().map(String::as_str));
+    let mut out: Vec<Name> = given()
+        .enumerate()
+        .map(|(of, n)| Name {
+            tokens: normalize::search_tokens(n),
+            of,
+        })
+        .collect();
+    if matches!(kind, Kind::Street | Kind::AddressStreet) {
+        for (of, n) in given().enumerate() {
+            for tokens in normalize::route_names(n, state, of > 0) {
+                let tokens = tokens.to_vec();
+                if !out.iter().any(|o| o.tokens == tokens) {
+                    out.push(Name { tokens, of });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A token's postings: entry IDs, ascending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Postings {
@@ -150,7 +196,8 @@ pub struct Index {
     towns: Vec<String>,
     fst: fst::Map<Vec<u8>>,
     entries: Cache<usize, Vec<Entry>>,
-    /// Per `SENT` block, the [`order_key`] of its first entry, filled as blocks are read.
+    /// Per `SENT` block, the [`order_key`] of its first entry: from `SKEY`, or filled as
+    /// blocks are read.
     first_keys: Vec<AtomicU64>,
 }
 
@@ -177,9 +224,21 @@ impl Index {
         fst.as_fst()
             .verify()
             .map_err(|_| invalid("SFST is damaged"))?;
-        let first_keys = (0..sent.blocks())
-            .map(|_| AtomicU64::new(UNKNOWN))
-            .collect();
+        // Without them (before 0.8), a search reads blocks only to learn their first key.
+        let mut keys = vec![UNKNOWN; sent.blocks()];
+        if let Some(&skey) = pack.section(SKEY) {
+            let raw = pack.read_section(&skey)?;
+            if raw.len() != 8 * keys.len() {
+                return Err(invalid("SKEY does not match SENT"));
+            }
+            for (k, b) in keys.iter_mut().zip(raw.as_chunks().0) {
+                *k = u64::from_le_bytes(*b);
+            }
+            if !keys.is_sorted() {
+                return Err(invalid("SKEY is out of order"));
+            }
+        }
+        let first_keys = keys.into_iter().map(AtomicU64::new).collect();
         Ok(Some(Self {
             pack,
             sent,
@@ -397,16 +456,36 @@ impl Index {
             return Err(invalid("postings list past the end of SPST"));
         }
         let take = n.min(limit as u64);
-        let read = bytes.min(take.saturating_mul(5)) as usize;
-        let deltas = self.pack.read(self.spst.offset + at, read)?;
-        let mut d = Reader::new(&deltas);
         let mut ids = Vec::with_capacity(take as usize);
-        let mut prev = 0u32;
-        for _ in 0..take {
-            prev = prev
-                .checked_add(d.varint()? as u32)
-                .ok_or_else(|| invalid("posting out of range"))?;
-            ids.push(prev);
+        let (mut prev, mut pos) = (0u32, 0u64);
+        // Of a list read in part, about as many bytes as its IDs take, then the rest.
+        while (ids.len() as u64) < take {
+            let left = take - ids.len() as u64;
+            let guess = u128::from(left) * u128::from(bytes) / u128::from(n);
+            let whole = take == n || guess < 4096;
+            let want = if whole {
+                left.saturating_mul(5)
+            } else {
+                guess as u64 + 16
+            };
+            let read = want.min(bytes - pos) as usize;
+            let deltas = self.pack.read(self.spst.offset + at + pos, read)?;
+            // A varint cut off at the end is read again with the next part.
+            let end = deltas
+                .iter()
+                .rposition(|b| b & 0x80 == 0)
+                .map_or(0, |i| i + 1);
+            if end == 0 {
+                return Err(invalid("postings list ends early"));
+            }
+            let mut d = Reader::new(&deltas[..end]);
+            while (ids.len() as u64) < take && !d.at_end() {
+                prev = prev
+                    .checked_add(d.varint()? as u32)
+                    .ok_or_else(|| invalid("posting out of range"))?;
+                ids.push(prev);
+            }
+            pos += d.i as u64;
         }
         Ok(Postings {
             ids,

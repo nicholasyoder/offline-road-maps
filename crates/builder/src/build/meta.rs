@@ -322,7 +322,6 @@ pub fn meta(
     settings.insert("street_tolerance_m".into(), street::SIMPLIFY_M.into());
     settings.insert("street_max_m".into(), street::STREET_MAX_M.into());
     settings.insert("grid_zoom".into(), omp_core::grid::ZOOM.into());
-    settings.insert("search_stop_min".into(), search::STOP_MIN.into());
     settings.insert(
         "search_block_kib".into(),
         (search::encode::BLOCK >> 10).into(),

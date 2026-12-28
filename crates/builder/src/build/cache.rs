@@ -18,9 +18,9 @@ use xxhash_rust::xxh3::xxh3_128;
 /// The admin areas as read ([`crate::admin::read::AdminData`]).
 pub const ADMIN: u32 = 2;
 /// The tile cut: the tile store, its entries, and what is collected for search.
-pub const TILES: u32 = 6;
+pub const TILES: u32 = 7;
 /// The OSM addresses and street ways, and their merge.
-pub const ADDRESSES: u32 = 6;
+pub const ADDRESSES: u32 = 7;
 /// The car routing graph; [`graph`] is its key's part.
 const GRAPH: u32 = 5;
 /// The contraction hierarchy of the graph; its key also holds the graph's version.

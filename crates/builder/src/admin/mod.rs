@@ -146,6 +146,18 @@ impl Admin {
         self.nearest_place_where(p, max_m, |pl| pl.class != PlaceClass::Hamlet)
     }
 
+    /// Per area, the code of the state or province it is in or is ("OH").
+    pub fn codes(&self) -> Vec<Option<&str>> {
+        (0..self.areas.len())
+            .map(|a| {
+                std::iter::successors(Some(a as u32), |&a| self.parents[a as usize])
+                    .map(|a| &self.areas[a as usize])
+                    .find(|a| a.level == 4 && a.iso.is_some())
+                    .and_then(|a| a.iso.as_deref().map(abbreviation))
+            })
+            .collect()
+    }
+
     /// The nearest place node within `max_m` whose name has this [`towns::key`].
     pub fn nearest_place_named(&self, p: P, key: &str, max_m: f64) -> Option<u32> {
         self.nearest_place_where(p, max_m, |pl| towns::key(&pl.name) == key)

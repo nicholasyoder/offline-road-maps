@@ -107,9 +107,9 @@ fn ordinal_street(first: &str, next: &str) -> bool {
     ordinal && typ
 }
 
-/// Route designators often written against their number.
+/// Route designators often written against their number, as the states' codes are too.
 const ROUTES: &[&str] = &[
-    "i", "us", "sr", "sh", "oh", "cr", "tr", "fm", "hwy", "rt", "rte",
+    "a", "i", "us", "sr", "sh", "sth", "cr", "cth", "tr", "fm", "rm", "hwy", "rt", "rte",
 ];
 
 /// The query with a space between a route's designator and its number ("I75", "US23"), the
@@ -123,7 +123,8 @@ pub fn split_routes(text: &str) -> Option<String> {
         let (name, number) = word.split_at(letters);
         if (1..=4).contains(&number.len())
             && number.bytes().all(|b| b.is_ascii_digit())
-            && ROUTES.iter().any(|r| r.eq_ignore_ascii_case(name))
+            && (ROUTES.iter().any(|r| r.eq_ignore_ascii_case(name))
+                || normalize::state_code(name).is_some())
         {
             split = true;
             out.push_str(name);
@@ -554,6 +555,8 @@ mod tests {
             Some("US 23, Columbus")
         );
         assert_eq!(split_routes("5 cr12 ").as_deref(), Some("5 cr 12 "));
+        assert_eq!(split_routes("PA28").as_deref(), Some("PA 28"));
+        assert_eq!(split_routes("A40").as_deref(), Some("A 40"));
         for q in ["I-75", "US 23", "K7L3N6", "N5678 Rd", "i", "Å23", ""] {
             assert_eq!(split_routes(q), None, "{q}");
         }

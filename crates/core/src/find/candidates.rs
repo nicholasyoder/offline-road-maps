@@ -11,7 +11,7 @@ use super::score::{match_name, place_radius_m};
 use super::{Locality, QTok, Reading, Run};
 use crate::fuzzy;
 use crate::geo;
-use crate::normalize::{generic_words, is_generic, search_tokens};
+use crate::normalize::{generic_words, search_tokens};
 use crate::query::Parsed;
 use crate::search::{Entry, Kind};
 
@@ -23,8 +23,9 @@ const RARE: usize = 30;
 pub(super) const MAX_LOCALITIES: usize = 6;
 /// How far beyond a town's area or place node its postal addresses are looked for.
 const POSTAL_REACH_M: f64 = 10_000.0;
-/// Postings longer than this are read only in part (most important first).
-const MAX_POSTINGS: usize = 400_000;
+/// How much longer a postings list is read when every word of a name is generic ("Avenue
+/// Road", "North Street"): there is no shorter list to look in.
+const GENERIC_ONLY: usize = 4;
 
 /// How much of the data a search level reads (phase2-plan.md 2.7b). Level 0 answers each
 /// keystroke; the deeper ones run while the user pauses, each a superset of the one before.
@@ -44,6 +45,9 @@ pub(super) struct Bounds {
     per_small_locality: usize,
     /// Candidates tried for a house number.
     pub(super) locate: usize,
+    /// IDs read from a token's postings, the most important first. Only the street types,
+    /// directions and articles of a continent have more than the first levels read.
+    postings: usize,
     /// Tokens a prefix expands to, and the IDs read from each.
     expansions: usize,
     expansion_ids: usize,
@@ -60,6 +64,7 @@ pub(super) const LEVELS: [Bounds; 4] = [
         wide_localities: 30,
         per_small_locality: 30,
         locate: 30,
+        postings: 400_000,
         expansions: 64,
         expansion_ids: 3_000,
         always: false,
@@ -70,6 +75,7 @@ pub(super) const LEVELS: [Bounds; 4] = [
         wide_localities: 30,
         per_small_locality: 30,
         locate: 30,
+        postings: 400_000,
         expansions: 64,
         expansion_ids: 3_000,
         always: true,
@@ -80,6 +86,7 @@ pub(super) const LEVELS: [Bounds; 4] = [
         wide_localities: 120,
         per_small_locality: 60,
         locate: 120,
+        postings: 1_600_000,
         expansions: 256,
         expansion_ids: 12_000,
         always: true,
@@ -90,6 +97,7 @@ pub(super) const LEVELS: [Bounds; 4] = [
         wide_localities: 480,
         per_small_locality: 120,
         locate: 480,
+        postings: usize::MAX,
         expansions: 1_024,
         expansion_ids: 48_000,
         always: true,
@@ -99,25 +107,48 @@ pub(super) const LEVELS: [Bounds; 4] = [
 /// The locality's tokens ([`tokens_key`]) and the state.
 pub(super) type LocalityKey = (String, Option<u32>);
 
-/// A token's postings and whether it was left out of them (a common generic token).
-type Posted = (Rc<Vec<u32>>, bool);
-
-/// Postings as read: the IDs, whether the token was left out of them, and whether they are
-/// the whole list.
-pub(super) struct Read {
+/// Postings as read, and whether they are all the entries holding the token. A list that is
+/// not whole may add candidates, and must never rule one out.
+#[derive(Clone)]
+pub(super) struct List {
     pub(super) ids: Rc<Vec<u32>>,
-    stopped: bool,
     whole: bool,
 }
 
-/// The entries a name's tokens give.
+/// Postings as cached.
+pub(super) struct Read {
+    list: List,
+    /// Reading more of it gives no more: it is whole, or the rest was left out of the pack (a
+    /// generic token in very many entries, before 0.8).
+    end: bool,
+}
+
+impl Read {
+    pub(super) fn len(&self) -> usize {
+        self.list.ids.len()
+    }
+}
+
+/// The entries a name's tokens give. Those of one set are in the next too.
 #[derive(Default)]
 pub(super) struct NameIds {
+    /// Those holding the generic tokens too ("Elm Court" of all the Elms), when there are so
+    /// many in `ids` that the most important of them may leave it out.
+    pub(super) exact: Vec<u32>,
     /// Those holding every telling token, as far as the lists read say.
     pub(super) ids: Vec<u32>,
-    /// When the word being typed may be one whose list was not read whole: those holding
-    /// the other tokens. They may match too.
+    /// When some lists are not whole: those holding the tokens whose lists are. They may
+    /// match too.
     pub(super) loose: Vec<u32>,
+}
+
+impl NameIds {
+    /// The sets to take candidates from.
+    pub(super) fn sets(&self) -> impl Iterator<Item = &Vec<u32>> {
+        [&self.exact, &self.ids, &self.loose]
+            .into_iter()
+            .filter(|l| !l.is_empty())
+    }
 }
 
 /// Localities as found: the entries read and the localities kept.
@@ -128,8 +159,11 @@ pub(super) struct Towns {
 }
 
 /// Sorted, deduplicated union.
-fn union(lists: Vec<Rc<Vec<u32>>>) -> Vec<u32> {
-    let mut v: Vec<u32> = lists.iter().flat_map(|l| l.iter().copied()).collect();
+fn union(lists: &[List]) -> Vec<u32> {
+    if let [one] = lists {
+        return one.ids.to_vec();
+    }
+    let mut v: Vec<u32> = lists.iter().flat_map(|l| l.ids.iter().copied()).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -189,88 +223,80 @@ fn own_area(e: &Entry) -> Option<u32> {
 }
 
 impl Run<'_> {
-    /// The postings of one token, read at most to `limit`, and whether it is a generic
-    /// token left out of postings; `None` if no entry holds it.
-    fn postings(&mut self, token: &str, limit: usize) -> io::Result<Option<Posted>> {
+    /// The postings of one token, read at most to `limit`; `None` if no entry holds it.
+    fn postings(&mut self, token: &str, limit: usize) -> io::Result<Option<List>> {
         let Some(offset) = self.s.index.tokens().get(token) else {
             return Ok(None);
         };
         // Postings are read most important first, so a shorter read is the start of a
         // longer one.
         if let Some(r) = self.postings.get(token)
-            && (r.whole || r.ids.len() >= limit)
+            && (r.end || r.list.ids.len() >= limit)
         {
-            let ids = if r.ids.len() <= limit {
-                r.ids.clone()
+            let list = if r.list.ids.len() <= limit {
+                r.list.clone()
             } else {
-                Rc::new(r.ids[..limit].to_vec())
+                List {
+                    ids: Rc::new(r.list.ids[..limit].to_vec()),
+                    whole: false,
+                }
             };
-            return Ok(Some((ids, r.stopped)));
+            return Ok(Some(list));
         }
         let p = self.s.index.postings_at(offset, limit)?;
-        let r = Read {
-            whole: p.ids.len() as u64 == p.stored,
+        let n = p.ids.len() as u64;
+        let list = List {
             ids: Rc::new(p.ids),
-            stopped: p.total > p.stored,
+            whole: n == p.total,
         };
-        let v = (r.ids.clone(), r.stopped);
+        let r = Read {
+            end: n == p.stored,
+            list: list.clone(),
+        };
         self.postings.insert(token.to_owned(), r);
-        Ok(Some(v))
+        Ok(Some(list))
     }
 
-    /// The entries that may match token `q`: its postings, its completions if it is being
-    /// typed, and the tokens near it when fuzzy. And whether that is all of them: not for a
-    /// generic token left out of postings, nor for a word being typed that may become one
-    /// ("Wilshire Bl"), whose list may leave out any candidate.
-    fn token_ids(&mut self, q: &QTok) -> io::Result<(Vec<u32>, bool)> {
-        let mut lists = Vec::new();
+    /// The entries that may match token `q`: its postings, those of the words it may stand
+    /// for, its completions if it is being typed, and the tokens near it when fuzzy. Whole
+    /// only if every list read is, and every completion was.
+    fn token_ids(&mut self, q: &QTok, limit: usize) -> io::Result<List> {
+        let mut lists: Vec<List> = Vec::new();
         let mut whole = true;
-        let exact = self.postings(&q.text, MAX_POSTINGS)?;
-        if let Some((ids, stopped)) = exact {
-            whole = !(stopped && is_generic(&q.text));
-            lists.push(ids);
-            if !whole && q.generic {
-                return Ok((union(lists), false));
-            }
+        lists.extend(self.postings(&q.text, limit)?);
+        for &g in &q.or {
+            lists.extend(self.postings(g, limit)?);
         }
         if let Some(p) = &q.prefix {
             let map = self.s.index.tokens();
             let mut stream = map.search(Str::new(p).starts_with()).into_stream();
             let mut found = Vec::new();
             while let Some((k, _)) = stream.next() {
-                found.push(String::from_utf8_lossy(k).into_owned());
                 if found.len() >= self.b.expansions {
+                    whole = false;
                     break;
                 }
+                found.push(String::from_utf8_lossy(k).into_owned());
             }
-            // Street types and directions are the likeliest completions, and their lists
-            // are long: one left out, or longer than is read here, may hold any candidate.
-            for g in generic_words().filter(|g| g.starts_with(p.as_str())) {
-                if let Some((ids, stopped)) = self.postings(g, self.b.expansion_ids)? {
-                    whole &= !stopped && ids.len() < self.b.expansion_ids;
-                    lists.push(ids);
-                }
-            }
-            for &g in &q.begins {
-                if let Some((ids, stopped)) = self.postings(g, self.b.expansion_ids)? {
-                    whole &= !stopped && ids.len() < self.b.expansion_ids;
-                    lists.push(ids);
-                }
-            }
+            // Street types and directions are the likeliest completions.
+            let generic = generic_words().filter(|g| g.starts_with(p.as_str()));
+            found.extend(generic.map(str::to_owned));
+            found.sort_unstable();
+            found.dedup();
             for t in found {
-                if let Some((ids, _)) = self.postings(&t, self.b.expansion_ids)? {
-                    lists.push(ids);
-                }
+                lists.extend(self.postings(&t, self.b.expansion_ids)?);
             }
         }
         if self.fuzzy || q.fuzzy || lists.is_empty() {
             for (t, _, _) in fuzzy::near_tokens(self.s.index.tokens(), &q.text, 24) {
-                if let Some((ids, _)) = self.postings(&t, MAX_POSTINGS / 4)? {
-                    lists.push(ids);
-                }
+                lists.extend(self.postings(&t, limit / 4)?);
             }
         }
-        Ok((union(lists), whole))
+        whole &= lists.iter().all(|l| l.whole);
+        Ok(List {
+            ids: Rc::new(union(&lists)),
+            whole,
+        })
     }
 
     /// The entries holding every telling token of `qs` (all of them if none is telling).
@@ -285,25 +311,24 @@ impl Run<'_> {
     }
 
     fn intersect_tokens(&mut self, qs: &[QTok]) -> io::Result<NameIds> {
-        // Per token, its entries and whether that is all of them.
-        let mut lists: Vec<(Vec<u32>, bool)> = Vec::new();
         let telling = qs.iter().any(|q| !q.generic);
-        for q in qs {
-            if telling && q.generic {
-                continue;
-            }
-            let (ids, whole) = self.token_ids(q)?;
-            // Every token generic and left out of postings except where it is all a name
-            // has ("Avenue Road"): those entries are posted.
-            lists.push((ids, whole || !telling));
+        let limit = if telling {
+            self.b.postings
+        } else {
+            self.b.postings.saturating_mul(GENERIC_ONLY)
+        };
+        let mut lists: Vec<List> = Vec::new();
+        for q in qs.iter().filter(|q| !telling || !q.generic) {
+            lists.push(self.token_ids(q, limit)?);
         }
-        lists.sort_by_key(|(ids, whole)| (!whole, ids.len()));
-        let n_whole = lists.iter().filter(|l| l.1).count();
+        lists.sort_by_key(|l| (!l.whole, l.ids.len()));
+        let n_whole = lists.iter().filter(|l| l.whole).count();
         let mut out = NameIds::default();
-        let mut it = lists.into_iter().map(|l| l.0).enumerate();
-        let Some((_, mut acc)) = it.next() else {
+        let mut it = lists.into_iter().map(|l| l.ids).enumerate();
+        let Some((_, first)) = it.next() else {
             return Ok(out);
         };
+        let mut acc = Rc::unwrap_or_clone(first);
         for (i, l) in it {
             if i == n_whole {
                 out.loose = acc.clone();
@@ -314,7 +339,33 @@ impl Run<'_> {
             }
         }
         out.ids = acc;
+        // Only so many are looked at of a region: the generic words choose among them.
+        if telling && out.ids.len() > self.b.per_region {
+            let mut exact = None;
+            for q in qs.iter().filter(|q| q.generic) {
+                let generic = self.generic_ids(q, limit)?;
+                let of = exact.as_ref().unwrap_or(&out.ids);
+                exact = Some(intersect(of, &generic));
+            }
+            out.exact = exact.unwrap_or_default();
+        }
         Ok(out)
+    }
+
+    /// The entries holding the generic token `q`, or a word it may stand for.
+    fn generic_ids(&mut self, q: &QTok, limit: usize) -> io::Result<Rc<Vec<u32>>> {
+        let mut lists: Vec<List> = Vec::new();
+        for t in std::iter::once(q.text.as_str()).chain(q.or.iter().copied()) {
+            lists.extend(self.postings(t, limit)?);
+        }
+        Ok(match lists.pop() {
+            Some(l) if lists.is_empty() => l.ids,
+            Some(l) => {
+                lists.push(l);
+                Rc::new(union(&lists))
+            }
+            None => Rc::default(),
+        })
     }
 
     /// Whether any word of the query is a rare token.
@@ -336,8 +387,8 @@ impl Run<'_> {
             return Ok(false);
         }
         Ok(self
-            .postings(token, MAX_POSTINGS)?
-            .is_none_or(|(ids, _)| ids.len() < RARE))
+            .postings(token, RARE)?
+            .is_none_or(|l| l.ids.len() < RARE))
     }
 
     pub(super) fn chain(&self, e: &Entry) -> Vec<u32> {
@@ -464,10 +515,10 @@ impl Run<'_> {
 
     pub(super) fn postcode_locality(&mut self, code: &str) -> io::Result<Option<Locality>> {
         let token = crate::normalize::postcode_token(code);
-        let Some((ids, _)) = self.postings(&token, 16)? else {
+        let Some(list) = self.postings(&token, 16)? else {
             return Ok(None);
         };
-        for &id in ids.iter() {
+        for &id in list.ids.iter() {
             let e = self.entry(id)?;
             if e.kind == Kind::Postcode {
                 let r = (e.reference as f64).max(1_000.0) + 2_000.0;
@@ -545,9 +596,10 @@ mod tests {
     fn sets_and_intervals() {
         assert_eq!(intersect(&[1, 3, 5, 7], &[3, 4, 5]), [3, 5]);
         assert_eq!(within(&[1, 3, 5, 7, 9], &[(2, 6), (9, 10)]), [3, 5, 9]);
-        assert_eq!(
-            union(vec![Rc::new(vec![1, 4]), Rc::new(vec![2, 4])]),
-            [1, 2, 4]
-        );
+        let list = |ids: &[u32]| List {
+            ids: Rc::new(ids.to_vec()),
+            whole: true,
+        };
+        assert_eq!(union(&[list(&[1, 4]), list(&[2, 4])]), [1, 2, 4]);
     }
 }

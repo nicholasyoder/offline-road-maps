@@ -26,13 +26,14 @@ pub fn tokens(text: &str) -> Vec<String> {
 #[rustfmt::skip]
 const ABBREVIATIONS: &[(&str, &str)] = &[
     ("aly", "alley"), ("anx", "annex"), ("arc", "arcade"), ("av", "avenue"), ("ave", "avenue"),
-    ("avn", "avenue"), ("bch", "beach"), ("bd", "boulevard"), ("blf", "bluff"),
+    ("avn", "avenue"), ("avenida", "avenue"), ("bch", "beach"), ("bd", "boulevard"), ("blf", "bluff"),
     ("blvd", "boulevard"), ("boul", "boulevard"), ("br", "branch"), ("brg", "bridge"),
-    ("brk", "brook"), ("byp", "bypass"), ("byps", "bypass"), ("carref", "carrefour"),
+    ("brk", "brook"), ("byp", "bypass"), ("byps", "bypass"), ("calz", "calzada"),
+    ("carr", "carretera"), ("carref", "carrefour"),
     ("ch", "chemin"), ("cir", "circle"), ("cl", "close"), ("cmn", "common"), ("cor", "corner"),
     ("cres", "crescent"), ("crois", "croissant"), ("crk", "creek"), ("crse", "course"),
     ("crst", "crest"), ("crt", "court"), ("cswy", "causeway"), ("ct", "court"),
-    ("ctr", "center"), ("centre", "center"), ("cv", "cove"), ("cyn", "canyon"), ("dl", "dale"),
+    ("ctr", "center"), ("centre", "center"), ("cty", "county"), ("cv", "cove"), ("cyn", "canyon"), ("dl", "dale"),
     ("drv", "drive"), ("expwy", "expressway"), ("expy", "expressway"), ("exwy", "expressway"), ("ext", "extension"), ("fld", "field"),
     ("flds", "fields"), ("fls", "falls"), ("frst", "forest"), ("ft", "fort"),
     ("fwy", "freeway"), ("gdns", "gardens"), ("gln", "glen"), ("grn", "green"),
@@ -64,6 +65,8 @@ const TYPES: &[&str] = &[
     "pike", "place", "plaza", "private", "promenade", "rang", "road", "route", "rue", "ruelle",
     "run",
     "sentier", "square", "street", "terrace", "terrasse", "trail", "turnpike", "way",
+    // Spanish; "camino" is a name's own word in California.
+    "calle", "callejon", "calzada", "carretera", "cerrada", "privada",
 ];
 
 /// Directional abbreviations, only expanded as the first or last word (`o` is French
@@ -104,16 +107,18 @@ const TENS: &[(&str, u32)] = &[
 ];
 
 /// Route designators: the words before a route number, and the short form they become, so
-/// "State Rte 161", "SR 161" and "OH 161" give the same key. Matched against the whole
-/// name after abbreviations are expanded.
+/// "State Rte 161" and "SR 161" give the same key. Matched against the whole name after
+/// abbreviations are expanded. A state's own name or code before the number ("OH 161",
+/// "Delaware Route 1") is [`state_route`]'s.
 #[rustfmt::skip]
 const DESIGNATORS: &[(&[&str], &str)] = &[
     (&["state", "route"], "sr"), (&["state", "highway"], "sr"), (&["state"], "sr"),
-    (&["sr"], "sr"), (&["sh"], "sr"), (&["oh"], "sr"), (&["ohio"], "sr"),
+    (&["sr"], "sr"), (&["sh"], "sr"), (&["sth"], "sr"), (&["state", "trunk", "highway"], "sr"),
     (&["us"], "us"), (&["us", "route"], "us"), (&["us", "highway"], "us"),
     (&["united", "states", "highway"], "us"), (&["united", "states", "route"], "us"),
     (&["county", "road"], "cr"), (&["county", "route"], "cr"), (&["county", "highway"], "cr"),
-    (&["county"], "cr"), (&["cr"], "cr"), (&["co", "road"], "cr"), (&["co", "route"], "cr"),
+    (&["county"], "cr"), (&["cr"], "cr"), (&["cth"], "cr"),
+    (&["county", "trunk", "highway"], "cr"), (&["co", "road"], "cr"), (&["co", "route"], "cr"),
     (&["co", "highway"], "cr"), (&["co"], "cr"),
     (&["township", "road"], "tr"), (&["township", "highway"], "tr"), (&["township"], "tr"),
     (&["twp", "road"], "tr"), (&["twp", "highway"], "tr"), (&["twp"], "tr"), (&["tr"], "tr"),
@@ -121,8 +126,43 @@ const DESIGNATORS: &[(&[&str], &str)] = &[
     (&["interstate"], "i"), (&["interstate", "highway"], "i"), (&["i"], "i"),
     (&["highway"], "highway"), (&["kings", "highway"], "highway"),
     (&["king", "s", "highway"], "highway"), (&["provincial", "highway"], "highway"),
-    (&["route"], "route"),
+    (&["route"], "route"), (&["a"], "autoroute"),
+    (&["farm", "to", "market", "road"], "fm"), (&["fm", "road"], "fm"),
+    (&["ranch", "to", "market", "road"], "rm"), (&["rm", "road"], "rm"),
 ];
+
+/// The states and provinces, by code, with their names as in [`tokens`], for the names of
+/// their routes.
+#[rustfmt::skip]
+const STATES: &[(&str, &str)] = &[
+    ("al", "alabama"), ("ak", "alaska"), ("az", "arizona"), ("ar", "arkansas"),
+    ("ca", "california"), ("co", "colorado"), ("ct", "connecticut"), ("de", "delaware"),
+    ("fl", "florida"), ("ga", "georgia"), ("hi", "hawaii"), ("id", "idaho"),
+    ("il", "illinois"), ("in", "indiana"), ("ia", "iowa"), ("ks", "kansas"),
+    ("ky", "kentucky"), ("la", "louisiana"), ("me", "maine"), ("md", "maryland"),
+    ("ma", "massachusetts"), ("mi", "michigan"), ("mn", "minnesota"), ("ms", "mississippi"),
+    ("mo", "missouri"), ("mt", "montana"), ("ne", "nebraska"), ("nv", "nevada"),
+    ("nh", "new hampshire"), ("nj", "new jersey"), ("nm", "new mexico"), ("ny", "new york"),
+    ("nc", "north carolina"), ("nd", "north dakota"), ("oh", "ohio"), ("ok", "oklahoma"),
+    ("or", "oregon"), ("pa", "pennsylvania"), ("pr", "puerto rico"), ("ri", "rhode island"),
+    ("sc", "south carolina"), ("sd", "south dakota"), ("tn", "tennessee"), ("tx", "texas"),
+    ("ut", "utah"), ("vt", "vermont"), ("va", "virginia"), ("wa", "washington"),
+    ("wv", "west virginia"), ("wi", "wisconsin"), ("wy", "wyoming"),
+    ("ab", "alberta"), ("bc", "british columbia"), ("mb", "manitoba"),
+    ("nb", "new brunswick"), ("nl", "newfoundland and labrador"), ("ns", "nova scotia"),
+    ("nt", "northwest territories"), ("nu", "nunavut"), ("on", "ontario"),
+    ("pe", "prince edward island"), ("qc", "quebec"), ("sk", "saskatchewan"), ("yt", "yukon"),
+];
+
+/// The code of a state or province, if `word` is one in either case: "PA", "qc".
+pub fn state_code(word: &str) -> Option<&'static str> {
+    let mut codes = STATES.iter().map(|(c, _)| *c);
+    codes.find(|c| c.eq_ignore_ascii_case(word))
+}
+
+/// Codes that are something else before a number too: "Co 12" is a county road, "Ct 5" a
+/// court. [`route_names`] reads them where the state is known.
+const UNCLEAR_CODES: &[&str] = &["co", "ct", "mt", "ne", "nb", "pr"];
 
 /// Words written both joined and apart ("Middle Sideroad", "Middle Side Road").
 const COMPOUNDS: &[(&str, [&str; 2])] = &[
@@ -251,10 +291,75 @@ fn designator(t: Vec<String>) -> Vec<String> {
     }
 }
 
+/// "161", "1a": what follows a route's designator.
+fn is_route_number(w: &str) -> bool {
+    let digits = w.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &w[digits..];
+    (1..=4).contains(&digits)
+        && (rest.is_empty() || rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// The code of the state or province whose route the words `t` name, with where the number
+/// is, if they are one: its name or code, perhaps "state route" or "highway", the number, and
+/// perhaps a direction ("Delaware Route 1", "PA 28 N", "New York State Route 17").
+fn state_route(t: &[String]) -> Option<(&'static str, usize)> {
+    let number = t.iter().position(|w| is_route_number(w))?;
+    let is_dir = |w: &String| {
+        lookup(DIRECTION_ABBREVIATIONS, w).is_some() || lookup(DIRECTIONS, w).is_some()
+    };
+    if t.len() > number + 2 || t.get(number + 1).is_some_and(|w| !is_dir(w)) {
+        return None;
+    }
+    let mut words = &t[..number];
+    let route = words
+        .last()
+        .is_some_and(|w| ROUTE_WORDS.contains(&w.as_str()));
+    if route || words.last().is_some_and(|w| w == "sr") {
+        words = &words[..words.len() - 1];
+    }
+    if words.len() > 1 && route && matches!(words[words.len() - 1].as_str(), "state" | "provincial")
+    {
+        words = &words[..words.len() - 1];
+    }
+    let (code, _) = STATES.iter().find(|(code, name)| {
+        let is_code = words.len() == 1 && words[0] == *code;
+        is_code && (route || !UNCLEAR_CODES.contains(code))
+            || name.split(' ').eq(words.iter().map(String::as_str))
+    })?;
+    Some((code, number))
+}
+
+/// The letter of a county road named by letters ("County Road E", "CTH OK"), as Wisconsin
+/// has them: not a direction there.
+fn lettered_county_road(t: &[String]) -> Option<&str> {
+    let (last, words) = t.split_last()?;
+    let words: Vec<&str> = words
+        .iter()
+        .map(|w| lookup(ABBREVIATIONS, w).unwrap_or(w))
+        .collect();
+    let county = DESIGNATORS
+        .iter()
+        .any(|(d, short)| *short == "cr" && d[0] != "co" && *d == words);
+    let letters = last.len() <= 3
+        && last.bytes().all(|b| b.is_ascii_lowercase())
+        && !matches!(
+            last.as_str(),
+            "ne" | "nw" | "se" | "sw" | "nb" | "sb" | "eb" | "wb"
+        )
+        && lookup(ABBREVIATIONS, last).is_none();
+    (county && letters).then_some(last)
+}
+
 /// The matching key of a street name: its canonical words in order, route designators
-/// shortened ("State Route 161" → "sr 161"), and directions moved to the end and sorted,
-/// so "N High St" and "High Street North" agree.
+/// shortened ("State Route 161", "OH 161" → "sr 161"), and directions moved to the end and
+/// sorted, so "N High St" and "High Street North" agree.
 pub fn street_key(name: &str) -> String {
+    let raw = tokens(name);
+    if let Some(letter) = lettered_county_road(&raw) {
+        return format!("cr {letter}");
+    }
+    let rewritten = state_route(&raw).map(|(_, n)| format!("sr {}", raw[n..].join(" ")));
+    let name = rewritten.as_deref().unwrap_or(name);
     let (dirs, words): (Vec<String>, Vec<String>) = street_tokens(name)
         .into_iter()
         .partition(|w| is_direction(w));
@@ -267,7 +372,7 @@ pub fn street_key(name: &str) -> String {
 
 /// The search tokens of a name, as both the index and the query use them: the words of its
 /// [`street_key`] (abbreviations expanded, route designators shortened, ordinals as
-/// numbers), each once. Applied to every kind of name, so "Mt Vernon" meets "Mount Vernon"
+/// numbers), each once, and the state's code if it gives one ("PA 28": "sr", "28", "pa"). Applied to every kind of name, so "Mt Vernon" meets "Mount Vernon"
 /// and "St. Louis" meets "Saint Louis". An apostrophe after one letter (or "qu") splits the
 /// word, as in French elision ("l'Église" gives "l", "eglise"); any other joins it, so
 /// "Tim's" gives "tims" rather than "tim" and "s".
@@ -278,6 +383,65 @@ pub fn search_tokens(name: &str) -> Vec<String> {
         if !out.iter().any(|o| o == w) {
             out.push(w.to_owned());
         }
+    }
+    if let Some((code, _)) = state_route(&tokens(&text)) {
+        out.push(code.to_owned());
+    }
+    out
+}
+
+/// The word every numbered route is posted under, so that "Route 1", "Highway 1" and
+/// "Autoroute 1" find it whatever its designator.
+pub const ANY_ROUTE: &str = "route";
+
+/// Words for a route that say nothing of which kind it is.
+pub fn is_any_route(token: &str) -> bool {
+    matches!(token, "route" | "highway" | "autoroute")
+}
+
+/// Other names the street `name` is found by if it is a numbered route: [`ANY_ROUTE`] and
+/// its number, and for a state's or province's own, "sr" and the state's code too. `state`:
+/// the code of the one it is in ("OH"), which decides what "CO 12" is, and makes a province's
+/// highways its own. `bare`: the name is a reference, which may be the number alone, as in
+/// Quebec and Ontario.
+pub fn route_names(name: &str, state: Option<&str>, bare: bool) -> Vec<[String; 2]> {
+    let state = state.map(str::to_ascii_lowercase);
+    let raw = tokens(name);
+    let first = |t: &[String]| t.first().map(String::as_str).unwrap_or_default().to_owned();
+    let (kind, number) = match &raw[..] {
+        [n] if bare && is_route_number(n) => (ANY_ROUTE.to_owned(), n.clone()),
+        [code, n] if state.as_ref() == Some(code) && is_route_number(n) => {
+            ("sr".to_owned(), n.clone())
+        }
+        _ => {
+            let key = street_key(name);
+            let words: Vec<String> = key
+                .split(' ')
+                .filter(|w| !is_direction(w))
+                .map(str::to_owned)
+                .collect();
+            let kind = first(&words);
+            let known = is_any_route(&kind) || DESIGNATORS.iter().any(|(_, d)| *d == kind);
+            if words.len() != 2 || !known || !is_route_number(&words[1]) {
+                return Vec::new();
+            }
+            (kind, words[1].clone())
+        }
+    };
+    let mut out = Vec::new();
+    let mut add = |kind: &str| out.push([kind.to_owned(), number.clone()]);
+    if kind != ANY_ROUTE || raw.len() == 1 {
+        add(ANY_ROUTE);
+    }
+    let province = |s: &str| {
+        let i = STATES.iter().position(|(c, _)| *c == s);
+        i >= STATES.iter().position(|(c, _)| *c == "ab")
+    };
+    if let Some(s) = state
+        && (kind == "sr" || is_any_route(&kind) && province(&s))
+    {
+        add("sr");
+        add(&s);
     }
     out
 }
@@ -580,6 +744,22 @@ mod tests {
         same("High St N", "N High Street");
         same("STATE RTE 247", "State Route 247");
         same("SR 161", "OH 161");
+        same("SR 1", "Delaware Route 1");
+        same("PA 28 N", "State Route 28 North");
+        same("New York State Route 17", "NY-17");
+        same("ON 401", "SR 401");
+        same("STH 33", "State Highway 33");
+        same("CTH E", "County Road E");
+        same("CTY HWY OK", "County Highway OK");
+        same("CTH 5", "County Road 5");
+        same("FM 1960", "Farm-to-Market Road 1960");
+        same("A-40", "Autoroute 40");
+        same("Av. Juárez", "Avenida Juárez");
+        assert_eq!(street_key("Co 12"), "cr 12");
+        assert_eq!(street_key("Ct 5"), "court 5");
+        assert_eq!(street_key("Ohio Street"), "ohio street");
+        assert_eq!(street_key("Washington 5th"), "washington 5");
+        assert_eq!(street_key("Road E"), "road east");
         same("US Hwy 23", "US 23");
         same("Co Rd 12", "County Road 12");
         same("Twenty-First Street", "21st St");
@@ -640,7 +820,9 @@ mod tests {
         };
         same("Mt Vernon", "Mount Vernon");
         same("St. Louis", "Saint Louis");
-        same("State Route 161", "OH 161");
+        same("Ohio Route 161", "OH 161");
+        assert_eq!(search_tokens("State Route 161"), ["sr", "161"]);
+        assert_eq!(search_tokens("PA 28"), ["sr", "28", "pa"]);
         same("N High St", "High Street North");
         same("Montréal", "Montreal");
         assert_eq!(search_tokens("Main Main St"), ["main", "street"]);
@@ -655,6 +837,29 @@ mod tests {
         assert_eq!(typed_token("'"), None);
         assert!(is_generic("street") && is_generic("north") && is_generic("de"));
         assert!(!is_generic("main"));
+    }
+
+    #[test]
+    fn other_names_of_routes() {
+        let names = |n: &str, state: &str, bare: bool| -> String {
+            let v = route_names(n, Some(state), bare);
+            v.iter().map(|r| r.join(" ")).collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(names("DE 1", "DE", true), "route 1, sr 1, de 1");
+        assert_eq!(
+            names("State Route 161", "OH", false),
+            "route 161, sr 161, oh 161"
+        );
+        assert_eq!(names("CO 12", "CO", true), "route 12, sr 12, co 12");
+        assert_eq!(names("CO 12", "OH", true), "route 12");
+        assert_eq!(names("US 23", "OH", true), "route 23");
+        assert_eq!(names("I 75", "OH", true), "route 75");
+        assert_eq!(names("40", "QC", true), "route 40, sr 40, qc 40");
+        assert_eq!(names("40", "QC", false), "");
+        assert_eq!(names("Highway 7", "ON", false), "route 7, sr 7, on 7");
+        assert_eq!(names("Highway 7", "OH", false), "route 7");
+        assert_eq!(names("Main Street", "OH", false), "");
+        assert_eq!(names("Avenue 5", "OH", false), "");
     }
 
     #[test]

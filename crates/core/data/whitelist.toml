@@ -34,7 +34,7 @@
 # relations a way belongs to, else its `ref`; see omp-core's `routes` module) and `area`
 # (labels: log2 of the area in square pixels at z14, rounded down).
 
-version = 3
+version = 4
 
 [[layer]]
 name = "roads"
@@ -195,6 +195,10 @@ classes = [
   { name = "hospital", tags = { amenity = "hospital" }, minzoom = 11 },
   { name = "airport", tags = { aeroway = "aerodrome" }, minzoom = 9 },
   { name = "campground", tags = { tourism = ["camp_site", "caravan_site"] }, minzoom = 12 },
+  { name = "theme_park", tags = { tourism = "theme_park" }, minzoom = 11 },
+  { name = "zoo", tags = { tourism = ["zoo", "aquarium"] }, minzoom = 12 },
+  { name = "stadium", tags = { leisure = "stadium" }, minzoom = 13 },
+  { name = "museum", tags = { tourism = "museum" }, minzoom = 13 },
   { name = "attraction", tags = { tourism = "attraction" }, minzoom = 12 },
   { name = "parking", tags = { amenity = "parking" }, minzoom = 14 },
 ]

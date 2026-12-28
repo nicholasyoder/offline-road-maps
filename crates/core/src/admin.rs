@@ -173,6 +173,18 @@ impl Admin {
         out
     }
 
+    /// The code of the state or province area `id` is in or is ("OH"), if it has one.
+    pub fn state_code(&self, id: u32) -> Option<&str> {
+        if id as usize >= self.areas.len() {
+            return None;
+        }
+        self.parents(id)
+            .into_iter()
+            .map(|a| &self.areas[a as usize])
+            .find(|a| a.level == 4 && !a.abbr.is_empty())
+            .map(|a| a.abbr.as_str())
+    }
+
     /// The polygon of area `id`.
     pub fn polygon(&self, id: u32) -> io::Result<Polygon> {
         self.with_polygon(id, Polygon::clone)

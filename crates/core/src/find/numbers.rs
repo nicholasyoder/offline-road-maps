@@ -8,7 +8,7 @@ use super::score::in_code;
 use super::{Hit, HitKind, Locality, Run, Scored};
 use crate::addr::Loose;
 use crate::geo::P;
-use crate::normalize::{loose_key, split_suffix, street_key, tokens};
+use crate::normalize::{NumberKind, loose_key, split_suffix, street_key, tokens};
 use crate::query::Number;
 use crate::search::{self, Found, Kind};
 
@@ -102,7 +102,19 @@ impl Run<'_> {
                         Found::Point(a) => (a.suffix != n.suffix, l.approx, !a.osm),
                         Found::Range(_) => (true, true, true),
                     });
+                    // A point beside the street that has the grid's letter, before one on it
+                    // that leaves it out.
+                    let exact = located.first().is_some_and(
+                        |l| matches!(&l.found, Found::Point(a) if a.suffix == n.suffix),
+                    );
+                    let beside = if n.kind == NumberKind::Grid && !exact {
+                        loose(self, self.radius_m(e, &c.chain)? + 300.0)?
+                            .filter(|l| l.2 == n.suffix)
+                    } else {
+                        None
+                    };
                     match located.into_iter().next() {
+                        _ if beside.is_some() => beside,
                         Some(l) => Some(match l.found {
                             Found::Point(a) => {
                                 (l.p, l.approx, a.suffix, a.postcode, a.units, false)

@@ -1,6 +1,6 @@
 # Pack format
 
-*Version 0.8 (draft), 2026-12-28. Written in phase 0 step 0.6 from the measurements in [phase0-plan.md](dev/phase0-plan.md) and [size-table.md](dev/size-table.md). 0.2 (phase 1 step 1.5b): a tile that is not stored is drawn from its nearest stored ancestor, and tiles that one polygon covers (open ocean, mostly) are left out. 0.3 (phase 1 step 1.5c): tile frames have no magic number and no checksum, and a layer may stop at a `maxzoom` (land cover and water areas at z13), above which it is drawn from the tile at that zoom. 0.4 (phase 2 step 2.5): the search, address, admin and street sections are specified, with their readers in `omp-core`; `SGRD` (the spatial grid) is new, and `SAPL` takes the block layout the other sections share. 0.5 (phase 3 step 3.3): the routing sections are specified, and a blocked section may be spanning. 0.6 (phase 4 step 4.5): the time zones (`TZON`). 0.7 (phase 5 step 5.12): `RCHE`'s blocks are zstd frames, and every blocked section has a dictionary field in its header (empty, or a zstd dictionary for `RCHE`, `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG`); 0.6 and older packs keep the old header and a raw `RCHE`, which the reader still opens. 0.8 (phase 8): a suffix may hold what is written before the house number.*
+*Version 0.8 (draft), 2026-12-28. Written in phase 0 step 0.6 from the measurements in [phase0-plan.md](dev/phase0-plan.md) and [size-table.md](dev/size-table.md). 0.2 (phase 1 step 1.5b): a tile that is not stored is drawn from its nearest stored ancestor, and tiles that one polygon covers (open ocean, mostly) are left out. 0.3 (phase 1 step 1.5c): tile frames have no magic number and no checksum, and a layer may stop at a `maxzoom` (land cover and water areas at z13), above which it is drawn from the tile at that zoom. 0.4 (phase 2 step 2.5): the search, address, admin and street sections are specified, with their readers in `omp-core`; `SGRD` (the spatial grid) is new, and `SAPL` takes the block layout the other sections share. 0.5 (phase 3 step 3.3): the routing sections are specified, and a blocked section may be spanning. 0.6 (phase 4 step 4.5): the time zones (`TZON`). 0.7 (phase 5 step 5.12): `RCHE`'s blocks are zstd frames, and every blocked section has a dictionary field in its header (empty, or a zstd dictionary for `RCHE`, `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG`); 0.6 and older packs keep the old header and a raw `RCHE`, which the reader still opens. 0.8 (phase 8): a suffix may hold what is written before the house number; `SKEY` is new; numbered routes have more tokens; and every token's postings are listed in full.*
 
 A **pack** holds everything the app needs for one region: map tiles, addresses, and later routing and search data. It is built by `omp-builder` and read by `omp-app`, usually from a USB flash drive. This document is the contract between the two.
 
@@ -16,7 +16,7 @@ Status of each part:
 | Time zones (`TZON`) | **Specified** (0.6, phase 4 step 4.5). Reader and encoder in `omp-core::tz`. |
 | Admin areas (`SADM`, `SAPL`) | **Specified** (0.4, phase 2 step 2.1). Reader in `omp-core::admin`. |
 | Streets (`SSTR`, `SGEO`) and the spatial grid (`SGRD`) | **Specified** (0.4, phase 2 steps 2.2 and 2.5). Readers in `omp-core::street` and `omp-core::grid`. |
-| Search (`SENT`, `STWN`, `SFST`, `SPST`) | **Specified** (0.4, phase 2 step 2.3). Reader in `omp-core::search`, whose `Search` opens all of the above together. Round-trip tests against a test writer in `omp-core` (`search_tests.rs`) and against the builder's encoders. |
+| Search (`SENT`, `SKEY`, `STWN`, `SFST`, `SPST`) | **Specified** (0.4, phase 2 step 2.3). Reader in `omp-core::search`, whose `Search` opens all of the above together. Round-trip tests against a test writer in `omp-core` (`search_tests.rs`) and against the builder's encoders. |
 | Label data in tiles (`labels` layer, `routes` prop) | **Specified** (phase 1 step 1.3, whitelist v2). |
 | Style (`STYL`) | **Not used:** the style lives in the app (phase 1 decision 8). |
 
@@ -499,9 +499,9 @@ Admin areas are not in the grid: their bounding boxes in `SADM` find the candida
 
 ## Search
 
-The search index (phase 2 step 2.3). Four sections: the entries (`SENT`), the towns shown with them (`STWN`), an `fst` from token to postings (`SFST`) and the postings (`SPST`). The app holds `SFST`, `STWN` and the block indexes in RAM and reads entries and postings with positioned reads (phase 2 decision 1). Sizes are in the [size table](dev/size-table.md#phase-2-step-23-search).
+The search index (phase 2 step 2.3). Five sections: the entries (`SENT`), their blocks' first keys (`SKEY`), the towns shown with them (`STWN`), an `fst` from token to postings (`SFST`) and the postings (`SPST`). The app holds `SFST`, `STWN` and the block indexes in RAM and reads entries and postings with positioned reads (phase 2 decision 1). Sizes are in the [size table](dev/size-table.md#phase-2-step-23-search).
 
-**Tokens.** A name's tokens are `omp_core::normalize::search_tokens`: case and accents folded, abbreviations expanded ("St" → "street" or "saint" by position, "Mt" → "mount", "N" → "north"), French directions in English, ordinals as numbers ("21st" → "21"), route designators shortened ("State Route 161" and "OH 161" → "sr 161"), possessives joined ("Tim's" → "tims") and French elisions split ("l'Église" → "l eglise"). Each entry is posted under the tokens of its name and of each alternative name. A postcode has one token, its display form folded without the space ("K7L 3N6" → `k7l3n6`). The query side uses the same functions.
+**Tokens.** A name's tokens are `omp_core::normalize::search_tokens`: case and accents folded, abbreviations expanded ("St" → "street" or "saint" by position, "Mt" → "mount", "N" → "north"), French directions in English, ordinals as numbers ("21st" → "21"), route designators shortened ("State Route 161" → "sr 161"; "OH 161" → "sr 161 oh"; a county road's letter stays one, "CTH E" → "cr e"), possessives joined ("Tim's" → "tims") and French elisions split ("l'Église" → "l eglise"). Each entry is posted under the tokens of its name and of each alternative name. A numbered route among a street's names is posted under more (0.8, `omp_core::normalize::route_names`): `route`, whatever its designator, so "Route 1" finds it; and for a state's or province's own, `sr` and the state's code. The state is that of the entry's admin area: it makes "CO 12" Colorado's route 12 there and a county road elsewhere, and a province's "Highway 7" or bare "40" its own. `omp_core::search::entry_names` gives all of an entry's names as tokens, for the builder and the query alike. A postcode has one token, its display form folded without the space ("K7L 3N6" → `k7l3n6`). The query side uses the same functions.
 
 ### `SENT`: entries (contiguous)
 
@@ -533,7 +533,11 @@ entry   = (class << 3 | kind):varint  importance:u8  name:str  dx:zvarint  dy:zv
 - `dx`, `dy`: the entry's point in units of 2⁶ world units, as deltas from a cursor that starts at (0, 0) in each block: a street's middle (half its length along its parts), a place or POI node (an area POI's centroid), a label's polylabel point, an admin area's label point, a postcode's or an address-only street's median address (one entry per street key and deepest admin area).
 - `admin`: the admin ID + 1 of the deepest area holding the point, or 0; for an admin area or a place that stands for one, that area's parent. Its parents give the rest of the chain.
 - `town`: the index + 1 into `STWN` of the town shown with the entry (decision 4), or 0. A street's is its `SSTR` town; an address-only street's is the postal town most of its addresses give; POIs, places smaller than a village, postcodes and address-only streets without one take theirs from the decision 4 fallbacks; admin areas, larger places and labels have none.
-- `alt`: searchable names that are not shown, sorted: `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` (decision 6), `brand` for POIs, a street's `SSTR` alternate names and refs. Names whose tokens are the name's are left out.
+- `alt`: searchable names that are not shown, sorted: `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` (decision 6), `brand` and `iata` for POIs, a street's `SSTR` alternate names and refs. Names whose tokens are the name's are left out.
+
+### `SKEY`: first keys (contiguous)
+
+From 0.8: a `u64` per `SENT` block, in order, that says where its first entry is in the order of the IDs: `(15 - (importance >> 4)) << 52 | morton >> 12`, with the Morton code (x bits even) of the stored point. The binary searches above then need no block; without this section the reader learns the keys by reading blocks. Optional.
 
 ### `STWN`: towns (contiguous)
 
@@ -541,7 +545,7 @@ One zstd frame: `count:varint  town:str*`, sorted by bytes.
 
 ### `SFST`: token index (contiguous)
 
-An [`fst`](https://docs.rs/fst) map (the crate's own byte format, version 3) from each token to the offset of its postings list in `SPST`. Every token of every entry is in it, including those left out of postings below, so prefix search can complete them.
+An [`fst`](https://docs.rs/fst) map (the crate's own byte format, version 3) from each token to the offset of its postings list in `SPST`. Every token of every entry is in it.
 
 ### `SPST`: postings (contiguous)
 
@@ -550,7 +554,7 @@ list = n:varint  total:varint  bytes:varint  id_delta:varint*      ; n deltas in
 ```
 
 - The entry IDs holding the token, ascending (so by importance bucket), as deltas from the previous ID, the first from 0. `bytes` lets a reader read the list in one go, or stop after the first IDs.
-- `total` is the number of entries holding the token. It equals `n`, except for **generic tokens left out of postings**: a token in more than 100,000 entries that names a kind of street, a direction or an article (`omp_core::normalize::is_generic`: "street", "road", "north", "de") lists only the entries all of whose tokens are left out ("Avenue Road", "North Street"). Every other entry holding it is found by its other tokens, and the query checks the generic word against the name.
+- `total` is the number of entries holding the token. It equals `n` from 0.8. Older packs left most entries out for **generic tokens** (`omp_core::normalize::is_generic`: "street", "road", "north", "de") in more than 100,000 entries, and listed only those with no other token. A reader must not take a list with fewer IDs than `total`, or one it read in part, to rule an entry out.
 
 ## Time zones
 

@@ -621,10 +621,17 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
         put_str(&mut raw, t);
     }
     out.push((search::STWN, frame(&raw)));
+    let state = |e: &Entry| -> Option<&str> {
+        let mut a = e.admin.map(|a| &f.areas[a as usize].0)?;
+        while a.level != 4 {
+            a = &f.areas[a.parent? as usize].0;
+        }
+        Some(&a.abbr)
+    };
     let mut postings: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
     for (i, e) in f.entries.iter().enumerate() {
-        for name in std::iter::once(&e.name).chain(&e.alts) {
-            for t in crate::normalize::search_tokens(name) {
+        for name in search::entry_names(e.kind, &e.name, &e.alts, state(e)) {
+            for t in name.tokens {
                 let v = postings.entry(t).or_default();
                 if v.last() != Some(&(i as u32)) {
                     v.push(i as u32);
@@ -1220,4 +1227,67 @@ fn a_street_type_left_out_of_postings_is_found_while_typed() {
             assert_eq!(first, Some(want), "{q}, typing: {prefix}");
         }
     }
+}
+
+/// More streets named Elm than a search looks at: the word that says which one chooses
+/// among them, though the lists of such words are long.
+#[test]
+fn the_exact_name_is_found_among_very_many() {
+    use crate::find::Request;
+    let mut f = fixture();
+    let street = f.entries.iter().find(|e| e.kind == Kind::Street).unwrap();
+    let named = |name: &str, importance: u8, i: u32| Entry {
+        name: name.into(),
+        alts: Vec::new(),
+        importance,
+        p: [street.p[0] + (i << 12), street.p[1]],
+        ..street.clone()
+    };
+    let mut entries: Vec<Entry> = (0..700).map(|i| named("Elm Street", 120, i)).collect();
+    entries.push(named("Elm Court", 60, 0));
+    entries.sort_by_key(|e| search::order_key(e.importance, e.p));
+    f.entries = entries;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Search::open(write_pack(dir.path(), &sections(&f, 16)))
+        .unwrap()
+        .unwrap();
+    for prefix in [true, false] {
+        let req = Request {
+            prefix,
+            ..Request::new("Elm Court")
+        };
+        let hits = s.find(&req).unwrap();
+        assert_eq!(hits[0].name, "Elm Court", "typing: {prefix}");
+    }
+}
+
+/// With each block's first key in the pack, a search in a box reads only the blocks there.
+#[test]
+fn first_keys_save_reads() {
+    let mut f = fixture();
+    f.entries
+        .sort_by_key(|e| search::order_key(e.importance, e.p));
+    let without = sections(&f, 1);
+    let mut with = without.clone();
+    let keys = f
+        .entries
+        .iter()
+        .flat_map(|e| search::order_key(e.importance, e.p).to_le_bytes())
+        .collect();
+    with.push((search::SKEY, keys));
+    let around = geo::bbox_around(f.entries[0].p, 100.0);
+    let read = |sections: &[([u8; 4], Vec<u8>)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = search::Index::open(write_pack(dir.path(), sections))
+            .unwrap()
+            .unwrap();
+        (ix.entries_in(&[around]).unwrap(), ix.bytes_read())
+    };
+    let ((a, read_a), (b, read_b)) = (read(&without), read(&with));
+    assert_eq!(a, b);
+    assert!(read_b < read_a, "{read_b} of {read_a} bytes");
+    // Keys of another number of blocks are an error, not wrong answers.
+    with.last_mut().unwrap().1.pop();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(search::Index::open(write_pack(dir.path(), &with)).is_err());
 }

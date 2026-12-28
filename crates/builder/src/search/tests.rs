@@ -42,7 +42,13 @@ fn sample() -> Index {
     let towns = vec!["Kingston".into(), "Columbus".into()];
     // "street" (5 entries) and "north" (2) are over the threshold of 1; "road" and
     // "avenue" are not.
-    index(entries, towns, Stats::default(), Instant::now(), 1)
+    index(
+        entries,
+        towns,
+        &[Some("OH"); 100],
+        Stats::default(),
+        Instant::now(),
+    )
 }
 
 #[test]
@@ -92,9 +98,9 @@ fn sections_round_trip() {
             assert_eq!(d.p, [e.p[0] >> 6 << 6, e.p[1] >> 6 << 6]);
         }
         assert_eq!(decode_towns(&s.stwn).unwrap(), ix.towns);
-        for (token, ids, total) in &ix.postings {
+        for (token, ids) in &ix.postings {
             let (got, t) = lookup(&s.sfst, &s.spst, token).unwrap().unwrap();
-            assert_eq!((&got, t), (ids, *total), "{token}");
+            assert_eq!((&got, t), (ids, ids.len() as u64), "{token}");
         }
         assert_eq!(lookup(&s.sfst, &s.spst, "nowhere").unwrap(), None);
 
@@ -104,6 +110,7 @@ fn sections_round_trip() {
             dir.path(),
             &[
                 (encode::SENT, &s.sent),
+                (encode::SKEY, &s.skey),
                 (encode::STWN, &s.stwn),
                 (encode::SFST, &s.sfst),
                 (encode::SPST, &s.spst),
@@ -124,9 +131,9 @@ fn sections_round_trip() {
                 (d.admin, d.town.checked_sub(1), d.reference, &d.alts)
             );
         }
-        for (token, ids, total) in &ix.postings {
+        for (token, ids) in &ix.postings {
             let p = core.postings(token).unwrap().unwrap();
-            assert_eq!((&p.ids, p.total), (ids, *total), "{token}");
+            assert_eq!((&p.ids, p.total), (ids, ids.len() as u64), "{token}");
         }
     }
 }
@@ -134,7 +141,7 @@ fn sections_round_trip() {
 const BLOCK_TEST: usize = 1 << 20;
 
 #[test]
-fn generic_tokens_list_only_entries_with_nothing_else() {
+fn tokens_list_all_their_entries() {
     let ix = sample();
     let (s, _) = sections(&ix, 64).unwrap();
     let names = |token: &str| -> (Vec<String>, u64) {
@@ -146,20 +153,16 @@ fn generic_tokens_list_only_entries_with_nothing_else() {
         n.sort();
         (n, total)
     };
-    // "street": five entries hold it, only "North Street" has no other token kept.
-    assert_eq!(names("street"), (vec!["North Street".into()], 5));
+    // The most common words too: they tell "Main Street" from the other Mains.
+    assert_eq!(names("street").1, 5);
     assert_eq!(
         names("north"),
-        (vec!["North Street".into()], 2),
-        "N Main St is found by main"
+        (vec!["N Main St".into(), "North Street".into()], 2)
     );
     assert_eq!(names("main").0, ["Main St", "Main Street", "N Main St"]);
-    // Under the threshold, generic tokens keep all their entries.
     assert_eq!(names("road"), (vec!["Avenue Road".into()], 1));
     assert_eq!(names("tim").0, ["Tim Hortons"]);
     assert_eq!(names("k7l3n6").0, ["K7L 3N6"]);
-    let stopped: Vec<&str> = ix.stats.stopped.iter().map(|s| s.0.as_str()).collect();
-    assert_eq!(stopped, ["street", "north"]);
 }
 
 #[test]

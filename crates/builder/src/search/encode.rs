@@ -4,6 +4,7 @@
 use std::io;
 
 use anyhow::Result;
+use omp_core::search::order_key;
 use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
 use serde::Serialize;
 
@@ -11,7 +12,7 @@ use super::{Entry, Index, Kind};
 use crate::geom::P;
 use crate::street::encode::{Blocks, DICT_KIB, blocked, read_blocks, string};
 
-pub use omp_core::search::{SENT, SFST, SHIFT, SPST, STWN};
+pub use omp_core::search::{SENT, SFST, SHIFT, SKEY, SPST, STWN};
 const LEVEL: i32 = 19;
 /// Uncompressed bytes per `SENT` block, about.
 pub const BLOCK: usize = 16 << 10;
@@ -33,6 +34,7 @@ pub struct Sizes {
 
 pub struct Sections {
     pub sent: Vec<u8>,
+    pub skey: Vec<u8>,
     pub stwn: Vec<u8>,
     pub sfst: Vec<u8>,
     pub spst: Vec<u8>,
@@ -40,9 +42,10 @@ pub struct Sections {
 
 impl Sections {
     /// The sections in pack order.
-    pub fn list(self) -> [([u8; 4], Vec<u8>); 4] {
+    pub fn list(self) -> [([u8; 4], Vec<u8>); 5] {
         [
             (SENT, self.sent),
+            (SKEY, self.skey),
             (STWN, self.stwn),
             (SFST, self.sfst),
             (SPST, self.spst),
@@ -93,8 +96,9 @@ fn blocks(entries: &[Entry], block: usize) -> (Blocks, u64, Vec<u64>) {
     (out, raw, by_kind)
 }
 
-/// `n:varint total:varint bytes:varint` then `bytes` of ID deltas (the first from 0).
-fn postings_list(ids: &[u32], total: u64, out: &mut Vec<u8>) {
+/// `n:varint total:varint bytes:varint` then `bytes` of ID deltas (the first from 0). All of
+/// a token's entries are listed, so `total` is `n`.
+fn postings_list(ids: &[u32], out: &mut Vec<u8>) {
     let mut deltas = Vec::with_capacity(ids.len() * 2);
     let mut prev = 0;
     for &id in ids {
@@ -102,7 +106,7 @@ fn postings_list(ids: &[u32], total: u64, out: &mut Vec<u8>) {
         prev = id;
     }
     put(out, ids.len() as u64);
-    put(out, total);
+    put(out, ids.len() as u64);
     put(out, deltas.len() as u64);
     out.extend_from_slice(&deltas);
 }
@@ -111,6 +115,11 @@ fn postings_list(ids: &[u32], total: u64, out: &mut Vec<u8>) {
 pub fn sections(index: &Index, block: usize) -> Result<(Sections, Sizes)> {
     let n = index.entries.len();
     let (b, sent_raw, by_kind) = blocks(&index.entries, block);
+    let skey = b
+        .iter()
+        .map(|&(first, _)| &index.entries[first as usize])
+        .flat_map(|e| order_key(e.importance, e.p).to_le_bytes())
+        .collect();
     let (sent, sent_blocks) = blocked(n, b, DICT_KIB)?;
 
     let mut towns_raw = Vec::new();
@@ -122,9 +131,9 @@ pub fn sections(index: &Index, block: usize) -> Result<(Sections, Sizes)> {
 
     let mut spst = Vec::new();
     let mut fst = fst::MapBuilder::memory();
-    for (token, ids, total) in &index.postings {
+    for (token, ids) in &index.postings {
         fst.insert(token, spst.len() as u64)?;
-        postings_list(ids, *total, &mut spst);
+        postings_list(ids, &mut spst);
     }
     let sfst = fst.into_inner()?;
 
@@ -150,6 +159,7 @@ pub fn sections(index: &Index, block: usize) -> Result<(Sections, Sizes)> {
     Ok((
         Sections {
             sent,
+            skey,
             stwn,
             sfst,
             spst,

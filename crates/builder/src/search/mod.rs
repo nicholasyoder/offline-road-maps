@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Result;
-use omp_core::normalize::{is_generic, postcode_token, search_tokens};
+use omp_core::normalize::search_tokens;
+use omp_core::search::entry_names;
 use omp_core::whitelist::Whitelist;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -34,11 +35,6 @@ use crate::pbf::features::{Feature, KeepTags};
 use crate::street::Table;
 use crate::tally::{Report, Tally};
 use crate::tiles;
-
-/// A token in more entries than this is left out of postings when it is
-/// [`is_generic`] ("street", "road", "north", "de"), except for the entries all
-/// of whose tokens are left out. North America's longest lists are in the size table.
-pub const STOP_MIN: u64 = 100_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,7 +169,10 @@ pub fn poi_importance(class: &str) -> u8 {
     match class {
         "airport" => 170,
         "hospital" => 130,
+        "theme_park" | "zoo" => 125,
         "attraction" => 120,
+        "stadium" => 115,
+        "museum" => 110,
         "rest_area" => 100,
         "hotel" | "campground" => 95,
         "fuel" => 90,
@@ -320,10 +319,13 @@ impl Collector {
     }
 }
 
-/// Tags read as alternative names of places, POIs and labels (decision 6); `brand` only
-/// for POIs. Values may be `;` lists.
+/// Tags read as alternative names of POIs only: the brand, and an airport's code ("CMH").
+const POI_KEYS: [&str; 2] = ["brand", "iata"];
+
+/// Tags read as alternative names of places, POIs and labels (decision 6), and
+/// [`POI_KEYS`]. Values may be `;` lists.
 fn alt_keys() -> impl Iterator<Item = &'static str> {
-    ALT_NAMES.iter().copied().chain(["brand"])
+    ALT_NAMES.iter().copied().chain(POI_KEYS)
 }
 
 /// Alternative names that are not just the name again: distinct, with a token set other
@@ -376,10 +378,8 @@ pub struct Stats {
     pub with_town: u64,
     pub towns: u64,
     pub tokens: u64,
-    /// Tokens left out of postings ([`STOP_MIN`]), and the entries they still list.
-    pub stopped: Vec<(String, u64, u64)>,
     pub postings: u64,
-    /// The longest lists before stopping: `(token, entries)`.
+    /// The longest lists: `(token, entries)`.
     pub longest: Vec<(String, u64)>,
     pub build_s: f64,
 }
@@ -389,8 +389,8 @@ pub struct Index {
     pub entries: Vec<Entry>,
     /// Sorted; entries refer to them by index + 1.
     pub towns: Vec<String>,
-    /// `(token, entry IDs in order, entries holding the token)`, sorted by token.
-    pub postings: Vec<(String, Vec<u32>, u64)>,
+    /// `(token, IDs in order of the entries holding it)`, sorted by token.
+    pub postings: Vec<(String, Vec<u32>)>,
     pub stats: Stats,
 }
 
@@ -499,11 +499,11 @@ impl Builder {
                 .map_or("", |c| c.name.as_str())
         };
         let feat_alts = |f: &Feat| -> Vec<String> {
-            let brand = f.layer == Layer::Pois;
+            let poi = f.layer == Layer::Pois;
             alts.get(&f.id)
                 .into_iter()
                 .flatten()
-                .filter(|(k, _)| brand || k != "brand")
+                .filter(|(k, _)| poi || !POI_KEYS.contains(&k.as_str()))
                 .map(|(_, v)| v.clone())
                 .collect()
         };
@@ -667,18 +667,22 @@ impl Builder {
             });
         }
 
-        Ok(index(self.entries, self.town_list, stats, start, STOP_MIN))
+        Ok(index(
+            self.entries,
+            self.town_list,
+            &admin.codes(),
+            stats,
+            start,
+        ))
     }
 }
 
-/// The tokens an entry is found by.
-pub fn entry_tokens(e: &Entry) -> Vec<String> {
-    if e.kind == Kind::Postcode {
-        return vec![postcode_token(&e.name)];
-    }
-    let mut t = search_tokens(&e.name);
-    for a in &e.alts {
-        for w in search_tokens(a) {
+/// The tokens an entry is found by. `codes`: [`Admin::codes`].
+pub fn entry_tokens(e: &Entry, codes: &[Option<&str>]) -> Vec<String> {
+    let state = e.admin.and_then(|a| codes[a as usize]);
+    let mut t: Vec<String> = Vec::new();
+    for name in entry_names(core_kind(e.kind), &e.name, &e.alts, state) {
+        for w in name.tokens {
             if !t.contains(&w) {
                 t.push(w);
             }
@@ -687,14 +691,17 @@ pub fn entry_tokens(e: &Entry) -> Vec<String> {
     t
 }
 
-/// Orders the entries into IDs, sorts the town table and builds the postings, leaving out
-/// generic tokens in more than `stop_min` entries.
+fn core_kind(k: Kind) -> omp_core::search::Kind {
+    omp_core::search::Kind::from_code(k as u64).expect("the kinds are the same")
+}
+
+/// Orders the entries into IDs, sorts the town table and builds the postings.
 fn index(
     mut entries: Vec<Entry>,
     town_list: Vec<String>,
+    codes: &[Option<&str>],
     mut stats: Stats,
     start: Instant,
-    stop_min: u64,
 ) -> Index {
     entries.par_sort_unstable_by(|a, b| {
         (
@@ -729,7 +736,7 @@ fn index(
     }
 
     // Tokens.
-    let per_entry: Vec<Vec<String>> = entries.par_iter().map(entry_tokens).collect();
+    let per_entry: Vec<Vec<String>> = entries.par_iter().map(|e| entry_tokens(e, codes)).collect();
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut counts: Vec<u64> = Vec::new();
@@ -753,23 +760,10 @@ fn index(
         token_ids.push(v);
     }
     drop(ids);
-    let stopped: Vec<bool> = names
-        .iter()
-        .zip(&counts)
-        .map(|(n, &c)| c > stop_min && is_generic(n))
-        .collect();
-    let stop = &stopped;
     let mut pairs: Vec<(u32, u32)> = token_ids
         .par_iter()
         .enumerate()
-        .flat_map_iter(|(e, toks)| {
-            let stopped = stop;
-            let all_stopped = toks.iter().all(|&t| stopped[t as usize]);
-            toks.iter()
-                .filter(move |&&t| all_stopped || !stopped[t as usize])
-                .map(move |&t| (t, e as u32))
-                .collect::<Vec<_>>()
-        })
+        .flat_map_iter(|(e, toks)| toks.iter().map(move |&t| (t, e as u32)))
         .collect();
     drop(token_ids);
     pairs.par_sort_unstable();
@@ -790,13 +784,7 @@ fn index(
     let mut lists: Vec<Option<Vec<u32>>> = lists.into_iter().map(Some).collect();
     for &t in &by_name {
         let t = t as usize;
-        let list = lists[t].take().unwrap();
-        if stopped[t] {
-            stats
-                .stopped
-                .push((names[t].clone(), counts[t], list.len() as u64));
-        }
-        postings.push((std::mem::take(&mut names[t]), list, counts[t]));
+        postings.push((std::mem::take(&mut names[t]), lists[t].take().unwrap()));
     }
 
     stats.entries = entries.len() as u64;
@@ -808,7 +796,6 @@ fn index(
     stats.with_town = entries.iter().filter(|e| e.town != 0).count() as u64;
     stats.towns = towns.len() as u64;
     stats.tokens = postings.len() as u64;
-    stats.stopped.sort_by_key(|a| std::cmp::Reverse(a.1));
     stats.build_s = start.elapsed().as_secs_f64();
     Index {
         entries,
@@ -845,16 +832,6 @@ pub fn print_stats(s: &Stats) {
         .map(|(t, n)| format!("{t} {n}"))
         .collect();
     eprintln!("  search: longest lists: {}", top.join(", "));
-    let stopped: Vec<String> = s
-        .stopped
-        .iter()
-        .map(|(t, n, kept)| format!("{t} {n} (kept {kept})"))
-        .collect();
-    eprintln!(
-        "  search: {} tokens left out of postings (over {STOP_MIN} entries): {}",
-        s.stopped.len(),
-        stopped.join(", ")
-    );
 }
 
 #[cfg(test)]

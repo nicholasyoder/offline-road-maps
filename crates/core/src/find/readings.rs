@@ -5,7 +5,8 @@ use std::io;
 use super::candidates::MAX_LOCALITIES;
 use super::{Hit, HitKind, QTok, Reading, Run, Scored};
 use crate::normalize::{
-    abbreviated_types, begun_ordinal, is_generic, search_tokens, tokens, typed_token,
+    ANY_ROUTE, abbreviated_types, begun_ordinal, is_any_route, is_generic, search_tokens,
+    state_code, tokens, typed_token,
 };
 use crate::query::{Number, Parsed, Word};
 use crate::search::Search;
@@ -334,11 +335,26 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
                 },
                 text: t,
                 prefix: None,
-                begins: Vec::new(),
+                or: Vec::new(),
                 fuzzy: false,
             }
         })
         .collect();
+    // "Highway 1" and "Autoroute 1" may be any route 1.
+    if out
+        .iter()
+        .any(|q| q.text.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        for q in out.iter_mut().filter(|q| is_any_route(&q.text)) {
+            q.or.push(ANY_ROUTE);
+        }
+    }
+    // "PA 28" is "sr 28 pa"; packs before 0.8 have it as "pa 28" alone.
+    if let Some(code) = out.last().and_then(|q| state_code(&q.text))
+        && out[0].text == "sr"
+    {
+        out[0].or.push(code);
+    }
     if prefix
         && let Some(raw) = words.last().and_then(|w| typed_token(&w.text))
         && let Some(i) = {
@@ -355,7 +371,7 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
         if let Some(n) = begun_ordinal(&raw) {
             last.text = n.to_owned();
         }
-        last.begins = abbreviated_types(&raw);
+        last.or.extend(abbreviated_types(&raw));
         last.prefix = Some(raw);
         // Being typed, it may become anything: a type word is not yet known to be one.
         // One of the longer soft words in full is it, though ("Quebec City").

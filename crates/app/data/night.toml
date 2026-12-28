@@ -427,7 +427,14 @@ label = { size = 10, color = "#7fb58a", priority = 30, minzoom = 13 }
 
 [[rule]]
 layer = "pois"
-class = "attraction"
+class = ["theme_park", "zoo"]
+icon = "attraction"
+icon_color = "#8a4ea3"
+label = { size = 10, priority = 29, minzoom = 13 }
+
+[[rule]]
+layer = "pois"
+class = ["attraction", "stadium", "museum"]
 icon = "attraction"
 icon_color = "#8a4ea3"
 label = { size = 10, priority = 28, minzoom = 14 }

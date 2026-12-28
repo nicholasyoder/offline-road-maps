@@ -9,7 +9,7 @@ use super::{Locality, QTok, Reading, Run, Scored};
 use crate::fuzzy;
 use crate::geo::{self, P};
 use crate::normalize::{is_direction, is_generic, search_tokens, tokens};
-use crate::search::{Entry, Kind};
+use crate::search::{Entry, Kind, Name};
 
 /// Matching qualities: an exact token, a prefix of the last word, one and two edits.
 const PREFIX: f64 = 0.9;
@@ -32,7 +32,7 @@ fn quality(q: &QTok, t: &str, fuzzy: bool) -> f64 {
         // A longer completion is a little less likely.
         return PREFIX - 0.002 * (t.len() - p.len()).min(20) as f64;
     }
-    if q.begins.contains(&t) {
+    if q.or.contains(&t) {
         return PREFIX;
     }
     if fuzzy || q.fuzzy {
@@ -90,24 +90,25 @@ pub(super) fn match_name<N: AsRef<[String]>>(
     Some((if total > 0.0 { got / total } else { 1.0 }, extras))
 }
 
-/// Which of the entry's other names (`names[1..]`) to show with its own: when words of the
-/// query are not in its own name, the one with the most of them.
-fn also_named(qs: &[QTok], names: &[Vec<String>], fuzzy: bool) -> Option<usize> {
+/// Which of the entry's alternative names to show with its own: when words of the query are
+/// not in its own name (`names[0]`), the one with the most of them.
+fn also_named(qs: &[QTok], names: &[Name], fuzzy: bool) -> Option<usize> {
     let (own, others) = names.split_first()?;
     let best = |q: &QTok, n: &[String]| n.iter().map(|t| quality(q, t, fuzzy)).fold(0.0, f64::max);
     // Soft words ("city", "and") may be missing from any name.
     let missing: Vec<&QTok> = qs
         .iter()
-        .filter(|q| !SOFT_WORDS.contains(&q.text.as_str()) && best(q, own) == 0.0)
+        .filter(|q| !SOFT_WORDS.contains(&q.text.as_str()) && best(q, &own.tokens) == 0.0)
         .collect();
     let mut found: Option<(usize, f64)> = None;
-    for (i, n) in others.iter().enumerate() {
-        let got: f64 = missing.iter().map(|q| q.weight * best(q, n)).sum();
+    for n in others.iter() {
+        let got: f64 = missing.iter().map(|q| q.weight * best(q, &n.tokens)).sum();
         if got > found.map_or(0.0, |f| f.1) {
-            found = Some((i, got));
+            found = Some((n.of, got));
         }
     }
-    found.map(|f| f.0)
+    // Its own name read as a route's is still its own.
+    found.and_then(|f| f.0.checked_sub(1))
 }
 
 fn bbox_inside(b: &[u32; 4], p: P) -> bool {
@@ -204,7 +205,7 @@ impl Run<'_> {
             return Ok(Vec::new());
         }
         let found = self.name_ids(&r.name)?;
-        if found.ids.is_empty() && found.loose.is_empty() {
+        if found.sets().next().is_none() {
             return Ok(Vec::new());
         }
         let localities = if r.loc.is_empty() {
@@ -212,12 +213,12 @@ impl Run<'_> {
         } else {
             self.localities(r)?
         };
-        let mut chosen = self.regions(r, postcode, &localities, &found.ids)?;
-        if !found.loose.is_empty() {
-            chosen.extend(self.regions(r, postcode, &localities, &found.loose)?);
-            chosen.sort_unstable();
-            chosen.dedup();
+        let mut chosen = Vec::new();
+        for ids in found.sets() {
+            chosen.extend(self.regions(r, postcode, &localities, ids)?);
         }
+        chosen.sort_unstable();
+        chosen.dedup();
 
         let mut out = Vec::new();
         for (k, id) in chosen.into_iter().enumerate() {
@@ -308,12 +309,13 @@ impl Run<'_> {
 mod tests {
     use super::super::readings::GENERIC_WEIGHT;
     use super::*;
+    use crate::search::entry_names;
 
     fn q(t: &str) -> QTok {
         QTok {
             text: t.into(),
             prefix: None,
-            begins: Vec::new(),
+            or: Vec::new(),
             generic: is_generic(t),
             weight: if is_generic(t) { GENERIC_WEIGHT } else { 1.0 },
             fuzzy: false,
@@ -322,13 +324,17 @@ mod tests {
 
     #[test]
     fn says_which_other_name_was_found() {
-        let names = ["Kelly Road", "CR 12", "Old Mill Road"].map(search_tokens);
+        let alts = ["CR 12", "Old Mill Road"].map(String::from);
+        let names = entry_names(Kind::Street, "Kelly Road", &alts, None);
         let also = |qs: &[QTok]| also_named(qs, &names, false);
         assert_eq!(also(&[q("kelly"), q("road")]), None);
         assert_eq!(also(&[q("cr"), q("12")]), Some(0));
         assert_eq!(also(&[q("kelly"), q("12")]), Some(0));
         assert_eq!(also(&[q("mill"), q("road")]), Some(1));
         assert_eq!(also(&[q("elm")]), None);
+        assert_eq!(also(&[q("route"), q("12")]), Some(0));
+        let own = entry_names(Kind::Street, "State Route 12", &alts[1..], Some("OH"));
+        assert_eq!(also_named(&[q("route"), q("12")], &own, false), None);
         assert_eq!(also_named(&[q("elm")], &names[..1], false), None);
     }
 

@@ -10,7 +10,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-8-the-builder-keeps
 | 8.1 Report what is dropped | **Done** 2026-12-28 |
 | 8.2 Builds that cannot go wrong quietly | **Done** 2026-12-28 |
 | 8.3 Addresses | **Done** 2026-12-28 |
-| 8.4 Search index | |
+| 8.4 Search index | **Done** 2026-12-28 |
 | 8.5 Areas and roads | |
 
 ## How it is tested
@@ -62,3 +62,21 @@ In Quebec the National Address Register and OpenAddresses often name a street in
 **Search.** The Ohio address set was drawn again: 331 of 334 are first at their point and 332 are found; no town ends in "Ham Oh" (22 of the old set's lines did). The queries and Quebec's addresses are as before. In Wisconsin 2,836 of 3,000 random addresses are first at their point and 2,947 are found; of the 579 on a grid, 520 and 552.
 
 **Left open:** most of Wisconsin's misses are county roads written "CTH O", taken up in 8.4. TIGER ranges with a letter are still dropped, and so are Puerto Rico's `D-9` numbers (60,000).
+
+## 8.4 Search index
+
+> **Done 2026-12-28.** All 20 new queries for it are first in Delaware, Ohio and Quebec; the older ones are as before. Not measured: a North America pack, which has the longest lists (step 9.6).
+
+- **Routes.** "SR 1", "State Route 1", "Delaware Route 1", "DE 1", "Route 1" and "Highway 1" all find DE 1, and the like in every state and province; Ohio was written into the code before. A route is posted under `route` too, and a state's own under `sr` and the state's code ([format.md](../format.md#search)). County roads named by a letter are one name however they are written ("CTH E", "County Road E"), and so are Texas's "FM 1960" and Spanish "Av." and "Avenida". Addresses find their street by the same rule: 73,000 more records in Wisconsin match one exactly.
+- **Token lists know whether they are complete.** A list read in part, or one of the pack's older, shortened lists, only adds candidates. The lists of "street", "court" and the like are now stored in full and choose among many entries of one name, so "Elm Court" is found first with no map in view. On North America they are longer than a keystroke reads (400,000 entries); the deeper search levels read on.
+- **More places:** theme parks, zoos and aquariums, stadiums and museums are their own classes, on the map too, with the attraction's icon. Airports are found by their code ("CMH").
+- **First keys** (`SKEY`, 8 bytes per block). The Ohio queries read 207 MiB instead of 917, and the median query takes 5 ms instead of 27.
+
+| Pack | Before | After |
+|---|---|---|
+| Delaware | 15,319,936 B | 15,328,160 B |
+| Ohio | 202,703,744 B | 202,818,464 B |
+
+**The pack of October 2026** still opens. On it "Autoroute 40" is now right, the address set gives 966 of 1,000 (967 before), and a few road names whose key has changed ("County Road A") are not found until it is rebuilt.
+
+**Wisconsin**, with the address sets drawn again: 2,848 of 3,000 first at their point and 2,968 found; on a grid, 514 and 557 of 573. Where one source leaves the letter off a house number, the record with the letter now comes first.

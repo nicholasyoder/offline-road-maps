@@ -30,9 +30,8 @@ use std::rc::Rc;
 
 use crate::coords;
 use crate::geo::P;
-use crate::normalize::search_tokens;
 use crate::query::{self, Number, Parsed, Word};
-use crate::search::{Entry, Kind, Search};
+use crate::search::{Entry, Kind, Name, Search, entry_names};
 
 use candidates::{Bounds, LEVELS, LocalityKey, NameIds, Read, Towns};
 use hits::same;
@@ -124,9 +123,10 @@ struct QTok {
     /// It may be missing from a name: a street type, direction or article, or a word
     /// like "and", "city" or "Jr".
     generic: bool,
-    /// Street types it may be the beginning of an abbreviation of, when it is being typed
-    /// ("blv" is "boulevard").
-    begins: Vec<&'static str>,
+    /// Words it may stand for as well: street types it may be the beginning of an
+    /// abbreviation of, when it is being typed ("blv" is "boulevard"), and any route for
+    /// "highway" before a number.
+    or: Vec<&'static str>,
     /// What it weighs in the name match: 1, or less for a word that may be missing.
     weight: f64,
     /// Match it within edits: it is in no entry or in very few, so likely a typo.
@@ -192,7 +192,7 @@ struct Run<'a> {
     entries: HashMap<u32, Rc<Entry>>,
     localities: HashMap<LocalityKey, Towns>,
     /// Per entry, its names' tokens.
-    names: HashMap<u32, Rc<Vec<Vec<String>>>>,
+    names: HashMap<u32, Rc<Vec<Name>>>,
     /// Candidate IDs per list of query tokens.
     name_ids: HashMap<String, Rc<NameIds>>,
     /// Context tokens per town and deepest area.
@@ -218,19 +218,13 @@ impl<'a> Run<'a> {
         Ok(e)
     }
 
-    fn names(&mut self, id: u32, e: &Entry) -> Rc<Vec<Vec<String>>> {
+    fn names(&mut self, id: u32, e: &Entry) -> Rc<Vec<Name>> {
+        let s = self.s;
         self.names
             .entry(id)
             .or_insert_with(|| {
-                if e.kind == Kind::Postcode {
-                    return Rc::new(vec![vec![crate::normalize::postcode_token(&e.name)]]);
-                }
-                Rc::new(
-                    std::iter::once(&e.name)
-                        .chain(&e.alts)
-                        .map(|n| search_tokens(n))
-                        .collect(),
-                )
+                let state = e.admin.and_then(|a| s.admin.state_code(a));
+                Rc::new(entry_names(e.kind, &e.name, &e.alts, state))
             })
             .clone()
     }
@@ -450,7 +444,7 @@ impl Session<'_> {
         let strings = |v: &[String]| v.iter().map(|t| 24 + t.len()).sum::<usize>();
         r.postings
             .iter()
-            .map(|(k, v)| 64 + k.len() + 4 * v.ids.len())
+            .map(|(k, v)| 64 + k.len() + 4 * v.len())
             .sum::<usize>()
             + r.entries
                 .values()
@@ -458,7 +452,7 @@ impl Session<'_> {
                 .sum::<usize>()
             + r.names
                 .values()
-                .map(|n| 32 + n.iter().map(|t| 24 + strings(t)).sum::<usize>())
+                .map(|n| 32 + n.iter().map(|t| 32 + strings(&t.tokens)).sum::<usize>())
                 .sum::<usize>()
             + r.name_ids
                 .iter()

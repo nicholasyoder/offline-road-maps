@@ -493,7 +493,7 @@ fn rank_of(c: &Case, hits: &[Hit]) -> Option<usize> {
         c.kinds.iter().any(|k| k == "any" || k == kind_name(h.kind))
             && c.name
                 .as_ref()
-                .is_none_or(|n| h.name.to_lowercase().contains(&n.to_lowercase()))
+                .is_none_or(|n| h.title().to_lowercase().contains(&n.to_lowercase()))
             && c.at.is_none_or(|(p, m)| geo::dist_m(p, h.p) <= m)
     })
 }

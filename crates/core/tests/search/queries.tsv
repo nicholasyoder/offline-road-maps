@@ -3,7 +3,7 @@
 # Columns, tab-separated: region (lines run on the pack of that name), category, query,
 # view centre (lat,lon or -), view zoom, accepted kinds (place, admin, street, poi,
 # postcode, feature, addrstreet, address, any; | between; none for "no results"),
-# a text the hit's name must contain (or -), and where it must be (lat,lon and metres, or -).
+# a text the hit's name, with the other name it was found by, must contain (or -), and where it must be (lat,lon and metres, or -).
 ohio	places	Columbus	-	5	place|admin	Columbus	39.96,-83.00	10000
 ohio	places	Cleveland	-	5	place|admin	Cleveland	41.50,-81.69	10000
 ohio	places	Cincinnati	-	5	place|admin	Cincinnati	39.10,-84.51	10000
@@ -303,3 +303,24 @@ north america	places	Kansas City	-	5	place	Kansas City	39.1,-94.6	10000
 north america	zip	100 E Broad St, Columbus, OH 43215, U	-	5	address	100 East Broad Street	39.9626,-82.9975	300
 north america	view	E 9t	41.50,-81.69	13	street	East 9th Street	41.50,-81.69	3000
 north america	view	Wilshire Blv	34.05,-118.25	12	street	Wilshire Boulevard	34.06,-118.30	20000
+# Routes by the names people give them, whatever the map calls them (roadmap step 8.4).
+delaware	routes	SR 1	-	5	street	DE 1	39.0,-75.4	90000
+delaware	routes	Route 1	-	5	street	DE 1	39.0,-75.4	90000
+delaware	routes	Delaware Route 1	-	5	street	DE 1	39.0,-75.4	90000
+delaware	routes	State Route 1	-	5	street	DE 1	39.0,-75.4	90000
+delaware	routes	DE1	-	5	street	DE 1	39.0,-75.4	90000
+delaware	routes	Highway 13	-	5	street	US 13	39.0,-75.5	90000
+ohio	routes	Route 161	-	5	street	SR 161	40.08,-83.0	90000
+ohio	routes	Ohio Route 161	-	5	street	SR 161	40.08,-83.0	90000
+quebec	routes	Autoroute 40	-	5	street	40	46.0,-73.0	250000
+quebec	routes	A-40	-	5	street	40	46.0,-73.0	250000
+quebec	routes	Route 132	-	5	street	132	47.0,-71.0	500000
+ohio	streets	Elm Court	-	5	street	Elm Court	-	-
+ohio	streets	Oak Lane	-	5	street	Oak Lane	-	-
+ohio	pois	Kings Island	-	5	poi	Kings Island	39.34,-84.27	3000
+ohio	pois	Cedar Point	-	5	poi	Cedar Point	41.48,-82.69	3000
+ohio	pois	Ohio Stadium	-	5	poi	Ohio Stadium	40.00,-83.02	2000
+ohio	pois	Columbus Zoo	-	5	poi	Columbus Zoo	40.16,-83.12	2000
+ohio	pois	Rock & Roll Hall of Fame	-	5	poi	Rock and Roll	41.51,-81.70	2000
+ohio	pois	CMH	-	5	poi	Columbus	40.00,-82.89	4000
+ohio	pois	CLE airport	-	5	poi	Cleveland	41.41,-81.85	4000
