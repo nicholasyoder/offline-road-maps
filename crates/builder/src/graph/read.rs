@@ -14,6 +14,7 @@ use crate::geom;
 use crate::pbf::locate::Ways;
 use crate::pbf::{Kinds, Pbf};
 use crate::spill::SpillPath;
+use crate::tally::Tally;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct ReadStats {
@@ -38,6 +39,9 @@ pub struct ReadStats {
     /// Of those, restrictions for cars without the members they need: no `from` or `to`
     /// way, or no `via`, or both a via node and via ways.
     pub restrictions_unusable: u64,
+    /// The ways and the restrictions for cars, as far as reading them tells.
+    pub ways: Tally,
+    pub restrictions: Tally,
 }
 
 /// What the file's order matters for in a block of ways, and its counts; the ways are on disk.
@@ -59,6 +63,7 @@ struct RelBlock {
     list: Vec<RestrictionIn>,
     relations: u64,
     unusable: u64,
+    tally: Tally,
 }
 
 /// `path` gives the paths of the spill files the ways wait in.
@@ -102,13 +107,16 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                     (None, false) => Via::Ways(via_ways),
                     _ => {
                         out.unusable += 1;
+                        out.tally.drop("no usable via member", &r.id().to_string());
                         continue;
                     }
                 };
                 if from.is_empty() || to.is_empty() {
                     out.unusable += 1;
+                    out.tally.drop("no from or to way", &r.id().to_string());
                     continue;
                 }
+                out.tally.keep();
                 out.list.push(RestrictionIn {
                     id: r.id(),
                     kind,
@@ -123,6 +131,7 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
         restrictions.extend(b.list);
         stats.restriction_relations += b.relations;
         stats.restrictions_unusable += b.unusable;
+        stats.restrictions.merge(&b.tally);
     }
     restrictions.sort_unstable_by_key(|r| r.id);
 
@@ -150,6 +159,7 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                 match profile::way(&tags) {
                     Ok(way) => {
                         s.ways_read += 1;
+                        s.ways.keep();
                         s.ferries += u64::from(way.ferry);
                         let (class, roundabout, label) = way_tags(&tags);
                         if !label.is_empty() {
@@ -163,12 +173,14 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                     Err(Dropped::NotRoad) => {}
                     Err(d) => {
                         s.ways_read += 1;
-                        *match d {
-                            Dropped::Access => &mut s.dropped_access,
-                            Dropped::Closed => &mut s.dropped_closed,
-                            Dropped::Size => &mut s.dropped_size,
-                            _ => &mut s.dropped_speed,
-                        } += 1;
+                        let (count, reason) = match d {
+                            Dropped::Access => (&mut s.dropped_access, "not open to cars"),
+                            Dropped::Closed => (&mut s.dropped_closed, "closed"),
+                            Dropped::Size => (&mut s.dropped_size, "too low or narrow"),
+                            _ => (&mut s.dropped_speed, "no speed"),
+                        };
+                        *count += 1;
+                        s.ways.drop(reason, &w.id().to_string());
                     }
                 }
             }
@@ -183,6 +195,7 @@ pub fn read(pbf: &Pbf, path: SpillPath) -> Result<Input> {
                 stats.dropped_closed += b.stats.dropped_closed;
                 stats.dropped_size += b.stats.dropped_size;
                 stats.dropped_speed += b.stats.dropped_speed;
+                stats.ways.merge(&b.stats.ways);
                 for (id, l) in b.labels {
                     way_labels.insert(id, labels.intern(l));
                 }

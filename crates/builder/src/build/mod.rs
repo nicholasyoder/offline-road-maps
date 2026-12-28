@@ -78,6 +78,7 @@ use crate::routing;
 use crate::search::{self, AddressStreet, encode as search_encode};
 use crate::spill::{self, Spill, TempFile};
 use crate::street::{self, encode as street_encode, grid};
+use crate::tally::Report;
 use crate::tiles::{self, Entry, Store, cells::Cells, dict, water};
 use crate::{ch, graph, tz};
 use cache::{Cache, Key};
@@ -452,10 +453,15 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
         Some(file) => file,
         None => TempFile::open(&setup.store_path)?,
     };
+    let mut report = Report::default();
+    report.add("admin/areas", &admin.stats.areas);
+    report.append(&tiles.report);
+    report.append(&tiles.collected.report(&setup.wl));
     // Out of the way of the later stages.
     let entries = Spill::write(&setup.spill("entries"), tiles.entries)?;
     let mut search = search::Builder::new();
     let mut streets = addresses_and_streets(&args, &setup, &admin, &mut search, &mut t)?;
+    report.append(&streets.report);
     if let Some(a) = &streets.addresses {
         setup.provenance.add_files(&a.files)?;
         setup.provenance.start_hashing();
@@ -507,6 +513,7 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
         graph::make(&setup.pbf, 0, &spill)
     })?;
     graph::print_stats(&routing.stats);
+    report.append(&routing.stats.report());
     t.stage("routing graph");
     let (csr, parked) = routing::park(routing, &street::WayStreets(way_streets.read()?), &spill)?;
     t.stage("routing segments");
@@ -554,6 +561,9 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
         &mut t,
     )?;
     drop(route_sections);
+    let report_path = args.out.join(format!("{}.report.toml", setup.file_name));
+    let last = Report::load(&report_path);
+    report.save(&report_path)?;
 
     report::print_zooms(&written.zooms);
     report::print_left_out(&tiles.cut, &setup.wl);
@@ -579,6 +589,7 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
     if let Some((s, _)) = &addresses {
         report::print_address_sizes(s);
     }
+    report.print(last.as_ref());
     eprintln!(
         "wrote {} in {} chunk(s), {:.1} MiB (tiles {} B, TIDX {} B, TDIC {} dictionaries); \
          {:.0} s, peak RSS {:.0} MiB, temp files {:.1} MiB",
@@ -606,6 +617,7 @@ struct Tiles {
     cut: tiles::Stats,
     chains: ChainStats,
     collected: search::Collector,
+    report: Report,
 }
 
 /// Reads the features and the ocean polygons to disk, cut into cells, then cuts the tiles from
@@ -617,7 +629,7 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, Tem
     let keep_tags = collected.keep_tags();
     let mut cells = Cells::create(&setup.spill("cells"), wl, keep_tags.layers.clone())?;
     let spill = |what: &str| setup.spill(what);
-    let (bbox, routes) =
+    let (bbox, routes, mut report) =
         features::read(&setup.pbf, wl, &cells, &setup.regions, &keep_tags, &spill)?;
     t.stage("read");
     report::print_routes(&routes);
@@ -628,7 +640,8 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, Tem
             .iter()
             .position(|c| c.external && c.name == "ocean")
             .context("no external ocean class in the water layer")?;
-        let (ocean, _, _) = water::read(zip, bbox, setup.clip.as_ref(), layer as u8, class as u16)?;
+        let (ocean, read) = water::read(zip, bbox, setup.clip.as_ref(), layer as u8, class as u16)?;
+        report.add("map/ocean", &read);
         ocean
             .par_chunks(256)
             .try_for_each(|part| cells.add(part, &HashMap::new()))?;
@@ -656,6 +669,7 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, Tem
         cut,
         chains,
         collected,
+        report,
     };
     Ok((tiles, store))
 }
@@ -670,6 +684,7 @@ struct Streets {
     addresses: Option<Addresses>,
     postcodes: Vec<Postcode>,
     address_streets: Vec<AddressStreet>,
+    report: Report,
 }
 
 struct Addresses {
@@ -695,22 +710,25 @@ fn addresses_and_streets(
         Some(s) => s.cache.file(&s.addresses, what),
         None => setup.spill(what),
     };
-    let (ways, merged) = cache::stage(Stages::at(&setup.stages, |s| &s.addresses), || {
-        let spill = |what: &str| setup.spill(what);
-        if setup.addresses.subdivisions.is_empty() {
-            return Ok((addr::osm::read_streets(&setup.pbf, &spill)?, None));
-        }
-        let osm = merge::read_osm(&setup.addresses, &setup.pbf, &spill)?;
-        t.stage("addresses read");
-        let (mut m, ways) =
-            merge::merge(&setup.addresses, admin, osm, &path, setup.stages.is_some())?;
-        if setup.stages.is_some() {
-            m.keep();
-        }
-        eprintln!("  addresses: {:.0} MiB on disk", mib(m.bytes()));
-        t.stage("addresses merged");
-        Ok((ways, Some(m)))
-    })?;
+    let (ways, merged, mut report) =
+        cache::stage(Stages::at(&setup.stages, |s| &s.addresses), || {
+            let spill = |what: &str| setup.spill(what);
+            if setup.addresses.subdivisions.is_empty() {
+                let (ways, report) = addr::osm::read_streets(&setup.pbf, &spill)?;
+                return Ok((ways, None, report));
+            }
+            let osm = merge::read_osm(&setup.addresses, &setup.pbf, &spill)?;
+            t.stage("addresses read");
+            let (mut m, ways) =
+                merge::merge(&setup.addresses, admin, osm, &path, setup.stages.is_some())?;
+            if setup.stages.is_some() {
+                m.keep();
+            }
+            eprintln!("  addresses: {:.0} MiB on disk", mib(m.bytes()));
+            t.stage("addresses merged");
+            let report = std::mem::take(&mut m.report);
+            Ok((ways, Some(m), report))
+        })?;
     let loose = match &merged {
         Some(m) => m
             .unattached
@@ -744,10 +762,12 @@ fn addresses_and_streets(
             addresses: None,
             postcodes: Vec::new(),
             address_streets: Vec::new(),
+            report,
         });
     };
     let unattached = m.unattached.to_vec()?;
-    let (inp, dropped) = store::place(&table, &unattached, &m, &setup.spill("placed"))?;
+    let (inp, dropped) =
+        store::place(&table, &unattached, &m, &setup.spill("placed"), &mut report)?;
     // The table is not needed once they are placed.
     drop(table);
     let (secs, mut sizes) = store::sections(&inp, store::BLOCK)?;
@@ -778,6 +798,7 @@ fn addresses_and_streets(
         addresses: Some(addresses),
         postcodes,
         address_streets,
+        report,
     })
 }
 

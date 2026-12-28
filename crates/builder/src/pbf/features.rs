@@ -16,6 +16,7 @@ use super::locate::Ways;
 use super::{Kinds, Pbf};
 use crate::geom::{self, Assembly, BBox, Deltas, Geometry, P};
 use crate::poly::Poly;
+use crate::tally::{Report, Tally};
 use crate::tiles::cells::Cells;
 use crate::{mib, peak_rss_mib};
 
@@ -137,6 +138,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// The feature for an `o` made from closed rings: an area, a label point, or a centroid.
+    /// `None` if it is too small for a label, or a line.
     fn area_feature(&self, id: i64, mut o: Out, rings: Vec<Vec<P>>) -> Option<Feature> {
         let mut minzoom = None;
         let g = match o.kind {
@@ -177,9 +179,35 @@ impl Ctx<'_> {
             .map_or("other", |(name, _)| name)
     }
 
+    /// Counts the feature a way or relation (`id` is its [`Feature::id`]) gives in one layer.
+    fn tally(&self, tallies: &mut Tallies, o: &Out, id: i64, f: Result<(), &'static str>) {
+        let t = tallies.entry((o.layer, id & 3)).or_default();
+        match f {
+            Ok(()) => t.keep(),
+            Err(reason) => t.drop(reason, &self.sample(o, id)),
+        }
+    }
+
+    /// A feature for a tally's samples: its OSM ID, and its class.
+    fn sample(&self, o: &Out, id: i64) -> String {
+        let class = &self.wl.layers[o.layer as usize].classes[o.class as usize].name;
+        format!("{} {class}", id >> 2)
+    }
+
     /// Whether a class could match `tags`: every class matches on keys of [`Whitelist::keys`].
     fn interesting(&self, tags: &[(&str, &str)]) -> bool {
         tags.iter().any(|(k, _)| self.keys.contains(k))
+    }
+}
+
+/// By layer and kind of element (the last two bits of [`Feature::id`]).
+type Tallies = BTreeMap<(u8, i64), Tally>;
+
+const TOO_SMALL: &str = "area too small for a label";
+
+fn merge_tallies(to: &mut Tallies, from: &Tallies) {
+    for (k, t) in from {
+        to.entry(*k).or_default().merge(t);
     }
 }
 
@@ -243,6 +271,7 @@ struct Block {
     route_coverage: HashMap<(String, u16, usize), u64>,
     /// Route index → ways, for [`RouteStats::networks`].
     route_ways: HashMap<u32, u64>,
+    tallies: Tallies,
 }
 
 fn header_bbox(path: &Path) -> Result<Option<BBox>> {
@@ -372,9 +401,11 @@ struct WayTotals {
     members: MemberCoords,
     coverage: HashMap<(String, u16, usize), u64>,
     route_ways: HashMap<u32, u64>,
+    tallies: Tallies,
 }
 
-/// Adds the PBF's features to `cells`; returns the header's bounds and the route coverage.
+/// Adds the PBF's features to `cells`; returns the header's bounds, the route coverage, and
+/// what became of the ways and relations.
 /// `regions`: the regions [`RouteStats::coverage`] is split by. `keep_tags`: tags to keep
 /// with the features of some layers. `spill`: the path of a spill file by its name.
 pub fn read(
@@ -384,7 +415,7 @@ pub fn read(
     regions: &[(String, Poly)],
     keep_tags: &KeepTags,
     spill: &dyn Fn(&str) -> PathBuf,
-) -> Result<(Option<BBox>, RouteStats)> {
+) -> Result<(Option<BBox>, RouteStats, Report)> {
     let ctx = Ctx::new(wl, regions, keep_tags)?;
     let progress = |what: &str| {
         crate::release_memory();
@@ -482,6 +513,7 @@ pub fn read(
         for (id, n) in out.route_ways {
             *t.route_ways.entry(id).or_default() += n;
         }
+        merge_tallies(&mut t.tallies, &out.tallies);
         Ok(())
     })?;
     drop(located);
@@ -506,6 +538,13 @@ pub fn read(
         members.at.len(),
         mib(members.bytes())
     );
+    let tallies = Mutex::new(totals.tallies);
+    let lose = |r: &RelRec, reason: &'static str| {
+        let mut t = tallies.lock().unwrap();
+        for o in &r.outs {
+            ctx.tally(&mut t, o, r.id * 4 + 2, Err(reason));
+        }
+    };
     rels.into_par_iter().try_for_each(|r| {
         let ways: Option<Vec<(Vec<P>, bool)>> = r
             .members
@@ -513,23 +552,46 @@ pub fn read(
             .map(|&(id, inner)| Some((members.get(id)?, inner)))
             .collect();
         let Some(ways) = ways else {
+            lose(&r, "a member way is not in the file");
             return Ok(());
         };
         let refs: Vec<(&[P], bool)> = ways.iter().map(|(c, inner)| (&c[..], *inner)).collect();
-        let rings = match geom::assemble(&refs) {
-            Assembly::Broken(rings) if rings.is_empty() => return Ok(()),
-            Assembly::Ok(rings) | Assembly::Broken(rings) => rings,
+        let (rings, broken) = match geom::assemble(&refs) {
+            Assembly::Broken(rings) if rings.is_empty() => {
+                lose(&r, "no ring closes");
+                return Ok(());
+            }
+            Assembly::Ok(rings) => (rings, false),
+            Assembly::Broken(rings) => (rings, true),
         };
         drop(ways);
         let id = r.id * 4 + 2;
-        let outs = r.outs.into_iter();
-        let features: Vec<Feature> = outs
-            .filter_map(|o| ctx.area_feature(id, o, rings.clone()))
-            .collect();
+        let mut read = Tallies::new();
+        let mut features = Vec::new();
+        for o in r.outs {
+            let sample = ctx.sample(&o, id);
+            let t = read.entry((o.layer, id & 3)).or_default();
+            match ctx.area_feature(id, o, rings.clone()) {
+                Some(f) => {
+                    t.keep();
+                    if broken {
+                        t.change("not every ring closes", &sample);
+                    }
+                    features.push(f);
+                }
+                None => t.drop(TOO_SMALL, &sample),
+            }
+        }
+        merge_tallies(&mut tallies.lock().unwrap(), &read);
         cells.add(&features, &HashMap::from([(id, r.kept)]))
     })?;
     progress("relations assembled");
-    Ok((bbox, routes))
+    let mut report = Report::default();
+    for (&(layer, kind), t) in &tallies.into_inner().unwrap() {
+        let kind = if kind == 2 { "relations" } else { "ways" };
+        report.add(format!("map/{}, {kind}", wl.layers[layer as usize].name), t);
+    }
+    Ok((bbox, routes, report))
 }
 
 fn relations_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block) -> Result<()> {
@@ -734,6 +796,8 @@ fn nodes_block(ctx: &Ctx, block: &PrimitiveBlock, out: &mut Block, node: impl Fn
     }
 }
 
+const MISSING_NODES: &str = "some of its nodes are not in the file";
+
 /// `coords`: the locations of the way's nodes, without those not in the file.
 fn resolve_way(ctx: &Ctx, rec: WayRec, coords: Vec<P>, out: &mut Block) {
     if let Some((src, counted, ids, real)) = &rec.route {
@@ -754,6 +818,7 @@ fn resolve_way(ctx: &Ctx, rec: WayRec, coords: Vec<P>, out: &mut Block) {
         out.kept_tags.insert(rec.id * 4 + 1, rec.kept);
     }
     let ring = geom::closed_way_ring(&coords, true);
+    let missing = coords.len() < rec.refs;
     let is_label = |o: &Out| ctx.labels.is_some_and(|(l, _)| l == o.layer);
     for o in rec.outs {
         let id = rec.id * 4 + 1;
@@ -761,16 +826,38 @@ fn resolve_way(ctx: &Ctx, rec: WayRec, coords: Vec<P>, out: &mut Block) {
             GeometryKind::Line if coords.len() >= 2 => Geometry::Lines(vec![coords.clone()]),
             GeometryKind::Area | GeometryKind::Point if ring.is_some() => {
                 let rings = vec![ring.clone().unwrap_or_default()];
-                if let Some(f) = ctx.area_feature(id, o, rings) {
-                    out.features.push(f);
+                let sample = ctx.sample(&o, id);
+                let t = out.tallies.entry((o.layer, id & 3)).or_default();
+                match ctx.area_feature(id, o, rings) {
+                    Some(f) => {
+                        t.keep();
+                        if missing {
+                            t.change(MISSING_NODES, &sample);
+                        }
+                        out.features.push(f);
+                    }
+                    None => t.drop(TOO_SMALL, &sample),
                 }
                 continue;
             }
             GeometryKind::Point if !coords.is_empty() && !is_label(&o) => {
                 Geometry::Point(coords[coords.len() / 2])
             }
-            _ => continue,
+            _ => {
+                let reason = match o.kind {
+                    _ if coords.len() < 2 => "fewer than two of its nodes in the file",
+                    _ => "its line does not close",
+                };
+                ctx.tally(&mut out.tallies, &o, id, Err(reason));
+                continue;
+            }
         };
+        ctx.tally(&mut out.tallies, &o, id, Ok(()));
+        if missing {
+            let sample = ctx.sample(&o, id);
+            let t = out.tallies.entry((o.layer, id & 3)).or_default();
+            t.change(MISSING_NODES, &sample);
+        }
         out.features.push(Feature {
             id,
             layer: o.layer,

@@ -24,6 +24,7 @@ use crate::fetch::manifest::Manifest;
 use crate::fetch::regions::Subdivision;
 use crate::geom::{self, P};
 use crate::poly::Poly;
+use crate::tally::{self, Report, Tally};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Input {
@@ -265,6 +266,27 @@ pub struct Records {
     pub units: Interner,
     pub cities: Interner,
     pub codes: Interner,
+    /// The records read, and those left out. Of one source: [`Records::append`] leaves the
+    /// other's alone.
+    pub tally: Tally,
+}
+
+/// The reason for a house number that [`house_number`] cannot read. The rest are numbers that
+/// are not there; this one may be a kind of number the builder should learn.
+pub const NOT_UNDERSTOOD: &str = "number not understood";
+
+/// Why a house number that did not parse, or is 0, is none.
+fn no_number(raw: &str) -> &'static str {
+    let raw = raw.trim();
+    // "-9" and "-1" are some sources' "unknown", as 0 is.
+    let negative = raw
+        .strip_prefix('-')
+        .is_some_and(|n| n.parse::<u32>().is_ok());
+    if raw.is_empty() || negative || raw.bytes().all(|b| b == b'0') {
+        "no number"
+    } else {
+        NOT_UNDERSTOOD
+    }
 }
 
 impl Records {
@@ -276,18 +298,23 @@ impl Records {
             units: Interner::new(),
             cities: Interner::new(),
             codes: Interner::new(),
+            tally: Tally::default(),
         }
     }
 
     /// Adds `r`, unless it is outside `clip`, has no street, or no number, one that does not
     /// parse, or 0 (OpenAddresses' "unknown").
     pub fn push(&mut self, r: Raw, clip: Option<&Poly>) {
-        if r.street.is_empty() || clip.is_some_and(|c| !c.contains(r.p)) {
-            return;
-        }
         let Some(hn) = house_number(r.number).filter(|hn| hn.number != 0) else {
-            return;
+            return self.tally.drop(no_number(r.number), r.number);
         };
+        if r.street.is_empty() {
+            return self.tally.drop("no street", r.number);
+        }
+        if clip.is_some_and(|c| !c.contains(r.p)) {
+            return self.tally.drop("outside --clip-poly", "");
+        }
+        self.tally.keep();
         self.recs.push(Rec {
             src: r.src,
             num: hn.number,
@@ -333,15 +360,23 @@ impl Records {
 const OSM_PART: usize = 1 << 15;
 
 /// Reads the selected files, after the OSM records `osm`. Returns the records and the TIGER
-/// ranges, those inside `clip` if there is one.
+/// ranges, those inside `clip` if there is one. `iso`: the state or province they are of, for
+/// `report`.
 pub fn extract(
     sel: &Selected,
     osm: Vec<Point>,
     clip: Option<&Poly>,
+    iso: &str,
+    report: &mut Report,
 ) -> Result<(Records, Vec<tiger::Range>)> {
     let mut all = Records::new();
-    let mut add = |parts: Vec<Records>| parts.into_iter().for_each(|p| all.append(p));
-    add(osm
+    let mut add = |source: &str, parts: Vec<Records>| {
+        for p in parts {
+            report.add(format!("addresses/{source}/{iso}"), &p.tally);
+            all.append(p);
+        }
+    };
+    let points = osm
         .par_chunks(OSM_PART)
         .map(|points| {
             let mut part = Records::new();
@@ -350,20 +385,50 @@ pub fn extract(
             }
             part
         })
-        .collect());
+        .collect();
+    add("osm", points);
     drop(osm);
-    add(sources::openaddresses(&sel.openaddresses, clip)?);
+    let files = sources::openaddresses(&sel.openaddresses, clip)?;
+    let mut odd = Vec::new();
+    for (path, parts) in sel.openaddresses.iter().zip(files) {
+        let mut file = Tally::default();
+        parts.iter().for_each(|p| file.merge(&p.tally));
+        odd.extend(look_at(path, &file));
+        add("openaddresses", parts);
+    }
     if let Some((path, codes)) = &sel.nar {
-        add(sources::nar(path, codes, clip)?);
+        add("nar", sources::nar(path, codes, clip)?);
     }
     for (path, abbr, code) in &sel.oda {
-        add(vec![sources::oda(path, abbr, code, clip)?]);
+        add("oda", vec![sources::oda(path, abbr, code, clip)?]);
     }
-    let mut ranges = tiger::read(&sel.tiger)?;
+    for (key, t) in odd {
+        report.add(key, &t);
+    }
+    let (mut ranges, read) = tiger::read(&sel.tiger)?;
+    report.add(format!("address ranges/tiger/{iso}"), &read);
     if let Some(clip) = clip {
         ranges.retain(|r| clip.meets(&r.line));
     }
     Ok((all, ranges))
+}
+
+/// The report's row for the file at `path` if more than 1% of its house numbers, and more than
+/// 100, are not understood: a county that writes them in a way of its own.
+fn look_at(path: &Path, read: &Tally) -> Option<(String, Tally)> {
+    let c = read.dropped.get(NOT_UNDERSTOOD)?;
+    if c.n <= 100 || c.n * 100 <= read.read {
+        return None;
+    }
+    let path = path.to_string_lossy();
+    let name = path.rsplit_once("openaddresses/").map_or(&*path, |p| p.1);
+    let row = Tally {
+        read: read.read,
+        kept: read.kept,
+        dropped: [(NOT_UNDERSTOOD.into(), c.clone())].into(),
+        ..Tally::default()
+    };
+    Some((format!("{}{name}", tally::FILES), row))
 }
 
 /// Attaches the records within `attach_m` ([`attach::attach`]).
@@ -458,7 +523,8 @@ pub struct Fallback {
 }
 
 /// The ranges with no merged address (`reps`) on their street, in them and within
-/// [`TIGER_NEAR_M`] of their line, on the street nearest their middle within `attach_m`.
+/// [`TIGER_NEAR_M`] of their line, on the street nearest their middle within `attach_m`. The
+/// tally says what became of all of them.
 pub fn fallback_ranges(
     ranges: &[tiger::Range],
     keys: &mut streets::Keys,
@@ -466,7 +532,7 @@ pub fn fallback_ranges(
     reps: &[u32],
     streets: &Streets,
     attach_m: f64,
-) -> Vec<Fallback> {
+) -> (Vec<Fallback>, Tally) {
     let range_keys = {
         let mut uniq = Interner::new();
         let ids: Vec<u32> = ranges.iter().map(|r| uniq.intern(&r.street)).collect();
@@ -509,7 +575,7 @@ pub fn fallback_ranges(
         .collect();
     drop(by_cell);
     let keys = &*keys;
-    (0..ranges.len())
+    let kept: Vec<Fallback> = (0..ranges.len())
         .into_par_iter()
         .filter(|&i| !hits[i])
         .filter_map(|i| {
@@ -535,7 +601,19 @@ pub fn fallback_ranges(
                 right: t.right,
             })
         })
-        .collect()
+        .collect();
+    let mut tally = Tally {
+        read: ranges.len() as u64,
+        kept: kept.len() as u64,
+        ..Tally::default()
+    };
+    let covered = hits.iter().filter(|&&h| h).count() as u64;
+    tally.lose_n("not needed: there is an address in it", covered);
+    tally.lose_n(
+        "no street of its name near",
+        tally.read - tally.kept - covered,
+    );
+    (kept, tally)
 }
 
 /// Greedy clustering within each group: a record joins the first cluster whose kept record

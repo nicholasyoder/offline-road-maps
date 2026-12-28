@@ -25,6 +25,7 @@ use crate::geom::P;
 use crate::spill::{Chunk, SpillFile};
 use crate::street::encode::{Blocks, DICT_KIB, blocked, read_blocks, string};
 use crate::street::{STEP_M, Table};
+use crate::tally::{Report, Tally};
 
 /// The section IDs; `ALSE` blocks hold whole cells of [`CELL_ZOOM`], and its positions are
 /// in units of 2^[`LSE_SHIFT`] world units.
@@ -238,12 +239,13 @@ fn ranks(list: &Names, keep: impl Fn(u32) -> bool + Sync) -> (Vec<u32>, Vec<u32>
 
 /// Places the merged addresses and ranges on `table`. `unattached`: [`Merged::unattached`],
 /// read back. `path`: where the placed addresses wait. Also returns the number of ranges
-/// dropped.
+/// dropped; what became of all is added to `report`.
 pub fn place<'a>(
     table: &Table,
     unattached: &[Unattached],
     m: &'a Merged,
     path: &Path,
+    report: &mut Report,
 ) -> Result<(Input<'a>, u64)> {
     let (suf_order, suf_rank) = ranks(&m.suffixes.names, |_| true);
     // Interner ID 0 is the empty string, which sorts first.
@@ -286,6 +288,21 @@ pub fn place<'a>(
         let pieces: Result<Vec<_>> = m.attached.map_from(place)?.into_iter().collect();
         Ok(pieces?.concat())
     })?;
+    let count = |key: &str, read: usize, kept: usize, report: &mut Report| {
+        let mut t = Tally {
+            read: read as u64,
+            kept: kept as u64,
+            ..Tally::default()
+        };
+        t.lose_n("its street is not in the table", t.read - t.kept);
+        report.add(key, &t);
+    };
+    count(
+        "addresses/on a street",
+        m.attached.len(),
+        entries.len(),
+        report,
+    );
     let points = unattached
         .iter()
         .enumerate()
@@ -332,7 +349,9 @@ pub fn place<'a>(
         })
         .collect();
     let dropped = placed.iter().filter(|r| r.is_none()).count() as u64;
+    let n = placed.len();
     let mut ranges: Vec<RangeRec> = placed.into_iter().flatten().collect();
+    count("address ranges/on a street", n, ranges.len(), report);
     ranges.par_sort_unstable_by_key(|r| (r.street, r.start.min(r.end), r.from, r.to));
     let input = Input {
         entries,

@@ -49,6 +49,7 @@ use crate::pbf::Pbf;
 use crate::pbf::locate::{Located, Node};
 use crate::pbf::nodes::{NodeSet, RankedLocations};
 use crate::spill::{self, Spill, SpillPath};
+use crate::tally;
 use crate::{mib, peak_rss_mib};
 pub use read::{ReadStats, read};
 pub use restrict::RestrictionStats;
@@ -457,6 +458,35 @@ pub struct Stats {
     pub restrict_s: f64,
     pub components_s: f64,
     pub peak_rss_mib: f64,
+}
+
+impl Stats {
+    /// What became of the roads and the turn restrictions.
+    pub fn report(&self) -> tally::Report {
+        let mut ways = self.read.ways.clone();
+        // These are found out only once the ways have their nodes.
+        for (reason, n) in [
+            (
+                "fewer than two of its nodes in the file",
+                self.read.dropped_short,
+            ),
+            ("a ferry that meets no road", self.ferries_unconnected),
+        ] {
+            ways.kept -= n;
+            ways.lose_n(reason, n);
+        }
+        let mut report = tally::Report::default();
+        report.add("roads for cars/ways", &ways);
+        report.add(
+            "roads for cars/restrictions as read",
+            &self.read.restrictions,
+        );
+        report.add(
+            "roads for cars/restrictions applied",
+            &self.restrictions.tally,
+        );
+        report
+    }
 }
 
 /// The largest U-turn penalty, in seconds ([`Edge::uturn_ds`] holds tenths in 16 bits).

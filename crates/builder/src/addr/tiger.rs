@@ -10,6 +10,7 @@ use omp_core::normalize::{NumberKind, house_number};
 use rayon::prelude::*;
 
 use crate::geom::{self, P};
+use crate::tally::Tally;
 
 /// One side of one TIGER segment, or one stretch of an OSM interpolation way between two
 /// numbered nodes.
@@ -157,7 +158,7 @@ fn polyline(rec: &[u8]) -> Result<Vec<P>> {
     Ok(line)
 }
 
-fn read_zip(path: &PathBuf) -> Result<Vec<Range>> {
+fn read_zip(path: &PathBuf) -> Result<(Vec<Range>, Tally)> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut z = zip::ZipArchive::new(f).with_context(|| format!("read {}", path.display()))?;
     let mut read = |ext: &str| -> Result<Vec<u8>> {
@@ -185,9 +186,10 @@ fn read_zip(path: &PathBuf) -> Result<Vec<Range>> {
         (false, col("LFROMHN")?, col("LTOHN")?, col("PARITYL")?),
         (true, col("RFROMHN")?, col("RTOHN")?, col("PARITYR")?),
     ];
-    let mut ranges = Vec::new();
+    let (mut ranges, mut tally) = (Vec::new(), Tally::default());
     for (rec, line) in lines.into_iter().enumerate() {
         if line.len() < 2 {
+            tally.drop("no line", dbf.get(rec, name));
             continue;
         }
         for &(right, from, to, parity) in &sides {
@@ -198,8 +200,14 @@ fn read_zip(path: &PathBuf) -> Result<Vec<Range>> {
             let plain = |s: &str| house_number(s).filter(|h| h.kind == NumberKind::Plain);
             // Range ends that are not plain numbers (e.g. "100-01") drop the range.
             let (Some(f), Some(t)) = (plain(f), plain(t)) else {
+                tally.drop("ends are not plain numbers", &format!("{f} to {t}"));
                 continue;
             };
+            if dbf.get(rec, name).is_empty() {
+                tally.drop("no street", "");
+                continue;
+            }
+            tally.keep();
             ranges.push(Range {
                 right: Some(right),
                 from: f.number,
@@ -210,12 +218,14 @@ fn read_zip(path: &PathBuf) -> Result<Vec<Range>> {
             });
         }
     }
-    Ok(ranges)
+    Ok((ranges, tally))
 }
 
-pub fn read(files: &[PathBuf]) -> Result<Vec<Range>> {
+pub fn read(files: &[PathBuf]) -> Result<(Vec<Range>, Tally)> {
     let parts: Vec<_> = files.par_iter().map(read_zip).collect::<Result<_>>()?;
-    Ok(parts.into_iter().flatten().collect())
+    let mut tally = Tally::default();
+    parts.iter().for_each(|p| tally.merge(&p.1));
+    Ok((parts.into_iter().flat_map(|p| p.0).collect(), tally))
 }
 
 #[cfg(test)]

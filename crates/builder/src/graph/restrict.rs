@@ -23,6 +23,7 @@ use omp_core::profile::Restriction;
 use serde::{Deserialize, Serialize};
 
 use super::{Csr, Edge, HashMap, RestrictionIn, Via};
+use crate::tally::Tally;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct RestrictionStats {
@@ -46,6 +47,8 @@ pub struct RestrictionStats {
     pub uturn_copies: u64,
     #[serde(default)]
     pub uturn_edges: u64,
+    #[serde(default)]
+    pub tally: Tally,
 }
 
 /// The nodes next to `v` along `seq`, where `v` is one of its ends.
@@ -135,6 +138,8 @@ fn forbidden(
             || matches!(r.via, Via::Node(_)) && v.is_none();
         if missing {
             st.missing_members += 1;
+            let id = r.id.to_string();
+            st.tally.drop("a member is not a road in the graph", &id);
             continue;
         }
         let mut found = Vec::new();
@@ -168,9 +173,11 @@ fn forbidden(
         }
         if !usable {
             st.broken += 1;
+            st.tally.drop("its members do not meet", &r.id.to_string());
             continue;
         }
         st.applied += 1;
+        st.tally.keep();
         st.via_ways += u64::from(matches!(r.via, Via::Ways(_)));
         paths.extend(found);
     }

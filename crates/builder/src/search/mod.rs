@@ -32,6 +32,7 @@ use crate::admin::towns::{self, FALLBACK, Fallbacks, Located, Source, Town};
 use crate::geom::{Geometry, P};
 use crate::pbf::features::{Feature, KeepTags};
 use crate::street::Table;
+use crate::tally::{Report, Tally};
 use crate::tiles;
 
 /// A token in more entries than this is left out of postings when it is
@@ -235,6 +236,8 @@ pub struct Collector {
     feats: Vec<Feat>,
     /// The [`alt_keys`] of the features collected, by [`Feature::id`].
     alts: HashMap<i64, Vec<(String, String)>>,
+    /// By whitelist layer.
+    tallies: std::collections::BTreeMap<u8, Tally>,
 }
 
 impl Collector {
@@ -262,7 +265,17 @@ impl Collector {
             minzoom: tiles::minzooms(wl),
             feats: Vec::new(),
             alts: HashMap::new(),
+            tallies: Default::default(),
         }
+    }
+
+    /// What became of the features added.
+    pub fn report(&self, wl: &Whitelist) -> Report {
+        let mut report = Report::default();
+        for (&l, t) in &self.tallies {
+            report.add(format!("search/{}", wl.layers[l as usize].name), t);
+        }
+        report
     }
 
     /// What the feature reader keeps for [`Collector::add`]: the [`alt_keys`] of the features of
@@ -284,9 +297,12 @@ impl Collector {
             };
             let Geometry::Point(p) = f.geom else { continue };
             let prop = |k: u8| f.props.iter().find(|(pk, _)| *pk == k).map(|(_, v)| &**v);
+            let tally = self.tallies.entry(f.layer).or_default();
             let Some(name) = prop(name_prop).map(str::trim).filter(|n| !n.is_empty()) else {
+                tally.drop("no name", "");
                 continue;
             };
+            tally.keep();
             if let Some(alts) = kept.get(&f.id) {
                 self.alts.entry(f.id).or_insert_with(|| alts.clone());
             }

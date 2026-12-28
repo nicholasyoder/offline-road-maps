@@ -16,13 +16,13 @@ use serde::de::DeserializeOwned;
 use xxhash_rust::xxh3::xxh3_128;
 
 /// The admin areas as read ([`crate::admin::read::AdminData`]).
-pub const ADMIN: u32 = 1;
+pub const ADMIN: u32 = 2;
 /// The tile cut: the tile store, its entries, and what is collected for search.
-pub const TILES: u32 = 4;
+pub const TILES: u32 = 5;
 /// The OSM addresses and street ways, and their merge.
-pub const ADDRESSES: u32 = 4;
+pub const ADDRESSES: u32 = 5;
 /// The car routing graph, with the profile it was built with.
-pub const GRAPH: u32 = 4;
+pub const GRAPH: u32 = 5;
 /// The contraction hierarchy of the graph; its key also holds the graph's version.
 pub const CH: u32 = 1;
 

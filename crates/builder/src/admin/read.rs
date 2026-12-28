@@ -14,6 +14,7 @@ use crate::pbf::{
     Kinds, Pbf,
     nodes::{NodeSet, RankedLocations},
 };
+use crate::tally::Tally;
 
 /// Alternative names kept with each area, for search aliases (decision 6).
 pub const ALT_NAMES: &[&str] = &[
@@ -99,6 +100,8 @@ pub struct ReadStats {
     pub places: BTreeMap<String, u64>,
     pub member_ways: u64,
     pub member_nodes: u64,
+    /// The areas, with the names of those lost or cut.
+    pub areas: Tally,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,7 +305,8 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
         .collect();
     drop(locs);
 
-    let built: Vec<(u8, Option<Area>, bool, bool)> = rels
+    let mut tally = Tally::default();
+    let built: Vec<(u8, Result<Area, String>, bool, bool)> = rels
         .into_par_iter()
         .map(|mut r| {
             let present: Vec<(&[P], bool)> = r
@@ -316,7 +320,8 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
                 Assembly::Broken(rings) => (rings, true),
             };
             if rings.is_empty() {
-                return (r.level, None, missing, broken);
+                let name = r.tags.remove("name").unwrap_or_default();
+                return (r.level, Err(name), missing, broken);
             }
             let node = |id: Option<i64>| id.and_then(|id| labels.get(&id));
             let inside = |p: P| omp_core::geo::rings_contain(&rings, p);
@@ -350,7 +355,7 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
                 rings,
                 broken,
             };
-            (area.level, Some(area), missing, broken)
+            (area.level, Ok(area), missing, broken)
         })
         .collect();
     let mut areas = Vec::new();
@@ -359,10 +364,26 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
         s.relations += 1;
         s.missing_members += u64::from(missing);
         // Counted even when dropped, so the extract's cut shows.
-        let Some(a) = a else {
-            s.empty += 1;
-            continue;
+        let a = match a {
+            Ok(a) => a,
+            Err(name) => {
+                s.empty += 1;
+                let reason = match missing {
+                    true => "cut by the edge of the file: no ring closes",
+                    false => "no ring closes",
+                };
+                tally.drop(reason, &format!("{name} (level {level})"));
+                continue;
+            }
         };
+        tally.keep();
+        if broken {
+            let reason = match missing {
+                true => "cut by the edge of the file: only the rings that close",
+                false => "not every ring closes",
+            };
+            tally.change(reason, &format!("{} (level {level})", a.name));
+        }
         s.broken += u64::from(broken && !missing);
         s.ok += u64::from(!broken);
         s.vertices += a.rings.iter().map(|r| r.len() as u64).sum::<u64>();
@@ -374,6 +395,7 @@ pub fn read(pbf: &Pbf) -> Result<AdminData> {
         }
         areas.push(a);
     }
+    stats.areas = tally;
     Ok(AdminData {
         areas,
         places,

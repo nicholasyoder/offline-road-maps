@@ -21,6 +21,7 @@ use crate::geom::{self, BBox, P};
 use crate::pbf::{Kinds, Pbf, locate};
 use crate::poly::Poly;
 use crate::spill::{Chunk, SpillFile};
+use crate::tally::{Report, Tally};
 
 /// A named highway way. Addresses attach to these.
 #[derive(Clone)]
@@ -221,6 +222,8 @@ pub struct OsmAddresses {
     /// Ranges in all, and those in no subdivision.
     pub all_ranges: usize,
     pub ranges_outside: usize,
+    /// The streets and ranges left out.
+    pub report: Report,
 }
 
 /// Highway values that are not streets an address can be on.
@@ -564,7 +567,7 @@ type Paths<'a> = &'a dyn Fn(&str) -> PathBuf;
 /// `margin_deg`, its own touch.
 pub fn read(pbf: &Pbf, polys: &[Poly], margin_deg: f64, path: Paths) -> Result<OsmAddresses> {
     let points = Points::create(path("address-points"), polys.len())?;
-    let (streets, all) = read_with(pbf, path, Some((polys, &points)))?;
+    let (streets, all, report) = read_with(pbf, path, Some((polys, &points)))?;
     crate::release_memory();
     points.flush()?;
 
@@ -604,13 +607,15 @@ pub fn read(pbf: &Pbf, polys: &[Poly], margin_deg: f64, path: Paths) -> Result<O
         owned,
         all_ranges,
         ranges_outside,
+        report,
     })
 }
 
 /// Only the street ways, with their coordinates: for `build --addresses none`, which merges
 /// no addresses, and `omp-builder streets`.
-pub fn read_streets(pbf: &Pbf, path: Paths) -> Result<Ways> {
-    Ok(read_with(pbf, path, None)?.0)
+pub fn read_streets(pbf: &Pbf, path: Paths) -> Result<(Ways, Report)> {
+    let (ways, _, report) = read_with(pbf, path, None)?;
+    Ok((ways, report))
 }
 
 /// The streets, and with `addresses`, the interpolation ranges; address points are added to
@@ -619,7 +624,7 @@ fn read_with(
     pbf: &Pbf,
     path: Paths,
     addresses: Option<(&[Poly], &Points)>,
-) -> Result<(Ways, Vec<Range>)> {
+) -> Result<(Ways, Vec<Range>, Report)> {
     let ways = locate::Ways::create(path)?;
     let endpoint_ids = Mutex::new(HashSet::new());
     pbf.pass(
@@ -658,15 +663,17 @@ fn read_with(
 
     let mut streets = WaysBuilder::new();
     let mut ranges: Vec<(i64, Vec<Range>)> = Vec::new();
+    let (mut street_tally, mut range_tally) = (Tally::default(), Tally::default());
     ways.in_order(
         |recs, nodes| {
+            let (mut street_tally, mut range_tally) = (Tally::default(), Tally::default());
             let (mut streets, mut ranges, mut found) = (Vec::new(), Vec::new(), Vec::new());
             let mut at = 0;
             for rec in recs {
                 let nodes = &nodes[at..at + rec.refs];
                 at += rec.refs;
                 if let Some(i) = &rec.interp {
-                    ranges.push((rec.id, interpolate(i, nodes, &endpoints)));
+                    ranges.push((rec.id, interpolate(i, nodes, &endpoints, &mut range_tally)));
                 }
                 let (refs, coords): (Vec<i64>, Vec<P>) =
                     nodes.iter().filter_map(|&(id, p)| Some((id, p?))).collect();
@@ -679,9 +686,15 @@ fn read_with(
                     };
                     push_points(t, p, &mut found);
                 }
-                if let Some((names, nnames, class)) = rec.street
-                    && coords.len() >= 2
-                {
+                if let Some((names, nnames, class)) = rec.street {
+                    if coords.len() < 2 {
+                        street_tally.drop("fewer than two of its nodes in the file", &names[0]);
+                        continue;
+                    }
+                    street_tally.keep();
+                    if coords.len() < rec.refs {
+                        street_tally.change("some of its nodes are not in the file", &names[0]);
+                    }
                     streets.push(StreetWay {
                         id: rec.id,
                         names,
@@ -695,9 +708,11 @@ fn read_with(
             if let Some((polys, points)) = addresses {
                 points.add(polys, found)?;
             }
-            Ok((streets, ranges))
+            Ok((streets, ranges, street_tally, range_tally))
         },
-        |(found, mut lines)| {
+        |(found, mut lines, streets_read, ranges_read)| {
+            street_tally.merge(&streets_read);
+            range_tally.merge(&ranges_read);
             for s in found {
                 streets.push(s);
             }
@@ -707,14 +722,23 @@ fn read_with(
     )?;
     ranges.sort_unstable_by_key(|r| r.0);
     let ranges = ranges.into_iter().flat_map(|r| r.1).collect();
-    Ok((streets.finish(), ranges))
+    let mut report = Report::default();
+    report.add("streets/osm", &street_tally);
+    report.add("address ranges/osm", &range_tally);
+    Ok((streets.finish(), ranges, report))
 }
 
 /// One range per pair of consecutive numbered nodes of an `addr:interpolation` way. The
 /// numbered nodes themselves are already address points.
-fn interpolate(i: &Interp, nodes: &[locate::Node], endpoints: &Endpoints) -> Vec<Range> {
+fn interpolate(
+    i: &Interp,
+    nodes: &[locate::Node],
+    endpoints: &Endpoints,
+    tally: &mut Tally,
+) -> Vec<Range> {
     let mut out = Vec::new();
     let Some(coords) = nodes.iter().map(|n| n.1).collect::<Option<Vec<P>>>() else {
+        tally.drop("some of its nodes are not in the file", "");
         return out;
     };
     let numbered: Vec<(usize, &String, &String)> = nodes
@@ -722,11 +746,15 @@ fn interpolate(i: &Interp, nodes: &[locate::Node], endpoints: &Endpoints) -> Vec
         .enumerate()
         .filter_map(|(k, (id, _))| endpoints.get(id).map(|(n, s)| (k, n, s)))
         .collect();
+    if numbered.len() < 2 {
+        tally.drop("no numbers at its ends", "");
+    }
     for pair in numbered.windows(2) {
         let (ka, na, sa) = pair[0];
         let (kb, nb, sb) = pair[1];
         let plain = |n: &str| house_number(n).filter(|h| h.kind == NumberKind::Plain);
         let (Some(a), Some(b), Some(step)) = (plain(na), plain(nb), i.step) else {
+            tally.drop("ends are not plain numbers", &format!("{na} to {nb}"));
             continue;
         };
         let (a, b) = (a.number, b.number);
@@ -734,6 +762,7 @@ fn interpolate(i: &Interp, nodes: &[locate::Node], endpoints: &Endpoints) -> Vec
         let parity_ok = i.parity.is_none_or(|p| a % 2 == p && b % 2 == p);
         if span == 0 || span % step != 0 || span / step > MAX_INTERPOLATED || !parity_ok || kb == ka
         {
+            tally.drop("ends do not fit its step", &format!("{a} to {b}"));
             continue;
         }
         let street = i
@@ -753,6 +782,7 @@ fn interpolate(i: &Interp, nodes: &[locate::Node], endpoints: &Endpoints) -> Vec
             street,
             line: coords[ka..=kb].to_vec(),
         };
+        tally.keep();
         out.push(range);
     }
     out
@@ -842,15 +872,23 @@ mod tests {
         let ends: Endpoints = [(1, "2"), (3, "10"), (4, "13")]
             .map(|(id, n)| (id, (n.to_owned(), "Main".to_owned())))
             .into();
+        let mut t = Tally::default();
         // 10 to 13 is no run of even numbers.
-        let got = interpolate(&line(Some(2), Some(0)), &nodes, &ends);
+        let got = interpolate(&line(Some(2), Some(0)), &nodes, &ends, &mut t);
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].from, got[0].to, got[0].parity), (2, 10, b'E'));
         assert_eq!((got[0].line.len(), &*got[0].street), (3, "Main"));
-        assert_eq!(interpolate(&line(Some(1), None), &nodes, &ends).len(), 2);
+        assert_eq!(
+            interpolate(&line(Some(1), None), &nodes, &ends, &mut t).len(),
+            2
+        );
+        assert_eq!(
+            (t.read, t.kept, t.dropped("ends do not fit its step")),
+            (4, 3, 1)
+        );
         // A line with a node missing is left out.
         let mut cut = nodes;
         cut[1].1 = None;
-        assert!(interpolate(&line(Some(2), Some(0)), &cut, &ends).is_empty());
+        assert!(interpolate(&line(Some(2), Some(0)), &cut, &ends, &mut t).is_empty());
     }
 }

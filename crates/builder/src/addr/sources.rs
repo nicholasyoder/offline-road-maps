@@ -87,10 +87,10 @@ impl<R: BufRead> Iterator for LineBlocks<R> {
 }
 
 /// One gzipped GeoJSON-lines file per path. Lines that do not parse, and features with no
-/// point, are skipped. The records of the files are in order, in one or more [`Records`] per
-/// file: the big files are parsed on several threads.
-pub fn openaddresses(files: &[PathBuf], clip: Option<&Poly>) -> Result<Vec<Records>> {
-    let files: Vec<Vec<Records>> = files
+/// point, are skipped. The records of each file are in order, in one or more [`Records`]: the
+/// big files are parsed on several threads.
+pub fn openaddresses(files: &[PathBuf], clip: Option<&Poly>) -> Result<Vec<Vec<Records>>> {
+    files
         .par_iter()
         .map(|path| {
             let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -109,8 +109,7 @@ pub fn openaddresses(files: &[PathBuf], clip: Option<&Poly>) -> Result<Vec<Recor
             parts.sort_unstable_by_key(|p| p.0);
             Ok(parts.into_iter().map(|p| p.1).collect())
         })
-        .collect::<Result<_>>()?;
-    Ok(files.into_iter().flatten().collect())
+        .collect()
 }
 
 /// The addresses in lines of GeoJSON features.
@@ -118,9 +117,11 @@ fn features(lines: &str, clip: Option<&Poly>) -> Records {
     let mut out = Records::new();
     for line in lines.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(feat) = serde_json::from_str::<OaFeature>(line) else {
+            out.tally.drop("line cannot be read", line);
             continue;
         };
         let Some(p) = point(&feat.geometry) else {
+            out.tally.drop("no location", "");
             continue;
         };
         let raw = Raw {
@@ -330,11 +331,13 @@ pub fn nar(zip: &Path, codes: &[&str], clip: Option<&Poly>) -> Result<Vec<Record
                 let quebec = name.contains("_24");
                 for rec in rdr.records() {
                     let Ok(rec) = rec else {
+                        out.tally.drop("line cannot be read", "");
                         continue;
                     };
                     let loc = parse_guid(field(&rec, guid))
                         .and_then(|id| locs.get(&id).copied().flatten());
                     let Some((p, building)) = loc else {
+                        out.tally.drop("no location", field(&rec, guid));
                         continue;
                     };
                     let raw = Raw {
@@ -400,12 +403,15 @@ pub fn oda(zip: &Path, abbr: &str, code: &str, clip: Option<&Poly>) -> Result<Re
         let mut out = Records::new();
         for rec in rdr.records() {
             let Ok(rec) = rec else {
+                out.tally.drop("line cannot be read", "");
                 continue;
             };
             if field(&rec, pruid).trim() != code {
+                out.tally.drop("another province's", field(&rec, pruid));
                 continue;
             }
             let Some(p) = lat_lon(field(&rec, lat), field(&rec, lon)) else {
+                out.tally.drop("no location", "");
                 continue;
             };
             let full = field(&rec, street).trim();
@@ -436,6 +442,7 @@ pub fn oda(zip: &Path, abbr: &str, code: &str, clip: Option<&Poly>) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tally::Tally;
 
     #[test]
     fn nar_street_and_civic() {
@@ -471,6 +478,7 @@ mod tests {
         assert_eq!(got.recs.len(), 1);
         let r = &got.recs[0];
         assert_eq!((r.num, got.cities.names.get(r.city)), (12, "Ottawa"));
+        assert_eq!((got.tally.read, got.tally.kept), (2, 1));
     }
 
     #[test]
@@ -496,13 +504,20 @@ mod tests {
         std::io::Write::write_all(&mut gz, whole.as_bytes()).unwrap();
         gz.finish().unwrap();
 
-        let parts = openaddresses(&[path.clone(), path], None).unwrap();
-        assert!(parts.len() >= 6, "{}", parts.len());
+        let files = openaddresses(&[path.clone(), path], None).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].len() >= 3, "{}", files[0].len());
         let mut got = Records::new();
-        parts.into_iter().for_each(|p| got.append(p));
+        let mut tally = Tally::default();
+        for p in files.into_iter().flatten() {
+            tally.merge(&p.tally);
+            got.append(p);
+        }
         let want = features(&format!("{whole}\n{whole}"), None);
         // Numbers 0 are left out.
         assert_eq!(want.recs.len(), 2 * 58_800);
+        assert_eq!(tally, want.tally);
+        assert_eq!((tally.read, tally.dropped("no number")), (120_000, 2_400));
         assert_eq!(got.recs.len(), want.recs.len());
         for (g, w) in got.recs.iter().zip(&want.recs) {
             assert_eq!(

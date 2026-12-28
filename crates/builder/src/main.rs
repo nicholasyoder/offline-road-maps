@@ -17,6 +17,7 @@ mod routing;
 mod search;
 mod spill;
 mod street;
+mod tally;
 mod tiles;
 mod tz;
 

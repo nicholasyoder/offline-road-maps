@@ -1307,7 +1307,7 @@ pub fn run(args: StreetsArgs, work_dir: &Path) -> Result<()> {
     let pbf = Pbf::open(&args.input)?;
     let admin = admin::load(&pbf)?;
     let t = Instant::now();
-    let ways = osm::read_streets(&pbf, &spill::paths(work_dir, "streets")?)?;
+    let (ways, _) = osm::read_streets(&pbf, &spill::paths(work_dir, "streets")?)?;
     let read_s = t.elapsed().as_secs_f64();
     eprintln!(
         "  streets: {} ways read in {read_s:.1} s, peak RSS {:.0} MiB",

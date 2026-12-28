@@ -33,6 +33,7 @@ use crate::pbf::Pbf;
 use crate::poly::Poly;
 use crate::search::AddressStreet;
 use crate::spill::Spill;
+use crate::tally::{Report, Tally};
 use crate::{mib, peak_rss_mib, rss_mib};
 
 /// Attach and dedup distances (phase 0 decision 10).
@@ -150,6 +151,7 @@ pub struct Merged {
     /// Manifest paths of the address files read (OSM is the input itself).
     pub files: Vec<String>,
     pub rows: Vec<SubRow>,
+    pub report: Report,
 }
 
 /// Items per chunk of the lists on disk.
@@ -181,6 +183,7 @@ impl Merged {
             postcodes: list(path("postcodes"), keep)?,
             files: Vec::new(),
             rows: Vec::new(),
+            report: Report::default(),
         })
     }
 
@@ -243,8 +246,14 @@ pub fn merge(
         points,
         ranges,
         owned,
+        report,
         ..
     } = osm;
+    m.report = report;
+    let mut outside = Tally::default();
+    outside.read = points.outside.load(Relaxed);
+    outside.lose_n("in no state or province asked for", outside.read);
+    m.report.add("addresses/osm/none", &outside);
     for (i, ((sub, ranges), idx)) in opts.subdivisions.iter().zip(ranges).zip(owned).enumerate() {
         let points = || points.load(i);
         merge_one(
@@ -287,7 +296,7 @@ fn merge_one(
     let sel = select(&opts.sources, &opts.inputs, std::slice::from_ref(sub))?;
     let clip = opts.clip.as_ref();
     let osm_points = if sel.osm { points()? } else { Vec::new() };
-    let (mut records, mut ranges) = extract(&sel, osm_points, clip)?;
+    let (mut records, mut ranges) = extract(&sel, osm_points, clip, &sub.iso(), &mut m.report)?;
     if sel.osm {
         let inside = |r: &tiger::Range| clip.is_none_or(|c| c.meets(&r.line));
         ranges.extend(osm_ranges.into_iter().filter(inside));
@@ -300,6 +309,7 @@ fn merge_one(
         units: unit_names,
         cities,
         codes,
+        tally: _,
     } = records;
     // The parts the records were read in, as much again as the records.
     crate::release_memory();
@@ -317,7 +327,7 @@ fn merge_one(
     );
     let merge = dedup(&recs, &keys, opts.dedup_m);
     let (cluster_units, cluster_codes) = clusters(&recs, &merge);
-    let fallbacks = fallback_ranges(
+    let (fallbacks, tally) = fallback_ranges(
         &ranges,
         &mut keys,
         &recs,
@@ -325,6 +335,8 @@ fn merge_one(
         &streets,
         opts.attach_m,
     );
+    m.report
+        .add(format!("address ranges/used/{}", sub.iso()), &tally);
     m.postcodes.push(&postcodes::points(
         &recs,
         &merge.reps,

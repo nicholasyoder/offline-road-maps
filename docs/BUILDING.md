@@ -102,6 +102,8 @@ omp-builder inspect $OMP_WORK/packs/delaware    # header, sections, the sources 
 omp-builder verify  $OMP_WORK/packs/delaware    # re-reads every section and checks its checksum
 ```
 
+The build ends with a list of what it read of each source, kept, and dropped and why, with examples. It also leaves the list beside the map (`delaware.report.toml`), and the next build of the same map shows the old number wherever it was clearly different. A sudden change there means the data, or the builder, lost something. The program does not need the file.
+
 Then look at it: `OfflineRoadMaps --pack $OMP_WORK/packs/delaware`.
 
 ### 3.2 A state or a province
