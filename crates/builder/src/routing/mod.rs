@@ -28,7 +28,7 @@ use omp_core::pack::Writer;
 use omp_core::profile;
 use omp_core::route::{self as core, GRID_ZOOM, Header, SHORTCUT};
 use omp_core::tile::hilbert;
-use omp_core::varint::{put, put_str, zigzag};
+use omp_core::varint::{Reader, put, put_str, zigzag};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -533,10 +533,13 @@ impl SegDir {
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
-        put(out, u64::from(self.time_ds));
-        put(out, u64::from(self.flags));
-        put(out, self.head.map_or(0, |h| u64::from(h) + 1));
+    /// As the reader has it; it runs to the plain node `end`.
+    fn direction(&self, end: u32) -> core::Direction {
+        core::Direction {
+            time_ds: self.time_ds,
+            flags: self.flags,
+            head: self.head.unwrap_or(end),
+        }
     }
 }
 
@@ -554,9 +557,9 @@ struct Seg {
     decimetres: u64,
     fwd: SegDir,
     bwd: Option<SegDir>,
-    /// Its first and last points in stored units, how many it has, and the deltas between
-    /// them, encoded.
-    ends: [[u32; 2]; 2],
+    /// Its first point in stored units, how many it has, and the deltas between them,
+    /// encoded.
+    start: P,
     points: u32,
     deltas: Vec<u8>,
 }
@@ -590,7 +593,7 @@ impl Seg {
             decimetres: (f64::from(seg.metres) * 10.0).round() as u64,
             fwd: SegDir::new(g, fwd, b),
             bwd: (!oneway).then(|| SegDir::new(g, bwd, a)),
-            ends: [pts[0], pts[pts.len() - 1]],
+            start: pts[0],
             points: pts.len() as u32,
             deltas,
         }
@@ -607,23 +610,39 @@ impl Seg {
         }
     }
 
-    /// Appends its record; `prev_a` and `cur` are the block's last first node and point.
-    fn encode(&self, prev_a: &mut u32, cur: &mut P, out: &mut Vec<u8>) {
-        put(out, zigzag(self.a as i32 - *prev_a as i32));
-        put(out, zigzag(self.b as i32 - self.a as i32));
-        *prev_a = self.a;
-        put(out, u64::from(self.bits));
-        put(out, u64::from(self.street));
-        put(out, u64::from(self.label));
-        put(out, self.decimetres);
-        self.fwd.encode(out);
-        if let Some(bwd) = &self.bwd {
-            bwd.encode(out);
+    /// About the bytes it would take by itself, uncompressed, to cut blocks by.
+    fn bytes(&self) -> usize {
+        20 + self.deltas.len()
+    }
+
+    /// As the reader has it.
+    fn segment(&self) -> io::Result<core::Segment> {
+        let mut at = self.start;
+        let mut points = Vec::with_capacity(self.points as usize);
+        points.push(at);
+        let mut r = Reader::new(&self.deltas);
+        while !r.at_end() {
+            for c in &mut at {
+                *c = c.wrapping_add_signed(r.zvarint()?);
+            }
+            points.push(at);
         }
-        put(out, u64::from(self.points));
-        put_delta(out, *cur, self.ends[0]);
-        out.extend_from_slice(&self.deltas);
-        *cur = self.ends[1];
+        Ok(core::Segment {
+            a: self.a,
+            b: self.b,
+            class: self.bits >> 3,
+            roundabout: self.bits & 4 != 0,
+            small: self.bits & 2 != 0,
+            street: self.street.checked_sub(1),
+            label: (self.label != 0).then_some(self.label),
+            metres: self.decimetres as f64 / 10.0,
+            forward: self.fwd.direction(self.b),
+            backward: self.bwd.as_ref().map(|d| d.direction(self.a)),
+            points: points
+                .into_iter()
+                .map(|p| p.map(|c| c << core::SHIFT))
+                .collect(),
+        })
     }
 }
 
@@ -631,6 +650,17 @@ fn put_delta(out: &mut Vec<u8>, from: P, to: P) {
     for i in 0..2 {
         put(out, zigzag((i64::from(to[i]) - i64::from(from[i])) as i32));
     }
+}
+
+/// `RGEO`'s blocks of these segments, each with its first segment, still to be compressed.
+fn segment_blocks(blocks: &[(u32, Vec<Seg>)]) -> io::Result<Vec<(u32, Vec<u8>)>> {
+    blocks
+        .par_iter()
+        .map(|(first, segs)| {
+            let segs: Vec<_> = segs.iter().map(Seg::segment).collect::<io::Result<_>>()?;
+            Ok((*first, core::encode_segments(&segs)))
+        })
+        .collect()
 }
 
 /// What [`sections`] needs of the graph besides its edges, mostly on disk: everything about
@@ -751,25 +781,32 @@ pub fn sections(
 
     // RGEO.
     let mut w = BlockWriter::new("rgeo", path, SPILL_BLOCKS)?;
-    let (mut i, mut prev_a, mut cur) = (0u32, 0u32, [0; 2]);
+    let mut count = 0u32;
+    // The block being filled, its first segment and about its bytes.
+    let (mut block, mut first, mut bytes) = (Vec::new(), 0, 0);
     for batch in parked.segments.batches() {
         let mut batch = batch?;
         batch.par_iter_mut().for_each(|s| s.renumber(&o.id));
-        for s in &batch {
-            w.record(i, true, |start, out| {
-                if start {
-                    (prev_a, cur) = (0, [0; 2]);
-                }
-                s.encode(&mut prev_a, &mut cur, out);
-            })?;
-            i += 1;
+        let mut full = Vec::new();
+        for s in batch {
+            if bytes >= BLOCK {
+                full.push((first, std::mem::take(&mut block)));
+                (first, bytes) = (count, 0);
+            }
+            bytes += s.bytes();
+            block.push(s);
+            count += 1;
         }
+        w.push(&segment_blocks(&full)?)?;
+    }
+    if !block.is_empty() {
+        w.push(&segment_blocks(&[(first, block)])?)?;
     }
     drop(parked.segments);
     let (frames, rgeo_raw) = w.finish(DICT_KIB)?;
     let rgeo = BlockedSection {
         id: core::RGEO,
-        count: i,
+        count,
         frames,
     };
 

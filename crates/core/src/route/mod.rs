@@ -16,6 +16,7 @@ mod guide;
 mod matrix;
 pub mod order;
 mod query;
+mod segments;
 mod trip;
 
 use std::io;
@@ -37,6 +38,7 @@ pub use guide::{Kind, Modifier, Names, Road, Side, Step, Turns, turn_cost_s};
 pub use matrix::Optimized;
 pub use order::{Ends, Matrix};
 pub use query::Seed;
+pub use segments::{decode_segments, encode_segments};
 pub use trip::{FAR_SNAP_M, Leg, Piece, Snap, Stop, Trip};
 
 pub const RHDR: [u8; 4] = *b"RHDR";
@@ -790,81 +792,6 @@ pub fn decode_nodes(raw: &[u8], first: u32, n: u32, nodes: u32) -> io::Result<No
         return Err(invalid("RCHE block has trailing bytes"));
     }
     Ok(NodeBlock { nodes: recs, edges })
-}
-
-fn direction(r: &mut Reader, end: u32, nodes: u32) -> io::Result<Direction> {
-    let time_ds = u32::try_from(r.varint()?).map_err(|_| invalid("RGEO time"))?;
-    let flags = u8::try_from(r.varint()?).map_err(|_| invalid("RGEO flags"))?;
-    let head = match r.varint()? {
-        0 => end,
-        h if h <= u64::from(nodes) => h as u32 - 1,
-        _ => return Err(invalid("RGEO head out of range")),
-    };
-    Ok(Direction {
-        time_ds,
-        flags,
-        head,
-    })
-}
-
-fn option(v: u64) -> io::Result<Option<u32>> {
-    match v {
-        0 => Ok(None),
-        v => u32::try_from(v - 1)
-            .map(Some)
-            .map_err(|_| invalid("RGEO index out of range")),
-    }
-}
-
-/// An `RGEO` block.
-pub fn decode_segments(raw: &[u8], nodes: u32) -> io::Result<Vec<Segment>> {
-    let mut r = Reader::new(raw);
-    let mut out = Vec::new();
-    let (mut a, mut cur) = (0u32, [0i64; 2]);
-    while !r.at_end() {
-        a = node_at(a, r.zvarint()?, nodes)?;
-        let b = node_at(a, r.zvarint()?, nodes)?;
-        let bits = r.varint()?;
-        let street = option(r.varint()?)?;
-        // Label 0 is the empty one, so the field is the label itself.
-        let label = match r.varint()? {
-            0 => None,
-            l => Some(u32::try_from(l).map_err(|_| invalid("RGEO label"))?),
-        };
-        let metres = r.varint()? as f64 / 10.0;
-        let forward = direction(&mut r, b, nodes)?;
-        let backward = match bits & 1 {
-            0 => Some(direction(&mut r, a, nodes)?),
-            _ => None,
-        };
-        let n = r.count()?;
-        if n < 2 || n > raw.len() {
-            return Err(invalid("bad RGEO point count"));
-        }
-        let mut points = Vec::with_capacity(n);
-        for _ in 0..n {
-            cur[0] += i64::from(r.zvarint()?);
-            cur[1] += i64::from(r.zvarint()?);
-            let q = |c: i64| -> io::Result<u32> {
-                u32::try_from(c << SHIFT).map_err(|_| invalid("RGEO point out of range"))
-            };
-            points.push([q(cur[0])?, q(cur[1])?]);
-        }
-        out.push(Segment {
-            a,
-            b,
-            class: u8::try_from(bits >> 3).map_err(|_| invalid("RGEO class"))?,
-            roundabout: bits & 4 != 0,
-            small: bits & 2 != 0,
-            street,
-            label,
-            metres,
-            forward,
-            backward,
-            points,
-        });
-    }
-    Ok(out)
 }
 
 /// An `RGRD` block.

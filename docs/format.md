@@ -346,22 +346,37 @@ edge  = target:zvarint  (weight << 3 | flags):varint  mid:zvarint
 
 ### `RGEO`: segments (spanning)
 
-zstd blocks of about 16 KiB uncompressed. `count` is the number of segments; `first` the block's first segment.
+zstd blocks of about 650 segments, which would take 16 KiB one by one. `count` is the number of segments; `first` the block's first segment. A block holds its segments in columns: one field of every segment, then the next field. What earlier fields tell is stored as a difference from it, so most bytes are small or zero.
 
 ```
-block     = segment*
-segment   = a:zvarint  b:zvarint  bits:varint  street:varint  label:varint  decimetres:varint
-            forward  [backward]  npts:varint  (dx:zvarint  dy:zvarint)*
-direction = time:varint  flags:varint  head:varint
+block  = n:varint  scale:varint  slope:zvarint  nspeeds:varint  speed:varint × nspeeds
+         bits:u8 × n
+         inner:varint × n
+         (a_ref:varint  b_ref:varint) × n
+         node:zvarint × new nodes
+         (x:zvarint  y:zvarint) × new a nodes
+         dx:u8 × steps  dy:u8 × steps  overflow:varint*
+         street:varint × n
+         label:varint × n
+         length:zvarint × n
+         flags:u8 × n  back_flags:u8 × two-way segments
+         (head:zvarint  [back_head:zvarint]) × n
+         speed_ref:varint × n  time:zvarint × n  back_time:zvarint × two-way segments
 ```
 
-- `a` and `b` are its plain end nodes: `a` as a delta from the previous segment's `a` in the block (from 0), `b` as a delta from `a`.
+`zvarint` here is zigzag of a 64-bit difference; sums wrap in 64 bits, and a result out of its field's range is damage. All predictions are in integers (`/` rounds toward zero, `>>` down), so every computer decodes the same.
+
+- `a` and `b` are its plain end nodes. The block's nodes are listed as they come, `a` before `b`: a ref of 0 adds a new one to the list, *k* > 0 is the *k*-th from the list's end, whose number and position are known. `node` is a new node's number: a new `a` as a delta from the last new `a` (from 0), a new `b` from its segment's `a`. A node that is seen again at another position (no graph has one) is a new one.
 - `bits`: `class << 3 | roundabout << 2 | small << 1 | oneway`. `class` is the road class as in `SSTR` (0–18), or 19 for a ferry. `roundabout` from `junction=roundabout|circular`. `small`: no node or copy in the large network leaves by the segment, so snapping avoids it. `oneway`: there is no `backward`.
-- `street`: the street ID + 1 of the way's piece in `SSTR`, for its name and refs; 0 if it has none (an unnamed road, a ferry).
+- `street`: the street ID of the way's piece in `SSTR`, for its name and refs, as the zigzag of its delta from the last segment's that has one (from 0), + 1; 0 if it has none (an unnamed road, a ferry).
 - `label`: an index into `RNAM`; 0, the empty label, for none.
-- `decimetres`: the way's length between the two nodes, before simplification.
-- `forward` is the way from `a` to `b`, `backward` the way back. Segments are oriented so that `forward` is open: a one-way road tagged against its nodes runs from its last node. `time`: tenths of a second, without the restricted-road penalty. `flags`: 1 toll, 2 ferry, 4 **restricted** (a road to start or end on only), 8 **entry** (it enters restricted roads from an open one: its weight in `RCHE` is `time` + 36,000), 16 **U-turn** (a route at the plain start node, not a copy, that leaves along this direction turns back the way it came: at a junction whose roads in are all two-way, one of them keeps the plain node instead of a copy; the edge's weight adds `uturn_penalty_s` × 10). `head`: the node a route reaches at the end of the direction when it starts on the segment, 0 for the plain end node, else the copy's node ID + 1.
-- Points run from `a` to `b`, simplified to 2 m, at least two, in units of 2⁶ world units as deltas from a cursor that starts at (0, 0) in each block, as `SGEO`'s.
+- `length`: the way's length in decimetres between the two nodes, before simplification, as the difference from `(L × S) >> 20`. *L* is the sum over the lines between its points of ⌊√((Δx² + Δy²) × 256)⌋, in stored units (so sixteenths of one). *S* = `scale + ((slope × (y − y₀)) >> 20)` is the scale at its first point's y, *y₀* being the block's first point's. The builder works out `scale` and `slope` from the latitude and stores them, as `cos` and `sinh` differ between computers.
+- Forward is the way from `a` to `b`, backward the way back. Segments are oriented so that forward is open: a one-way road tagged against its nodes runs from its last node.
+- `speed`: the block's speeds in hundredths of a km/h, at least one, none 0; the builder picks the up to 64 that give the most directions their exact time. `speed_ref` is the place of the segment's in that list + 1, or 0 for the same as the last segment of its class (the first speed before there is one).
+- `time`: the time forward in tenths of a second, without the restricted-road penalty, as the difference from `(decimetres × 720 + speed) / (2 × speed)`: signals, and rounding. `back_time`: the time backward as the difference from forward's.
+- `flags`: 1 toll, 2 ferry, 4 **restricted** (a road to start or end on only), 8 **entry** (it enters restricted roads from an open one: its weight in `RCHE` is the time + 36,000), 16 **U-turn** (a route at the plain start node, not a copy, that leaves along this direction turns back the way it came: at a junction whose roads in are all two-way, one of them keeps the plain node instead of a copy; the edge's weight adds `uturn_penalty_s` × 10). `back_flags` is backward's XOR forward's.
+- `head`: the node a route reaches at the end of the direction when it starts on the segment, the plain end node or a copy of it, as a delta from the plain end node.
+- Points run from `a` to `b`, simplified to 2 m, at least two, in units of 2⁶ world units; `inner` is how many there are between the ends. A new `a`'s `x` and `y` are deltas from the segment before's last point (from (0, 0)). The other points are stored as steps: one per inner point, and one to `b` where `b` is new (`steps` in all). Per axis a step is a prediction plus the unzigzagged `dx` or `dy`; 255 means 255 + the next `overflow` (x's before y's). With *p* the last step of the segment (0 before its first) and, where `b` is known, *q* = (`b` − the last point) / (the steps left, that to `b` included), the prediction is *q* for the first step and (*q* + *p*) / 2 after it; where `b` is new, *p* / 2.
 - Segments are ordered by the Hilbert key of their first point's z14 cell, then along a z24 Hilbert curve of that point, so each cell's own segments are one run of IDs (`RGRD`) and the segments of a route share blocks.
 
 ### `RNAM`: labels (spanning)

@@ -8,7 +8,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 |---|---|
 | 9.1 Format 1.0 | **Done** 2026-12-28 |
 | 9.2 Fewer zoom levels | In progress: built and kept for now; z12 is still to be timed on the old laptops |
-| 9.3 Road segments in columns | |
+| 9.3 Road segments in columns | **Done** 2026-12-28 |
 | 9.4 The smaller sections | |
 | 9.5 Check the regions | |
 | 9.6 Fetch again and rebuild North America | |
@@ -52,4 +52,35 @@ Every step builds Delaware, Ohio and Quebec with their own addresses from the in
 
 **On the map.** Seven places in Ohio and Quebec at z12, 13, 14, 15 and 16.5, drawn from the old and new packs: at most 0.8% of the pixels change. The tiles of the views at z12 have 15% more mesh (5.5 against 4.8 MiB over seven views); at z14 and above it is the same.
 
-**Speed and memory**, on the development machine with the graphics drawn by the processor (llvmpipe, 6 threads), which is slower than any of the laptops' GPUs. A flight over the Laurentides and Montreal at z9 to z15.5, both packs side by side, twice: frames and loading times are the same within the noise (frame p95 141 and 169 ms before, 157 and 189 after), peak memory too (275 and 285 MiB, then 266 and 297), and 5.0 MiB are read instead of 5.5.
+**Speed and memory**, on the development machine with the graphics drawn by the processor (llvmpipe, 6 threads), which is slower than any of the laptops' GPUs. A flight over the Laurentides and Montreal at z9 to z15.5, both packs side by side, twice: frame p95 was 11–12% higher with the new pack both times (141 and 169 ms before, 157 and 189 after). Two runs do not settle whether that is the change or chance, but z12's 15% more mesh would explain it, so the old laptops are to decide. Peak memory shows no clear difference (275 and 285 MiB before, 266 and 297 after), and 5.0 MiB are read instead of 5.5.
+
+## 9.3 Road segments in columns
+
+> **Done 2026-12-28.** `RGEO` is 39–43% smaller. Every segment of the three regions decodes to the same values as before, lengths compared bit for bit, and all sets give the results of 9.2. The size on North America is an estimate until 9.6.
+
+The codec is in `crates/core/src/route/segments.rs`, encoder and decoder together so that both predict alike; the layout is in [format.md](../format.md). It has all steps of the review's item 17, and three more:
+
+- Points are stored as the difference from a predicted step, in one byte each with an overflow column.
+- Each block has a table of up to 64 speeds, and a time is stored as the difference from the length at one of them.
+- The scale that predicts lengths changes from north to south within a block.
+
+Decoding predicts in integers only, so every computer gets the same values. Blocks are cut so that they hold about as many segments as before.
+
+| `RGEO`, bytes | Before | After | Change |
+|---|---:|---:|---:|
+| Delaware | 3,058,117 | 1,759,842 | −42.5% |
+| Ohio | 42,799,105 | 24,613,420 | −42.5% |
+| Quebec | 17,682,688 | 10,716,088 | −39.4% |
+| North America, every 30th block | 43,679,577 | 25,400,539 | −41.9% |
+
+By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480).
+
+| Pack | After 9.2 | After 9.3 |
+|---|---:|---:|
+| Delaware | 14,336,928 B | 13,038,496 B |
+| Ohio | 186,745,760 B | 168,559,520 B |
+| Quebec | 418,935,712 B | 411,968,416 B |
+
+**Speed.** A block takes 84–86 µs to decompress and decode instead of 75–78. A cold route reads 39–44% less of `RGEO` (Cincinnati to Cleveland 0.86 MB instead of 1.54).
+
+**Left out:** predicting a segment's street from the ones that share its node, and move-to-front node references. Each would save 0.25–0.4 points more.
