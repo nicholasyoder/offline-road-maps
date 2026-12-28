@@ -34,6 +34,36 @@ struct Input {
     sha256: String,
 }
 
+/// An input's hash, being checked against the manifest's.
+pub struct Check {
+    input: Input,
+    hash: Sha256,
+}
+
+impl Check {
+    fn new(input: Input) -> Self {
+        Self {
+            input,
+            hash: Sha256::new(),
+        }
+    }
+
+    /// Takes the next bytes of the file.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if !hex::encode(self.hash.finalize()).eq_ignore_ascii_case(&self.input.sha256) {
+            bail!(
+                "{} does not match the manifest's SHA-256: delete it and run `fetch` again",
+                self.input.path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Provenance {
     /// The sources of the OSM `input` and of the water polygons, from the manifest at
     /// `manifest_path`.
@@ -91,6 +121,13 @@ impl Provenance {
         Ok(p)
     }
 
+    /// The hash check of the input `file`, if the manifest has it, for whoever reads the whole
+    /// file anyway; the other inputs are left to [`Self::start_hashing`].
+    pub fn check_of(&mut self, file: &Path) -> Option<Check> {
+        let i = self.unchecked.iter().position(|i| i.path == file)?;
+        Some(Check::new(self.unchecked.remove(i)))
+    }
+
     /// Stops if `file`'s size is not the manifest's `e.size` (the file was changed or cut short
     /// since `fetch`), else queues it for [`Self::start_hashing`].
     fn expect(&mut self, e: &FileEntry, file: &Path) -> Result<()> {
@@ -121,24 +158,18 @@ impl Provenance {
         self.hashing.push(std::thread::spawn(move || {
             let mut buf = vec![0u8; 1 << 20];
             for i in inputs {
-                let mut f = std::fs::File::open(&i.path)
-                    .with_context(|| format!("read {}", i.path.display()))?;
-                let mut h = Sha256::new();
+                let path = i.path.clone();
+                let reading = || format!("read {}", path.display());
+                let mut f = std::fs::File::open(&path).with_context(reading)?;
+                let mut check = Check::new(i);
                 loop {
-                    let n = f
-                        .read(&mut buf)
-                        .with_context(|| format!("read {}", i.path.display()))?;
+                    let n = f.read(&mut buf).with_context(reading)?;
                     if n == 0 {
                         break;
                     }
-                    h.update(&buf[..n]);
+                    check.update(&buf[..n]);
                 }
-                if !hex::encode(h.finalize()).eq_ignore_ascii_case(&i.sha256) {
-                    bail!(
-                        "{} does not match the manifest's SHA-256: delete it and run `fetch` again",
-                        i.path.display()
-                    );
-                }
+                check.finish()?;
             }
             Ok(())
         }));
@@ -398,5 +429,17 @@ mod tests {
         p.add_input(&file, "x").unwrap();
         let e = p.finish_hashing().unwrap_err().to_string();
         assert!(e.contains("a.bin") && e.contains("SHA-256"), "{e}");
+
+        // Hashed by whoever reads it.
+        for (sha256, ok) in [(ABC, true), (&"0".repeat(64), false)] {
+            let mut p = provenance_of(dir.path(), "a.bin", 3, sha256);
+            p.add_input(&file, "x").unwrap();
+            let mut check = p.check_of(&file).unwrap();
+            assert!(p.check_of(&file).is_none());
+            check.update(b"ab");
+            check.update(b"c");
+            assert_eq!(check.finish().is_ok(), ok);
+            p.finish_hashing().unwrap();
+        }
     }
 }

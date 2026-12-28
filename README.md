@@ -21,7 +21,7 @@ You build it yourself: the program from this repository, and the maps from open 
 It needs a reasonably modern computer and an internet connection for the one-time download of the map data, and you run a few commands in a terminal. [docs/BUILDING.md](docs/BUILDING.md) goes through it step by step:
 
 - a single state or province takes a few minutes to about 15, download included (Delaware: about 5 minutes, of which the build is 12 seconds);
-- all of North America takes about 3 hours, most of it downloading 35 GB, and the build (about 45 minutes) needs a computer with at least 48 GB of RAM;
+- all of North America takes about 3 hours, most of it downloading 35 GB, and the build (30 minutes to an hour) needs a computer with 16 GB of RAM;
 - these times assume at least a 50 Mbit/s connection; a slower one means more time spent on downloads;
 - you can also cut your own region, such as one metro area, from a polygon you draw.
 

@@ -31,6 +31,9 @@
 //!    compressed and written in zoom, then Hilbert order, then the other sections, the
 //!    routing ones last.
 //!
+//! The temporary files go away with the build, even one that is killed
+//! ([`crate::spill::TempFile`]); a full disk is explained by [`explain_full_disk`].
+//!
 //! The PBF is read through one [`Pbf`], so each pass reads only the blobs of the element
 //! types it needs. With `--reuse-stages`, the admin areas, the tiles, the address merge,
 //! the routing graph and its hierarchy are saved in and reused from a cache ([`cache`]).
@@ -45,7 +48,7 @@ mod report;
 mod route_readers;
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -73,13 +76,18 @@ use crate::peak_rss_mib;
 use crate::poly::Poly;
 use crate::routing;
 use crate::search::{self, AddressStreet, encode as search_encode};
-use crate::spill::Spill;
+use crate::spill::{self, Spill, TempFile};
 use crate::street::{self, encode as street_encode, grid};
 use crate::tiles::{self, Entry, Store, cells::Cells, dict, water};
 use crate::{ch, graph, tz};
 use cache::{Cache, Key};
 use meta::Provenance;
 use report::{ChainStats, Timer, ZoomTotals};
+
+/// Bytes of temporary files at most, and of the finished pack, for a byte of the PBF; rounded
+/// up from the builds measured (docs/dev/builder-memory-plan.md, M9).
+const TEMP_PER_BYTE: f64 = 1.5;
+const PACK_PER_BYTE: f64 = 0.8;
 
 /// Tiles compressed in parallel before they are written in order.
 const BATCH_TILES: usize = 16_384;
@@ -200,10 +208,10 @@ struct Setup {
     name: String,
     /// The chunk files' name: `<file_name>.omp.000`, …
     file_name: String,
-    staging: PathBuf,
+    staging: Staging,
     /// For spill files.
     temp: PathBuf,
-    /// The temporary tile store.
+    /// The tile store, a temporary file or part of the saved tiles.
     store_path: PathBuf,
     /// West, south, east, north, from the PBF header.
     bounds: [f64; 4],
@@ -324,7 +332,6 @@ impl Setup {
                 None
             }
         };
-        provenance.start_hashing();
         let bounds = pbf::header_bounds(&args.input)?
             .context("the PBF header has no bounding box; the pack needs one")?;
         let clip = args.clip_poly.as_deref().map(Poly::read).transpose()?;
@@ -345,6 +352,15 @@ impl Setup {
                 .clone()
                 .unwrap_or_else(|| work_dir.join("inputs/poly")),
         )?;
+        // The first to read the disk: the others below would compete with it.
+        let mut check = provenance.check_of(&args.input);
+        let pbf = Pbf::open_with(&args.input, |bytes| {
+            if let Some(c) = &mut check {
+                c.update(bytes);
+            }
+        })?;
+        check.map_or(Ok(()), meta::Check::finish)?;
+        provenance.start_hashing();
         let stages = match args.reuse_stages {
             true => Some(Stages::new(args, &temp, &wl_text, &addresses)?),
             false => None,
@@ -354,7 +370,7 @@ impl Setup {
             None => temp.join(format!("{file_name}-build.v2")),
         };
         Ok(Self {
-            pbf: Pbf::open(&args.input)?,
+            pbf,
             wl,
             name,
             store_path,
@@ -374,6 +390,33 @@ impl Setup {
 }
 
 pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
+    let input = args.input.clone();
+    build(args, work_dir).map_err(|e| explain_full_disk(e, &input))
+}
+
+/// Says how much space a build of `input` takes, if `e` is that a disk is full.
+fn explain_full_disk(e: anyhow::Error, input: &Path) -> anyhow::Error {
+    let full = e.chain().any(|c| {
+        c.downcast_ref::<io::Error>()
+            .is_some_and(|e| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
+    });
+    if !full {
+        return e;
+    }
+    let bytes = std::fs::metadata(input).map_or(0, |m| m.len());
+    let need = |per_byte: f64| match mib((bytes as f64 * per_byte) as u64).ceil() {
+        m if m < 1024.0 => format!("{m} MiB"),
+        m => format!("{:.0} GiB", (m / 1024.0).ceil()),
+    };
+    e.context(format!(
+        "the disk is full. For this extract, keep about {} free for temporary files \
+         (`--temp`), and {} for the finished map (`--out`)",
+        need(TEMP_PER_BYTE),
+        need(PACK_PER_BYTE)
+    ))
+}
+
+fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
     let start = Instant::now();
     let mut setup = Setup::new(&args, work_dir)?;
     eprintln!("build {}: {}", setup.name, args.input.display());
@@ -399,9 +442,16 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     {
         s.cache.forget(&s.tiles);
     }
+    let mut store = None;
     let tiles = cache::stage(Stages::at(&setup.stages, |s| &s.tiles), || {
-        make_tiles(&setup, &admin, &mut t)
+        let (tiles, file) = make_tiles(&setup, &admin, &mut t)?;
+        store = Some(file);
+        Ok(tiles)
     })?;
+    let store = match store {
+        Some(file) => file,
+        None => TempFile::open(&setup.store_path)?,
+    };
     // Out of the way of the later stages.
     let entries = Spill::write(&setup.spill("entries"), tiles.entries)?;
     let mut search = search::Builder::new();
@@ -497,7 +547,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     let written = write_pack(
         &args,
         &setup,
-        entries.read()?,
+        (store, entries.read()?),
         meta,
         sections,
         &route_sections,
@@ -531,7 +581,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
     }
     eprintln!(
         "wrote {} in {} chunk(s), {:.1} MiB (tiles {} B, TIDX {} B, TDIC {} dictionaries); \
-         {:.0} s, peak RSS {:.0} MiB, temp store {:.1} MiB",
+         {:.0} s, peak RSS {:.0} MiB, temp files {:.1} MiB",
         args.out
             .join(format!("{}.omp.000", setup.file_name))
             .display(),
@@ -542,7 +592,7 @@ pub fn run(args: BuildArgs, work_dir: &Path) -> Result<()> {
         written.dictionaries,
         start.elapsed().as_secs_f64(),
         peak_rss_mib(),
-        mib(tiles.store_bytes)
+        mib(spill::on_disk().1)
     );
     Ok(())
 }
@@ -559,8 +609,8 @@ struct Tiles {
 }
 
 /// Reads the features and the ocean polygons to disk, cut into cells, then cuts the tiles from
-/// them into the store.
-fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<Tiles> {
+/// them into the store, which is returned too.
+fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, TempFile)> {
     let wl = &setup.wl;
     let mut collected = search::Collector::new(wl);
     let mut chains = ChainStats::default();
@@ -585,22 +635,29 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<Tiles> {
         drop(ocean);
         t.stage("water");
     }
-    let mut store = Store::create(&setup.store_path)?;
+    let mut store = Store::new(match setup.stages {
+        Some(_) => TempFile::create_named(&setup.store_path)?,
+        None => TempFile::create(&setup.store_path)?,
+    });
     let cut = tiles::cut_pyramid(&mut cells, wl, &mut store)?;
-    let (entries, store_bytes) = store.finish()?;
+    let (mut store, entries, store_bytes) = store.finish()?;
+    if setup.stages.is_some() {
+        store.keep();
+    }
     cells.points(|features, kept| {
         chains.add(&features, wl, admin);
         collected.add(&features, &kept);
     })?;
     drop(cells);
     t.stage("tiles");
-    Ok(Tiles {
+    let tiles = Tiles {
         entries,
         store_bytes,
         cut,
         chains,
         collected,
-    })
+    };
+    Ok((tiles, store))
 }
 
 /// The street table's sections and the spatial grid, the address sections if any, and what
@@ -645,7 +702,8 @@ fn addresses_and_streets(
         }
         let osm = merge::read_osm(&setup.addresses, &setup.pbf, &spill)?;
         t.stage("addresses read");
-        let (mut m, ways) = merge::merge(&setup.addresses, admin, osm, &path)?;
+        let (mut m, ways) =
+            merge::merge(&setup.addresses, admin, osm, &path, setup.stages.is_some())?;
         if setup.stages.is_some() {
             m.keep();
         }
@@ -772,19 +830,16 @@ struct Written {
 fn write_pack(
     args: &BuildArgs,
     setup: &Setup,
-    mut entries: Vec<Entry>,
+    (store, mut entries): (TempFile, Vec<Entry>),
     meta: Meta,
     sections: Vec<([u8; 4], Spill<u8>)>,
     route_sections: &routing::Sections,
     t: &mut Timer,
 ) -> Result<Written> {
-    let store_path = &setup.store_path;
-    let store_file =
-        File::open(store_path).with_context(|| format!("open {}", store_path.display()))?;
-    let dicts = dict::train(&store_file, &entries);
+    let dicts = dict::train(store.file(), &entries);
     t.stage("dictionaries");
 
-    let mut w = Writer::create(&setup.staging, &setup.file_name, args.chunk_capacity)?;
+    let mut w = Writer::create(&setup.staging.0, &setup.file_name, args.chunk_capacity)?;
     let mut written = vec![
         w.section(pack_meta::ID, &meta.encode()?)?,
         w.section(schema::ID, &Schema::from_whitelist(&setup.wl).encode()?)?,
@@ -820,7 +875,7 @@ fn write_pack(
                     entries[r.clone()]
                         .iter()
                         .map(|e: &Entry| {
-                            let raw = dict::read(&store_file, e);
+                            let raw = dict::read(store.file(), e);
                             Ok((e.layer, fc.compress(e.layer, e.z, &raw)?))
                         })
                         .collect()
@@ -847,10 +902,7 @@ fn write_pack(
         written.push(w.section(id, &bytes.read()?)?);
     }
     written.extend(route_sections.write(&mut w)?);
-    drop(store_file);
-    if setup.stages.is_none() {
-        let _ = std::fs::remove_file(store_path);
-    }
+    drop(store);
     t.stage("compress");
 
     let pack_id = match args.deterministic {
@@ -880,7 +932,7 @@ fn write_pack(
         snapshot: setup.provenance.snapshot.clone(),
     };
     let paths = w.finish(&info)?;
-    let paths = replace_pack(&setup.staging, &args.out, &setup.file_name, &paths)?;
+    let paths = replace_pack(&setup.staging.0, &args.out, &setup.file_name, &paths)?;
     t.stage("write");
     let bytes = paths
         .iter()
@@ -934,9 +986,17 @@ fn load_regions(dir: &Path) -> Result<Vec<(String, Poly)>> {
 }
 
 /// `<out>/.building`, emptied: the new pack is written there and moved into `<out>` only
-/// once it is complete, so a build that fails leaves the old pack as it was. A failed build's
-/// leftovers are cleared here, by the next one.
-fn staging_dir(out: &Path) -> Result<PathBuf> {
+/// once it is complete, so a build that fails leaves the old pack as it was. What a killed
+/// build leaves is cleared here, by the next one.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn staging_dir(out: &Path) -> Result<Staging> {
     let dir = out.join(".building");
     match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -945,7 +1005,7 @@ fn staging_dir(out: &Path) -> Result<PathBuf> {
         _ => {}
     }
     std::fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
-    Ok(dir)
+    Ok(Staging(dir))
 }
 
 /// Moves the finished chunks `new` from `staging` into `out`, over the old pack's, then deletes
@@ -1023,7 +1083,7 @@ mod tests {
         let out = out.path();
         let build = |chunks: usize| {
             let staging = staging_dir(out).unwrap();
-            let mut w = Writer::create(&staging, "p", pack::PAGE).unwrap();
+            let mut w = Writer::create(&staging.0, "p", pack::PAGE).unwrap();
             for i in 0..chunks {
                 w.section([b'A', b'B', b'C', b'0' + i as u8], &[i as u8; 4000])
                     .unwrap();
@@ -1040,16 +1100,20 @@ mod tests {
         let open = || pack::Pack::open(&out.join("p.omp.000")).unwrap();
 
         let (staging, paths) = build(3);
-        replace_pack(&staging, out, "p", &paths).unwrap();
+        replace_pack(&staging.0, out, "p", &paths).unwrap();
         assert_eq!(open().chunks(), 4);
 
-        // A build that stops before `replace_pack` leaves the old pack openable...
-        let _ = build(1);
+        // A build that fails before `replace_pack` leaves the old pack openable, and nothing
+        // else...
+        drop(build(1));
+        assert!(!out.join(".building").exists());
         assert_eq!(open().info.pack_id, [3; 16]);
 
-        // ...and the next one clears its leftovers, and the old pack's extra chunks.
+        // ...and the next one clears what a killed one left, and the old pack's extra chunks.
+        std::fs::create_dir(out.join(".building")).unwrap();
+        std::fs::write(out.join(".building/p.omp.000"), b"x").unwrap();
         let (staging, paths) = build(1);
-        replace_pack(&staging, out, "p", &paths).unwrap();
+        replace_pack(&staging.0, out, "p", &paths).unwrap();
         assert_eq!(open().info.pack_id, [1; 16]);
         let mut left: Vec<String> = std::fs::read_dir(out)
             .unwrap()
@@ -1057,6 +1121,22 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["p.omp.000", "p.omp.001"]);
+    }
+
+    #[test]
+    fn a_full_disk_says_what_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("a.osm.pbf");
+        std::fs::File::create(&input)
+            .unwrap()
+            .set_len(10 << 30)
+            .unwrap();
+        let err = |kind: ErrorKind| anyhow::Error::new(io::Error::from(kind)).context("write x");
+        let full = explain_full_disk(err(ErrorKind::StorageFull), &input);
+        assert!(full.to_string().contains("about 15 GiB free"), "{full}");
+        assert!(format!("{full:#}").contains("write x"));
+        let other = explain_full_disk(err(ErrorKind::PermissionDenied), &input);
+        assert_eq!(other.to_string(), "write x");
     }
 
     #[test]

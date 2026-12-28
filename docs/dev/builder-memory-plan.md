@@ -27,7 +27,7 @@ A full North America build (`--addresses all`) finishes under a hard limit of **
 | M6 Address merge | **Done** 2026-12-27: 9.8 GiB, was 38.3 |
 | M7 Graph and hierarchy | **Done** 2026-12-28: 9.0 and 9.4 GiB, were 36.6 and 28.2 |
 | M8 Search, address tables, finished sections | **Done** 2026-12-28: 7.4 GiB, was 33.1; the whole build peaks at 9.7 |
-| M9 The whole build under the limit | |
+| M9 The whole build under the limit | **Done** 2026-12-28: 12 GiB with the cache; 32 minutes, or 52 on 4 cores |
 
 ## How to work
 
@@ -337,6 +337,26 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 
 ### M9. The whole build under the limit
 
+> **Done 2026-12-28**, in the commit that adds `TempFile` to `spill.rs`.
+>
+> | North America, all inputs cold, **12 GiB limit with the cache** | 16 threads | 4 cores, 4 threads |
+> |---|---:|---:|
+> | Whole build | **1,904 s** (32 min) | **3,142 s** (52 min) |
+> | Highest own memory (address merge) | 9.6 GiB | 9.4 GiB |
+> | Hierarchy, the slowest stage on 4 cores | 337 s | 844 s |
+> | Temporary disk, peak (cutting the tiles) | 17.1 GiB | 17.2 GiB |
+>
+> Both packs are byte-identical to the reference. Stages: [16 threads](baselines/builder-memory/north-america-12g-stages.txt), [4 threads](baselines/builder-memory/north-america-12g-4-threads-stages.txt).
+>
+> - **Two full builds.** 12 GiB passed, so 13 was not run on its own; 4 threads passed, so 8 was not either. The first ran M8's code, with small jobs beside it at low priority; the second the final code. The final code has not built North America on 16 threads.
+> - "4 cores" is `taskset -c 0-3` on the development machine: four real cores with its cache, its memory speed and its SSDs. A real 16 GB machine was not tried, nor a hard disk.
+> - **Opening the PBF reads it once from start to end**, for the block index and the SHA-256 together: 37 s cold. The index alone took 41 s that day (110 s in M1), and the hash then competed with the first passes. A damaged extract is now reported in the first minute, not at the end.
+> - **Passes are not shared.** The address and graph stages' own way and node passes take about 200 s of the 1,904, part of it their own work, so sharing might save 2 minutes. That is not worth three stages running, and holding memory and disk, at once.
+> - **Temporary files go away even when the build is killed**: on Unix they lose their name as soon as they are made, on Windows they are opened as delete-on-close. (So they no longer show in the folder; the build's last line gives their peak.) Tried on Delaware with SIGKILL and with full disks. A killed build still leaves `.building` in the output folder, which the next build there clears; a failed one now removes it. After a power cut, exFAT may count the space as used until the disk is checked.
+> - **A full disk** is an error that says how much to keep free: 1.5 bytes per byte of the extract for temporary files, 0.8 for the map. Measured for temporary files: 0.95 for North America, 1.2 for Delaware and Ohio, 1.4 for Quebec.
+> - On Windows only the unit tests run (CI); no pack was built there for this step.
+
+
 - A complete build at 13 GiB from a cold cache; then 12.
 - Repeat on fewer threads (8, then 4): 16 GB machines rarely have 16, and per-thread buffers change with them.
 - Speed on a disk that is always cold: one way pass and one node pass shared by tiles, addresses and graph; a cheaper block index; hashing that does not compete.
@@ -347,7 +367,7 @@ Prototype 13.6 and 13.9 GiB. Ideas:
 
 ## How to test
 
-**Always run North America under a limit.** An unlimited run once took the desktop down. `run.sh name limit command…` (in [tools/ramtest](../../tools/ramtest/run.sh)) starts the command in its own scope with that limit and no swap, drops the PBF from the cache first, and logs the output and, every second, the memory to `name.log` and `name.mem` in the current folder. `stages.py name` prints the time and peak per stage from those. Systemd's `13G` means GiB.
+**Always run North America under a limit.** An unlimited run once took the desktop down. `run.sh name limit command…` (in [tools/ramtest](../../tools/ramtest/run.sh)) starts the command in its own scope with that limit and no swap, drops the inputs from the cache first, and logs the output and, every second, the memory to `name.log` and `name.mem` in the current folder. `stages.py name` prints the time and peak per stage from those. Systemd's `13G` means GiB.
 
 The commands below run from an empty folder outside the repository, with `R` the repository and `B` the builder (`$R/target/release/omp-builder`; copy it elsewhere for a long run, so that a `cargo build` does not replace it).
 
@@ -379,4 +399,4 @@ The output folder must be named `ohio` or `north-america`, since the chunks are 
 - saving a stage with a new key deletes that stage's old file, so give each region its own `--temp`;
 - the check before a commit is a full build, without the option.
 
-Keep the inputs as they are until M9 is done (no `fetch --refresh`), or the references stop matching.
+The references only match the inputs they were made from: after a `fetch --refresh`, make new ones.

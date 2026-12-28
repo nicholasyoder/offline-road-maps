@@ -176,6 +176,23 @@ fn sorted_index_matches_a_full_pass() {
     assert_eq!(relative(&sorted), relative(&unsorted));
 }
 
+/// Whoever opens a file can hash it on the way, sorted or not, but not one that is cut short.
+#[test]
+fn opening_shows_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for sorted in [true, false] {
+        let mut data = pbf(sorted, &blocks());
+        let path = write(dir.path(), "a.pbf", &data);
+        let mut seen = Vec::new();
+        let pbf = Pbf::open_with(&path, |b| seen.extend_from_slice(b)).unwrap();
+        assert_eq!(pbf.sorted(), sorted);
+        assert!(seen == data);
+
+        data.truncate(data.len() - 1);
+        assert!(Pbf::open(&write(dir.path(), "b.pbf", &data)).is_err());
+    }
+}
+
 #[test]
 fn passes_read_only_the_blocks_of_their_kinds() {
     let dir = tempfile::tempdir().unwrap();

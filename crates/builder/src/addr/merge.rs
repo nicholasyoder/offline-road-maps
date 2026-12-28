@@ -13,6 +13,7 @@ use std::time::Instant;
 use anyhow::Result;
 use omp_core::normalize::street_key;
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::attach::How;
@@ -155,19 +156,29 @@ pub struct Merged {
 const CHUNK: usize = 1 << 16;
 
 impl Merged {
-    fn create(path: &dyn Fn(&str) -> PathBuf) -> Result<Self> {
+    /// `keep`: whether [`Merged::keep`] may be called.
+    fn create(path: &dyn Fn(&str) -> PathBuf, keep: bool) -> Result<Self> {
+        fn list<T>(path: PathBuf, keep: bool) -> Result<Spill<T>>
+        where
+            T: Serialize + DeserializeOwned + Send + Sync,
+        {
+            match keep {
+                true => Spill::create_named(&path, CHUNK),
+                false => Spill::create(&path, CHUNK),
+            }
+        }
         Ok(Self {
-            attached: Spill::create(&path("attached"), CHUNK)?,
-            unattached: Spill::create(&path("unattached"), CHUNK)?,
-            units: Spill::create(&path("units"), CHUNK)?,
+            attached: list(path("attached"), keep)?,
+            unattached: list(path("unattached"), keep)?,
+            units: list(path("units"), keep)?,
             unit_names: Interner::new(),
             suffixes: Interner::new(),
             names: Interner::new(),
             cities: Interner::new(),
             codes: Interner::new(),
-            votes: Spill::create(&path("votes"), CHUNK)?,
-            ranges: Spill::create(&path("ranges"), CHUNK)?,
-            postcodes: Spill::create(&path("postcodes"), CHUNK)?,
+            votes: list(path("votes"), keep)?,
+            ranges: list(path("ranges"), keep)?,
+            postcodes: list(path("postcodes"), keep)?,
             files: Vec::new(),
             rows: Vec::new(),
         })
@@ -217,14 +228,15 @@ pub fn read_osm(opts: &Options, pbf: &Pbf, path: &dyn Fn(&str) -> PathBuf) -> Re
 }
 
 /// Merges the addresses of `opts.subdivisions` with the OSM records `osm`. Returns the merge
-/// and the street ways its addresses refer to.
+/// and the street ways its addresses refer to. `keep`: whether [`Merged::keep`] may be called.
 pub fn merge(
     opts: &Options,
     admin: &Admin,
     osm: OsmAddresses,
     path: &dyn Fn(&str) -> PathBuf,
+    keep: bool,
 ) -> Result<(Merged, Ways)> {
-    let mut m = Merged::create(path)?;
+    let mut m = Merged::create(path, keep)?;
     let mut units = Vec::new();
     let OsmAddresses {
         streets: ways,

@@ -23,14 +23,15 @@ Measured on the project's development machine (16 cores, 62 GB of RAM, a fast SS
 
 | Region | Source data | Build time | Peak RAM | Temporary disk | Map size |
 |---|---:|---:|---:|---:|---:|
-| Delaware | 22 MB | 12 s | 2.2 GiB | 9 MiB | 15 MiB |
-| Ohio | 325 MB | 1 min | 5.0 GiB | 124 MiB | 193 MiB |
-| Quebec | 1.2 GB | 2 min | 5.8 GiB | | 597 MiB |
-| North America (all addresses) | 19.5 GB | 28 min | 9.7 GiB | 17.2 GiB | 9.2 GiB |
+| Delaware | 22 MB | 12 s | 1.1 GiB | 25 MiB | 15 MiB |
+| Ohio | 325 MB | 1 min | 2.0 GiB | 333 MiB | 193 MiB |
+| Quebec | 1.2 GB | 1.5 min | 4.3 GiB | 1.6 GiB | 597 MiB |
+| North America (all addresses) | 19.5 GB | 32 min | 9.6 GiB | 17.2 GiB | 9.2 GiB |
 
 The downloaded inputs are bigger than the OpenStreetMap extract alone, because addresses come from other sources. For all of North America they come to about **35 GB**: 19 GB OpenStreetMap, 10 GB OpenAddresses, 3.5 GB TIGER (US street address ranges), 2 GB Statistics Canada, 1 GB ocean polygons. Count on 65 GB of free disk for inputs, temporary files and the result.
 
-- **RAM is the limit for big regions.** North America needs 9.7 GiB at its peak, plus room for the system's file cache. A 32 GB machine will do; a 16 GB one should, but that has not been tested yet. A state or province builds comfortably on a 16 GB laptop.
+- **RAM is the limit for big regions.** North America needs 9.6 GiB at its peak, plus room for the system's file cache. A 16 GB machine is enough, with little else running: the build above ran held to 12 GiB, cache included, and with only 4 cores as well it took 52 minutes. (Both on the development machine; a hard disk or an older processor will be slower.) A state or province builds comfortably on a 16 GB laptop.
+- **A build that stops leaves no temporary files behind**, even if it is killed. They do not show up in the folder while it runs, on Linux; the last line the build prints says how much space they took. If the disk fills up, the error says how much to keep free.
 - Use a disk without a small file-size limit for the data (not FAT32). exFAT, ext4 and NTFS all work. The builder does not need sparse files or permissions.
 - The finished map is a set of files of at most 4 GiB each (`name.omp.000`, `.001`, …), so it also fits on a FAT32 stick, but see [the stick's file system](#the-sticks-file-system).
 
@@ -129,7 +130,7 @@ omp-builder build $OMP_WORK/inputs/osm/north-america-YYMMDD.osm.pbf \
 
 Do not leave out `--clip-poly`: the extract's bounding box spans the whole world (the Aleutians cross 180°), so without it the pack also carries ocean and time zones from everywhere else, about 87 MiB.
 
-Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about 30 minutes and **9.7 GiB of RAM at its peak** (see [the hardware table](#hardware-for-maps) for 16 GB machines). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
+Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about half an hour, or an hour on 4 cores, and **9.6 GiB of RAM at its peak**; a 16 GB machine is enough (see [the hardware table](#hardware-for-maps)). The `--sources` list leaves out the 2021 Open Database of Addresses, which the build does not use. `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is three files of 4 GiB, 4 GiB and 1.2 GiB.
 
 To keep a machine usable during the build, run it under a memory cap, for example `systemd-run --user --scope -p MemoryMax=56G -p MemorySwapMax=0 omp-builder build …`.
 

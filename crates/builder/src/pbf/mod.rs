@@ -1,12 +1,15 @@
-//! Reading OSM PBF files: one parallel pass over the data blocks ([`Pbf::pass`]), the
-//! header's bounds, the needed-node stores ([`nodes`]), ways joined with their nodes'
-//! locations on disk ([`locate`]) and the whitelisted feature reader ([`features`]).
+//! Reading OSM PBF files: the index of their blocks, one parallel pass over them
+//! ([`Pbf::pass`]), the header's bounds, the needed-node stores ([`nodes`]), ways joined with
+//! their nodes' locations on disk ([`locate`]) and the whitelisted feature reader
+//! ([`features`]).
 
 pub mod features;
 pub mod locate;
 pub mod nodes;
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::BitOr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -71,9 +74,15 @@ pub struct Pbf {
 
 impl Pbf {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, |_| ())
+    }
+
+    /// Opens the file and hands all of it to `see`, in order, to be hashed: finding the blobs
+    /// takes a look at every 60 KB of the file, which on a cold disk is as slow as reading it.
+    pub fn open_with(path: &Path, see: impl FnMut(&[u8]) + Send) -> Result<Self> {
         let start = Instant::now();
         let index = OnceLock::new();
-        match sorted_index(path).with_context(|| format!("index {}", path.display()))? {
+        match sorted_index(path, see).with_context(|| format!("index {}", path.display()))? {
             Some(i) => {
                 let count = |k: Kinds| i.iter().filter(|e| e.1.meets(k)).count();
                 eprintln!(
@@ -250,12 +259,89 @@ pub fn header_bounds(path: &Path) -> Result<Option<[f64; 4]>> {
         .map(|b| [b.left, b.bottom, b.right, b.top]))
 }
 
+/// Reads a file once from start to end and hands every byte to `see`. It can seek, but only
+/// ahead, and reads what it skips.
+struct Whole<F> {
+    file: BufReader<File>,
+    at: u64,
+    see: F,
+}
+
+impl<F: FnMut(&[u8])> Whole<F> {
+    /// Goes on by up to `n` bytes; returns how many there were.
+    fn skip(&mut self, n: u64) -> io::Result<u64> {
+        let mut left = n;
+        while left > 0 {
+            let some = self.file.fill_buf()?;
+            let len = (some.len() as u64).min(left) as usize;
+            if len == 0 {
+                break;
+            }
+            (self.see)(&some[..len]);
+            self.file.consume(len);
+            left -= len as u64;
+        }
+        self.at += n - left;
+        Ok(n - left)
+    }
+}
+
+impl<F: FnMut(&[u8])> Read for Whole<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        (self.see)(&buf[..n]);
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl<F: FnMut(&[u8])> Seek for Whole<F> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let ahead = match to {
+            SeekFrom::Start(to) => to.checked_sub(self.at),
+            SeekFrom::Current(n) => u64::try_from(n).ok(),
+            SeekFrom::End(_) => None,
+        };
+        let ahead = ahead.ok_or(io::ErrorKind::Unsupported)?;
+        if self.skip(ahead)? < ahead {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(self.at)
+    }
+}
+
+/// The offsets of a file's data blobs, from the blob headers alone; `None` if it has a blob of
+/// an unknown type. `see` gets the whole file either way.
+fn data_blobs(path: &Path, see: impl FnMut(&[u8]) + Send) -> Result<Option<Vec<u64>>> {
+    let mut file = Whole {
+        file: BufReader::with_capacity(1 << 20, File::open(path)?),
+        at: 0,
+        see,
+    };
+    let mut offsets = Some(Vec::new());
+    let mut reader = BlobReader::new_seekable(&mut file)?;
+    while let Some(next) = reader.next_header_skip_blob() {
+        let (header, offset) = next?;
+        match header.blob_type() {
+            BlobType::OsmHeader => {}
+            BlobType::OsmData => {
+                let offset = offset.context("blob without an offset")?.0;
+                offsets.iter_mut().for_each(|o| o.push(offset));
+            }
+            BlobType::Unknown(_) => offsets = None,
+        }
+    }
+    file.skip(u64::MAX)?;
+    Ok(offsets)
+}
+
 /// The index of a file whose header says it is sorted by type, then ID, from the blob
-/// headers alone and a binary search for the first blob holding ways or relations and the
+/// headers alone ([`data_blobs`]) and a binary search for the first blob holding ways or relations and the
 /// first holding relations: about 40 blobs decoded. Before the first, blobs hold only nodes;
 /// between the two, only ways; after the second, only relations. `None` if the file is not
-/// sorted, or has a blob of an unknown type or with no elements.
-fn sorted_index(path: &Path) -> Result<Option<Vec<(u64, Kinds)>>> {
+/// sorted, or has a blob of an unknown type or with no elements. `see` gets the whole file.
+fn sorted_index(path: &Path, see: impl FnMut(&[u8]) + Send) -> Result<Option<Vec<(u64, Kinds)>>> {
+    let offsets = data_blobs(path, see)?;
     let Some(h) = header(path)? else {
         return Ok(None);
     };
@@ -266,16 +352,10 @@ fn sorted_index(path: &Path) -> Result<Option<Vec<(u64, Kinds)>>> {
     {
         return Ok(None);
     }
+    let Some(offsets) = offsets else {
+        return Ok(None);
+    };
     let mut reader = BlobReader::seekable_from_path(path)?;
-    let mut offsets = Vec::new();
-    while let Some(next) = reader.next_header_skip_blob() {
-        let (header, offset) = next?;
-        match header.blob_type() {
-            BlobType::OsmHeader => {}
-            BlobType::OsmData => offsets.push(offset.context("blob without an offset")?.0),
-            BlobType::Unknown(_) => return Ok(None),
-        }
-    }
     let mut known: HashMap<usize, Kinds> = HashMap::new();
     let mut kinds_at = |i: usize| -> Result<Kinds> {
         if let Some(&k) = known.get(&i) {

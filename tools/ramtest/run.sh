@@ -9,7 +9,9 @@
 #   name.mem  a line a second: seconds, then MiB of the command's own memory, of file cache,
 #             of the mapped part of that cache, and the highest total so far
 # Then `stages.py name` prints each stage's time and peak. Any .pbf file named in the command
-# is dropped from the file cache first, so every run starts cold. `exit 137` at the end of the
+# is dropped from the file cache first, and with it all of the `inputs` folder it is in, so
+# every run starts cold. (What another program has read into the cache also does not count
+# towards the limit.) `exit 137` at the end of the
 # log means the command was killed, almost always for going over the limit.
 set -euo pipefail
 
@@ -22,7 +24,10 @@ shift 2
 
 for f in "$@"; do
     if [[ $f == *.pbf && -f $f ]]; then
-        dd if="$f" iflag=nocache count=0 status=none
+        inputs=$f
+        [[ $f == */inputs/* ]] && inputs=${f%/inputs/*}/inputs
+        find "$inputs" -type f -exec sh -c \
+            'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} +
     fi
 done
 

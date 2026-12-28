@@ -17,9 +17,7 @@ pub mod water;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::Result;
@@ -32,6 +30,7 @@ use omp_core::tile::{EXTENT_BITS, Enc, Geom, Point, encode_layer};
 use crate::geom::{self, BBox, Geometry, Rect};
 use crate::mib;
 use crate::pbf::features::Feature;
+use crate::spill::TempFile;
 use cells::{Cell, Cells};
 
 pub const MAX_ZOOM: u8 = 14;
@@ -87,28 +86,27 @@ pub struct Entry {
 
 /// The temp file of V2 layer payloads, and where each one is.
 pub struct Store {
-    out: BufWriter<File>,
+    out: BufWriter<TempFile>,
     offset: u64,
     entries: Vec<Entry>,
 }
 
 impl Store {
-    pub fn create(path: &Path) -> Result<Self> {
-        Ok(Self {
-            out: BufWriter::with_capacity(8 << 20, File::create(path)?),
+    pub fn new(file: TempFile) -> Self {
+        Self {
+            out: BufWriter::with_capacity(8 << 20, file),
             offset: 0,
             entries: Vec::new(),
-        })
+        }
     }
 
-    /// Flushes the file; returns the entries sorted by `(z, x, y, layer)` and the bytes
-    /// written. Tiles finish in parallel, so the sort makes later stages see the same order
+    /// Returns the file, the entries sorted by `(z, x, y, layer)` and the bytes written. Tiles finish in parallel, so the sort makes later stages see the same order
     /// every run.
-    pub fn finish(mut self) -> Result<(Vec<Entry>, u64)> {
-        self.out.flush()?;
+    pub fn finish(mut self) -> Result<(TempFile, Vec<Entry>, u64)> {
+        let file = self.out.into_inner().map_err(|e| e.into_error())?;
         self.entries
             .sort_unstable_by_key(|e| (e.z, e.x, e.y, e.layer));
-        Ok((self.entries, self.offset))
+        Ok((file, self.entries, self.offset))
     }
 }
 
@@ -755,14 +753,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Each tile layer's place and bytes.
         let tiles = |name: &str, cut: &dyn Fn(&mut Store)| {
-            let path = dir.path().join(name);
-            let mut store = Store::create(&path).unwrap();
+            let file = TempFile::create(&dir.path().join(name)).unwrap();
+            let mut store = Store::new(file);
             cut(&mut store);
-            let (entries, _) = store.finish().unwrap();
-            let file = File::open(&path).unwrap();
+            let (file, entries, _) = store.finish().unwrap();
             entries
                 .iter()
-                .map(|e| ((e.z, e.x, e.y, e.layer), dict::read(&file, e)))
+                .map(|e| ((e.z, e.x, e.y, e.layer), dict::read(file.file(), e)))
                 .collect::<Vec<_>>()
         };
         let whole = tiles("whole", &|store| cut_whole(&features, &wl, store));

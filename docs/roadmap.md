@@ -74,7 +74,7 @@ Addresses are stored grouped by street, as sorted, delta-encoded runs of house n
 | Compatibility | App and packs change together: a new app need not read old packs, nor an old app new ones (owner, 2026-12-26). |
 | Routing | **Contraction hierarchy, cars only**, with one-ways, turn restrictions, `maxspeed`, and avoiding tolls and ferries. "Avoid this area" would need customizable routing. |
 | Search | An `fst` index over normalized tokens, an admin hierarchy, and a spatial grid for "what's here". One normalizer for builder and app. |
-| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 30 minutes and 10 GiB of RAM; 8.0 still has to show that it fits a 16 GB machine. |
+| Builder | Streams OSM data and keeps only the node locations it needs. North America takes about 30 minutes (52 on 4 cores) and 10 GiB of RAM, and builds under a 12 GiB limit that includes the file cache, so a 16 GB machine is enough. |
 | Portable app | Config, pins and trips live next to the executable. The app makes no network calls at all. |
 | Panics | Release builds abort: unwinding crashes the Latitude E6430 at start-up ([phase 5 step 5.14](dev/phase5-plan.md)). So damaged data must be an error, never a panic. |
 
@@ -123,7 +123,7 @@ Results and the list of what to test by hand: [phase7-plan.md](dev/phase7-plan.m
 
 Test on Ohio, Delaware and Quebec; no North America build yet, except to measure 8.0.
 
-- [ ] **8.0 A builder for 16 GB machines** (L, several sessions; [plan](dev/builder-memory-plan.md)). Most people cannot give the North America build 44 GiB of RAM. Keep data on disk between stages, as a prototype did at 16.4 GiB in 40 minutes. First in the phase, because the other steps change the same code. Temporary disk grows from 7.6 GiB to about 20 GB. *Done when* all of North America builds under a 13 GiB limit that includes the file cache, in about an hour or less, and the pack is byte-identical.
+- [x] **8.0 A builder for 16 GB machines** (L, several sessions; [plan](dev/builder-memory-plan.md)). Most people cannot give the North America build 44 GiB of RAM. Keep data on disk between stages, as a prototype did at 16.4 GiB in 40 minutes. First in the phase, because the other steps change the same code. Temporary disk grows from 7.6 GiB to about 20 GB. *Done when* all of North America builds under a 13 GiB limit that includes the file cache, in about an hour or less, and the pack is byte-identical. **Done 2026-12-28**: under 12 GiB in 32 minutes, or 52 on 4 cores, with 17.2 GiB of temporary disk.
 - [ ] **8.1 Report what is dropped** (S–M; *data F6*). Per stage and source: read, kept, dropped by reason, with samples, in the build's output and compared with the last build. First, because it shows what the rest of the phase gains and may find more.
 - [ ] **8.2 Builds that cannot go wrong quietly** (S; review 35, *pipeline 3, 4, 8, 9, 11*, *data F9*). Missing water or time zones is an error; hashes are checked early; a full disk is an error; the unused address layer is not read. One script holds the North America build command.
 - [ ] **8.3 Addresses** (M; review 4, 5, 8). Grid house numbers (`N7168`, `28W680`) in the builder, format and query; no more "Cincinnati Ham Oh"; one copy of an address found by two sources. Draw the Ohio address test set again, since it contains the bad names.
@@ -167,7 +167,7 @@ Measure from a cold stick and on the old laptops before and after.
 - **Silent data loss in the builder.** The review found four cases that had gone unnoticed; 8.1 makes them visible.
 - **Address licensing.** Some OpenAddresses sources restrict resale, commercial use or redistribution, and many name no license. That is fine while everyone builds their own maps. Handing out built packs, even free, would need a list of sources to leave out first (review 1); `--exclude-license` only matches license names.
 - **Old hardware.** The E6430 and Windows machines are only tested by hand, so changes to graphics or tile sizes need a check there.
-- **Builder resources.** North America needs about 35 GB of input and 10 GiB of RAM; a build on a 16 GB machine is untested until 8.0 is done.
+- **Builder resources.** North America needs about 35 GB of input, 10 GiB of RAM and 17 GiB of temporary disk. It was built under a 12 GiB limit, but not yet on a real 16 GB machine.
 
 ## 8. Licensing
 - The app code is dual-licensed `MIT OR Apache-2.0`. CoMaps is Apache-2.0, so its ideas and code can be borrowed.

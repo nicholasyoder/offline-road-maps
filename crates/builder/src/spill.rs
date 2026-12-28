@@ -1,15 +1,16 @@
 //! Spill files: lists parked on disk while a later stage needs the memory
 //! (docs/dev/builder-memory-plan.md). A list is written in compressed chunks, whole or a part
 //! at a time, and read back whole, batch by batch, or chunk by chunk in parallel. Under it is
-//! [`SpillFile`], for what is not one list. The file is deleted when it is dropped; one left
-//! by a killed build is overwritten by the next. A list can also be kept, as part of a saved
-//! stage ([`Spill::keep`]): what is serialized is where its file is.
+//! [`SpillFile`], for what is not one list, and under that [`TempFile`], which goes away
+//! however the build ends. A list can also be kept, as part of a saved stage ([`Spill::keep`]):
+//! what is serialized is where its file is.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use anyhow::{Context, Result, ensure};
 use omp_core::pack::read_at;
@@ -32,6 +33,117 @@ pub fn paths(work_dir: &Path, name: &'static str) -> Result<impl Fn(&str) -> Pat
     Ok(move |what: &str| temp.join(format!("{name}-{what}.spill")))
 }
 
+/// Bytes in all temporary files now, and the most there have been at once.
+static ON_DISK: AtomicU64 = AtomicU64::new(0);
+static MOST_ON_DISK: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes in all temporary files now, and the most there have been at once.
+pub fn on_disk() -> (u64, u64) {
+    (ON_DISK.load(Relaxed), MOST_ON_DISK.load(Relaxed))
+}
+
+/// A temporary file, open for reading and writing. One made with [`TempFile::create`] is gone
+/// when it is closed, also if the build is killed: on Unix it has no name from the start, and
+/// Windows deletes it with its last handle.
+pub struct TempFile {
+    /// `None` only while dropping: Windows cannot delete an open file.
+    file: Option<File>,
+    /// Where it is or was, for errors too.
+    path: PathBuf,
+    /// Delete the file by its path when dropped.
+    delete: bool,
+    /// Bytes written, as counted in [`ON_DISK`].
+    bytes: AtomicU64,
+}
+
+impl TempFile {
+    /// A file that goes away by itself.
+    pub fn create(path: &Path) -> Result<Self> {
+        let mut options = File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let mut f = Self::open_new(&mut options, path)?;
+        // Should a file system refuse to delete an open file, it is deleted when dropped.
+        f.delete = cfg!(unix) && std::fs::remove_file(path).is_err();
+        Ok(f)
+    }
+
+    /// A file that stays at `path` until it is dropped, or for good after [`TempFile::keep`].
+    pub fn create_named(path: &Path) -> Result<Self> {
+        Self::open_new(&mut File::options(), path)
+    }
+
+    fn open_new(options: &mut OpenOptions, path: &Path) -> Result<Self> {
+        let file = options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        Ok(Self::new(file, path, true))
+    }
+
+    /// Opens a kept file, which stays on disk.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        Ok(Self::new(file, path, false))
+    }
+
+    fn new(file: File, path: &Path, delete: bool) -> Self {
+        Self {
+            file: Some(file),
+            path: path.to_owned(),
+            delete,
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn file(&self) -> &File {
+        self.file.as_ref().expect("open until dropped")
+    }
+
+    /// Writes `bytes` after what was written before.
+    fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.file().write_all(bytes)?;
+        let n = bytes.len() as u64;
+        self.bytes.fetch_add(n, Relaxed);
+        MOST_ON_DISK.fetch_max(ON_DISK.fetch_add(n, Relaxed) + n, Relaxed);
+        Ok(())
+    }
+
+    /// Leaves the file on disk when it is dropped. For files made by
+    /// [`TempFile::create_named`]; others cannot be found again.
+    pub fn keep(&mut self) {
+        self.delete = false;
+    }
+}
+
+impl Write for TempFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.append(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        self.file = None;
+        ON_DISK.fetch_sub(*self.bytes.get_mut(), Relaxed);
+        if self.delete {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Where a chunk is in its [`SpillFile`].
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Chunk {
@@ -45,57 +157,40 @@ pub struct Chunk {
 /// keeps its [`Chunk`]. Write everything before reading anything back: on Windows a read moves
 /// the place the next write goes to.
 pub struct SpillFile {
-    /// `None` only while dropping: Windows cannot delete an open file.
-    file: Option<File>,
-    path: PathBuf,
+    file: TempFile,
     end: Mutex<u64>,
-    /// Leave the file on disk when dropped.
-    keep: bool,
 }
 
 impl SpillFile {
+    /// A file that goes away by itself ([`TempFile::create`]).
     pub fn create(path: &Path) -> Result<Self> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        Ok(Self {
-            file: Some(file),
-            path: path.to_owned(),
-            end: Mutex::new(0),
-            keep: false,
-        })
+        Ok(Self::new(TempFile::create(path)?, 0))
     }
 
     /// Opens a file kept by an earlier build, of `bytes` bytes. It stays on disk.
-    fn open(path: PathBuf, bytes: u64) -> Result<Self> {
-        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    fn open(path: &Path, bytes: u64) -> Result<Self> {
+        let file = TempFile::open(path)?;
         ensure!(
-            file.metadata()?.len() == bytes,
+            file.file().metadata()?.len() == bytes,
             "{} has another size than when it was written",
             path.display()
         );
-        Ok(Self {
-            file: Some(file),
-            path,
-            end: Mutex::new(bytes),
-            keep: true,
-        })
+        Ok(Self::new(file, bytes))
     }
 
-    fn file(&self) -> &File {
-        self.file.as_ref().expect("open until dropped")
+    fn new(file: TempFile, bytes: u64) -> Self {
+        Self {
+            file,
+            end: Mutex::new(bytes),
+        }
     }
 
     /// Appends a chunk of `raw` bytes that is compressed already.
     fn append(&self, bytes: &[u8], raw: usize) -> Result<Chunk> {
         let mut end = self.end.lock().unwrap();
-        self.file()
-            .write_all(bytes)
-            .with_context(|| format!("write {}", self.path.display()))?;
+        self.file
+            .append(bytes)
+            .with_context(|| format!("write {}", self.file.path.display()))?;
         let at = *end;
         *end += bytes.len() as u64;
         Ok(Chunk {
@@ -118,7 +213,7 @@ impl SpillFile {
     pub fn get_bytes(&self, c: &Chunk) -> Result<Vec<u8>> {
         let read = || -> Result<Vec<u8>> {
             let mut bytes = vec![0; c.len];
-            read_at(self.file(), &mut bytes, c.at)?;
+            read_at(self.file.file(), &mut bytes, c.at)?;
             Ok(zstd::bulk::decompress(&bytes, c.raw)?)
         };
         read().with_context(|| self.reading())
@@ -130,20 +225,11 @@ impl SpillFile {
 
     /// What failed, for errors about the contents.
     pub fn reading(&self) -> String {
-        format!("read back {}", self.path.display())
+        format!("read back {}", self.file.path.display())
     }
 
     pub fn bytes(&self) -> u64 {
         *self.end.lock().unwrap()
-    }
-}
-
-impl Drop for SpillFile {
-    fn drop(&mut self) {
-        self.file = None;
-        if !self.keep {
-            let _ = std::fs::remove_file(&self.path);
-        }
     }
 }
 
@@ -168,12 +254,21 @@ impl<T: Serialize + DeserializeOwned + Send + Sync> Spill<T> {
     /// A chunk should be at most a few MiB, as [`batch_chunks`] of them are in memory at
     /// once.
     pub fn create(path: &Path, chunk: usize) -> Result<Self> {
-        Ok(Self {
-            file: SpillFile::create(path)?,
+        Ok(Self::over(TempFile::create(path)?, chunk))
+    }
+
+    /// [`Spill::create`] for a list that may be kept.
+    pub fn create_named(path: &Path, chunk: usize) -> Result<Self> {
+        Ok(Self::over(TempFile::create_named(path)?, chunk))
+    }
+
+    fn over(file: TempFile, chunk: usize) -> Self {
+        Self {
+            file: SpillFile::new(file, 0),
             chunk,
             chunks: Vec::new(),
             items: PhantomData,
-        })
+        }
     }
 
     /// Appends `items`.
@@ -277,24 +372,25 @@ impl<T> Spill<T> {
         self.chunks.iter().map(|c| c.1).sum()
     }
 
-    /// Leaves the file on disk, for a later build to find through the serialized list.
+    /// Leaves the file on disk, for a later build to find through the serialized list. For
+    /// lists made by [`Spill::create_named`].
     pub fn keep(&mut self) {
-        self.file.keep = true;
+        self.file.file.keep();
     }
 }
 
 /// Where the file is and what is in it, not the items.
 impl<T> Serialize for Spill<T> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        (&self.file.path, self.bytes(), self.chunk, &self.chunks).serialize(s)
+        (&self.file.file.path, self.bytes(), self.chunk, &self.chunks).serialize(s)
     }
 }
 
 impl<'de, T> Deserialize<'de> for Spill<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (path, bytes, chunk, chunks) = Deserialize::deserialize(d)?;
+        let (path, bytes, chunk, chunks): (PathBuf, _, _, _) = Deserialize::deserialize(d)?;
         Ok(Self {
-            file: SpillFile::open(path, bytes).map_err(D::Error::custom)?,
+            file: SpillFile::open(&path, bytes).map_err(D::Error::custom)?,
             chunk,
             chunks,
             items: PhantomData,
@@ -329,7 +425,8 @@ mod tests {
         assert!(s.bytes() > 0);
         let lens = s.map(|v| v.len()).unwrap();
         assert_eq!(lens, [CHUNK, CHUNK, CHUNK, 5]);
-        assert!(path.exists());
+        // No name to be left behind when the build is killed; Windows deletes it by itself.
+        assert!(cfg!(windows) || !path.exists());
         assert_eq!(s.read().unwrap(), items);
         assert!(!path.exists());
 
@@ -365,7 +462,14 @@ mod tests {
     fn kept_lists_are_found_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.spill");
-        let mut s = Spill::write(&path, vec![5u32, 6, 7]).unwrap();
+        let list = || {
+            let mut s = Spill::create_named(&path, 2).unwrap();
+            s.push(&[5u32, 6, 7]).unwrap();
+            s
+        };
+        drop(list());
+        assert!(!path.exists());
+        let mut s = list();
         s.keep();
         let saved = postcard::to_stdvec(&s).unwrap();
         drop(s);
@@ -392,7 +496,8 @@ mod tests {
         for (i, c) in chunks.iter().enumerate() {
             assert_eq!(f.get::<Vec<u32>>(c).unwrap(), vec![i as u32; i % 90]);
         }
-        assert_eq!(f.bytes(), std::fs::metadata(&path).unwrap().len());
+        assert_eq!(f.bytes(), f.file.file().metadata().unwrap().len());
+        assert!(on_disk().1 >= f.bytes());
         drop(f);
         assert!(!path.exists());
     }
@@ -402,15 +507,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.spill");
         let items: Vec<u32> = (0..1000).collect();
-        let s = Spill::write(&path, items.clone()).unwrap();
+        let list = || {
+            let mut s = Spill::create_named(&path, 300).unwrap();
+            s.push(&items).unwrap();
+            s
+        };
+        let s = list();
         let mut bytes = std::fs::read(&path).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x10;
         std::fs::write(&path, &bytes).unwrap();
         assert!(s.read().is_err());
 
-        let s = Spill::write(&path, items).unwrap();
-        s.file.file().set_len(100).unwrap();
+        let s = list();
+        s.file.file.file().set_len(100).unwrap();
         assert!(s.map(|v| v.len()).is_err());
     }
 }
