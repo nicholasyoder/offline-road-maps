@@ -112,10 +112,7 @@ pub fn crossing_text(abbr: &str, change_s: i32) -> String {
 pub fn open(pack: &Pack) -> Result<(Option<Zones>, Vec<String>)> {
     let zones = Zones::open(pack)?;
     if zones.is_none() {
-        eprintln!(
-            "  the pack has no TZON (format 0.{}): every time is UTC",
-            pack.minor
-        );
+        eprintln!("  the pack has no TZON: every time is UTC");
     }
     let places = match pack.section(schema::ID) {
         Some(s) => Schema::decode(&pack.read_section(s)?)?

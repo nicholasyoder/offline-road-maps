@@ -14,8 +14,6 @@ use crate::varint::{Reader, invalid, put, put_str, zigzag};
 use crate::zframe;
 
 pub const TZON: [u8; 4] = *b"TZON";
-/// The first minor version with `TZON` (format 0.6).
-pub const MIN_MINOR: u16 = 6;
 /// `TZON` points are in units of 2^6 world units, as `SAPL`'s.
 pub const SHIFT: u32 = 6;
 /// Bands of 2^20 world units: about 10 km at the equator, 5 km at 60°.
@@ -156,8 +154,8 @@ pub fn encode(zones: &[(String, Vec<Vec<P>>)], level: i32) -> io::Result<Vec<u8>
 }
 
 impl Zones {
-    /// Reads `TZON`; `None` if the pack has none (built before format 0.6, or without the
-    /// zone polygons).
+    /// Reads `TZON`; `None` if the pack has none (built without the zone
+    /// polygons).
     pub fn open(pack: &Pack) -> io::Result<Option<Self>> {
         match pack.section(TZON) {
             Some(s) => Self::decode(&pack.read_section(s)?).map(Some),

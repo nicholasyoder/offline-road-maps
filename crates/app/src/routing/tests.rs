@@ -859,7 +859,7 @@ fn a_map_without_routing_does_not_wait_for_ever() {
     let mut r = Page::new(worker);
     r.apply(StopAction::From, place(40.0, -83.0));
     r.apply(StopAction::To, place(41.0, -82.0));
-    r.worker.set_status(Status::Missing(7));
+    r.worker.set_status(Status::Missing);
     assert!(r.waiting.is_some());
     r.take(&Camera::new([0.2, 0.3, 0.3, 0.4]));
     assert!(r.waiting.is_none() && r.route.is_none());

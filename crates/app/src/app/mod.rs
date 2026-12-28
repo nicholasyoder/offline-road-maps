@@ -877,7 +877,7 @@ impl eframe::App for App {
                 keep_still(&mut m.camera, m.last_rect, rect);
                 m.last_rect = rect;
                 if m.fit_on_first_frame {
-                    m.camera.fit_bounds();
+                    m.camera.fit_home();
                     m.fit_on_first_frame = false;
                 }
                 m.camera.clamp();

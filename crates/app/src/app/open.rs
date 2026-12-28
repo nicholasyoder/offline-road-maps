@@ -43,7 +43,7 @@ impl App {
             .pack
             .as_ref()
             .is_some_and(|p| config::resolve_path(p, &self.exe_dir) == dir);
-        let mut camera = Camera::new(opened.bounds);
+        let mut camera = Camera::new(opened.bounds).with_home(opened.home);
         let mut fit = true;
         if let (true, true, Some(v)) = (same_pack, self.cfg.start.reopen_view, self.cfg.view) {
             camera.set_lonlat(v.lon, v.lat, v.zoom);

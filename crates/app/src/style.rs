@@ -384,7 +384,7 @@ pub struct Style {
     /// Prop keys of the roads layer's `bridge` and `tunnel`.
     pub roads: Option<RoadProps>,
     /// Per pass (`Pass as usize`), the zoom above which it is drawn from the tile at that
-    /// zoom: the `maxzoom` of the layers drawn in it (format 0.3).
+    /// zoom: the `maxzoom` of the layers drawn in it.
     pub pass_cap: [Option<u8>; PASSES],
     /// Per layer ID: its `maxzoom` in the pack, if it is capped.
     pub layer_cap: Vec<Option<u8>>,

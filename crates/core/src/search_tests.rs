@@ -18,26 +18,9 @@ fn frame(raw: &[u8]) -> Vec<u8> {
     zstd::bulk::compress(raw, 3).unwrap()
 }
 
-/// `count nblocks dict_offset dict_length (first offset length)* block*`, with no dictionary.
 fn blocked(count: usize, blocks: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let frames: Vec<(u32, Vec<u8>)> = blocks.iter().map(|(f, b)| (*f, frame(b))).collect();
-    let mut out = Vec::new();
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
-    let mut offset = 16 + 12 * frames.len();
-    for v in [offset as u32, 0] {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for (f, b) in &frames {
-        for v in [*f, offset as u32, b.len() as u32] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        offset += b.len();
-    }
-    for (_, b) in &frames {
-        out.extend_from_slice(b);
-    }
-    out
+    crate::blocked::section(count as u32, &[], &frames).unwrap()
 }
 
 /// Metres east and south of a point near Columbus, Ohio, on the 2^6 grid.
@@ -73,8 +56,6 @@ struct Fixture {
     codes: Vec<&'static str>,
     entries: Vec<Entry>,
     towns: Vec<&'static str>,
-    /// A generic token left out of the postings.
-    stopped: Option<&'static str>,
 }
 
 fn area(
@@ -288,6 +269,7 @@ fn fixture() -> Fixture {
             Some(1),
         ));
     }
+    entries.sort_by_key(|e| search::order_key(e.importance, e.p));
     Fixture {
         areas,
         streets,
@@ -297,7 +279,6 @@ fn fixture() -> Fixture {
         codes: vec!["43215", "K7L 3N6"],
         entries,
         towns: vec!["Columbus", "Grandview"],
-        stopped: None,
     }
 }
 
@@ -615,6 +596,12 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
         })
         .collect();
     out.push((search::SENT, blocked(f.entries.len(), &blocks)));
+    let keys = f.entries.iter().step_by(per);
+    out.push((
+        search::SKEY,
+        keys.flat_map(|e| search::order_key(e.importance, e.p).to_le_bytes())
+            .collect(),
+    ));
     let mut raw = Vec::new();
     put(&mut raw, f.towns.len() as u64);
     for t in &f.towns {
@@ -642,8 +629,6 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
     let (mut spst, mut fst) = (Vec::new(), fst::MapBuilder::memory());
     for (token, ids) in &postings {
         fst.insert(token, spst.len() as u64).unwrap();
-        let total = ids.len() as u64;
-        let ids: &[u32] = if f.stopped == Some(token) { &[] } else { ids };
         let mut deltas = Vec::new();
         let mut prev = 0;
         for &id in ids {
@@ -651,7 +636,6 @@ fn sections(f: &Fixture, per: usize) -> Vec<([u8; 4], Vec<u8>)> {
             prev = id;
         }
         put(&mut spst, ids.len() as u64);
-        put(&mut spst, total);
         put(&mut spst, deltas.len() as u64);
         spst.extend_from_slice(&deltas);
     }
@@ -780,18 +764,28 @@ fn readers_round_trip() {
         }
         assert_eq!(s.index.towns(), f.towns);
         let cafe = s.index.postings("cafe").unwrap().unwrap();
-        assert_eq!(cafe.ids, (4..34).collect::<Vec<u32>>());
-        assert_eq!((cafe.total, cafe.stored), (30, 30));
+        // The entries whose name holds `w`, in order.
+        let named = |w: &str| -> Vec<u32> {
+            let e = f.entries.iter().enumerate();
+            e.filter(|(_, e)| e.name.contains(w) || e.alts.iter().any(|a| a.contains(w)))
+                .map(|(i, _)| i as u32)
+                .collect()
+        };
+        assert_eq!(cafe.ids, named("Cafe"));
+        assert_eq!(cafe.total, 30);
         let offset = s.index.tokens().get("cafe").unwrap();
-        assert_eq!(s.index.postings_at(offset, 3).unwrap().ids, [4, 5, 6]);
+        assert_eq!(s.index.postings_at(offset, 3).unwrap().ids, cafe.ids[..3]);
         let main_ids = s.index.postings("main").unwrap().unwrap().ids;
-        assert_eq!(main_ids, [1]);
+        assert_eq!(main_ids, named("Main"));
         assert_eq!(
             s.index.postings("old").unwrap().unwrap().ids,
-            [1],
+            named("Old Main"),
             "alt name"
         );
-        assert_eq!(s.index.postings("43215").unwrap().unwrap().ids, [3]);
+        assert_eq!(
+            s.index.postings("43215").unwrap().unwrap().ids,
+            named("43215")
+        );
         assert_eq!(s.index.postings("nowhere").unwrap(), None);
 
         // Locating a number: exact points (suffix first), ranges, nothing.
@@ -1194,41 +1188,6 @@ fn query_set_on_the_test_pack() {
     }
 }
 
-/// A generic token in very many entries is left out of the postings ("street" in North
-/// America). Typed last, it may still be a prefix, and must not rule out the streets.
-#[test]
-fn a_street_type_left_out_of_postings_is_found_while_typed() {
-    use crate::find::Request;
-    let mut f = fixture();
-    f.entries = query_entries();
-    f.stopped = Some("street");
-    let dir = tempfile::tempdir().unwrap();
-    let s = Search::open(write_pack(dir.path(), &sections(&f, 2)))
-        .unwrap()
-        .unwrap();
-    for (q, want) in [
-        ("Main Street", "Main Street"),
-        ("Main St", "Main Street"),
-        ("Main Stre", "Main Street"),
-        ("101 Main St", "101 Main Street"),
-        ("OH3", "Main Street"),
-    ] {
-        for prefix in [true, false] {
-            if !prefix && q == "Main Stre" {
-                continue;
-            }
-            let hits = s
-                .find(&Request {
-                    prefix,
-                    ..Request::new(q)
-                })
-                .unwrap();
-            let first = hits.first().map(|h| h.name.as_str());
-            assert_eq!(first, Some(want), "{q}, typing: {prefix}");
-        }
-    }
-}
-
 /// More streets named Elm than a search looks at: the word that says which one chooses
 /// among them, though the lists of such words are long.
 #[test]
@@ -1267,27 +1226,18 @@ fn first_keys_save_reads() {
     let mut f = fixture();
     f.entries
         .sort_by_key(|e| search::order_key(e.importance, e.p));
-    let without = sections(&f, 1);
-    let mut with = without.clone();
-    let keys = f
-        .entries
-        .iter()
-        .flat_map(|e| search::order_key(e.importance, e.p).to_le_bytes())
-        .collect();
-    with.push((search::SKEY, keys));
+    let mut all = sections(&f, 1);
     let around = geo::bbox_around(f.entries[0].p, 100.0);
-    let read = |sections: &[([u8; 4], Vec<u8>)]| {
-        let dir = tempfile::tempdir().unwrap();
-        let ix = search::Index::open(write_pack(dir.path(), sections))
-            .unwrap()
-            .unwrap();
-        (ix.entries_in(&[around]).unwrap(), ix.bytes_read())
-    };
-    let ((a, read_a), (b, read_b)) = (read(&without), read(&with));
-    assert_eq!(a, b);
-    assert!(read_b < read_a, "{read_b} of {read_a} bytes");
-    // Keys of another number of blocks are an error, not wrong answers.
-    with.last_mut().unwrap().1.pop();
     let dir = tempfile::tempdir().unwrap();
-    assert!(search::Index::open(write_pack(dir.path(), &with)).is_err());
+    let open = |all: &[([u8; 4], Vec<u8>)]| search::Index::open(write_pack(dir.path(), all));
+    let near = open(&all).unwrap().unwrap();
+    let whole = open(&all).unwrap().unwrap();
+    assert!(!near.entries_in(&[around]).unwrap().is_empty());
+    whole.entries_in(&[[0, 0, u32::MAX, u32::MAX]]).unwrap();
+    let (a, b) = (near.bytes_read(), whole.bytes_read());
+    assert!(a < b, "{a} of {b} bytes");
+    // Keys of another number of blocks are an error, not wrong answers.
+    let keys = all.iter_mut().find(|(id, _)| *id == search::SKEY).unwrap();
+    keys.1.pop();
+    assert!(open(&all).is_err());
 }

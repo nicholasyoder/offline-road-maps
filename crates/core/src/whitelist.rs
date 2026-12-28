@@ -30,7 +30,7 @@ pub struct Layer {
     #[serde(default)]
     pub merge_lines: Option<MergeLines>,
     /// The last zoom whose tiles hold this layer; above it the app draws the layer from the
-    /// tile at this zoom, scaled up (format 0.3). None: every zoom up to z14.
+    /// tile at this zoom, scaled up. None: every zoom up to z14.
     #[serde(default)]
     pub maxzoom: Option<u8>,
     pub classes: Vec<Class>,

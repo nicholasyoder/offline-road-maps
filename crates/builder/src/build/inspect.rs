@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use omp_core::meta::{self, Meta};
-use omp_core::pack::Pack;
+use omp_core::pack::{self, Pack};
 use omp_core::schema::{self, Schema};
 use omp_core::tile::{Feature, Geom, Layer, MAX_ZOOM, hilbert_xy};
 use omp_core::tiles::TileReader;
@@ -82,11 +82,11 @@ fn search(pack: &Pack, schema: Option<&Schema>, query: &str) -> Result<()> {
             .map_or_else(|| class.to_string(), |c| c.name.clone())
     };
     for token in omp_core::normalize::search_tokens(query) {
-        let Some((ids, total)) = lookup(&sfst, &spst, &token)? else {
+        let Some(ids) = lookup(&sfst, &spst, &token)? else {
             println!("  {token}: not indexed");
             continue;
         };
-        println!("  {token}: {} posted of {total}", ids.len());
+        println!("  {token}: {} entries", ids.len());
         for &id in ids.iter().take(20) {
             let e = &entries[id as usize];
             let class = match e.kind {
@@ -129,7 +129,8 @@ pub fn inspect(args: InspectArgs) -> Result<()> {
     let deg = |v: i32| f64::from(v) * 1e-7;
     println!("pack     {}", first.display());
     println!(
-        "format   0.{}, id {}, {} chunk(s) of {:.1} MiB",
+        "format   {}.{}, id {}, {} chunk(s) of {:.1} MiB",
+        pack::MAJOR,
         pack.minor,
         hex::encode(i.pack_id),
         pack.chunks(),
@@ -169,6 +170,9 @@ pub fn inspect(args: InspectArgs) -> Result<()> {
         }
         if m.sources.len() > 10 {
             println!("  … {} more", m.sources.len() - 10);
+        }
+        if let Some([w, s, e, n]) = m.home {
+            println!("  home W {w:.4} S {s:.4} E {e:.4} N {n:.4}");
         }
         println!("  settings {}", serde_json::Value::Object(m.settings));
         for line in m.attribution.lines() {
@@ -393,8 +397,14 @@ pub fn verify(args: VerifyArgs) -> Result<()> {
     } else {
         let ids: Vec<String> = bad
             .iter()
-            .map(|id| String::from_utf8_lossy(id).into_owned())
+            .map(|d| {
+                let id = String::from_utf8_lossy(&d.id);
+                match &d.error {
+                    Some(e) => format!("{id} (cannot be read: {e})"),
+                    None => format!("{id} (wrong checksum)"),
+                }
+            })
             .collect();
-        bail!("checksum mismatch in {}", ids.join(", "))
+        bail!("damaged: {}", ids.join(", "))
     }
 }

@@ -3,6 +3,7 @@
 use std::io;
 
 use anyhow::Result;
+use omp_core::blocked::{FIXED, section as blocked_section};
 use omp_core::varint::{Reader, invalid, put, put_str, zigzag};
 use omp_core::zframe;
 use rayon::prelude::*;
@@ -117,28 +118,10 @@ pub fn compress_with(blocks: Blocks, dict: &[u8]) -> Result<Blocks> {
         .collect()
 }
 
-/// `count:u32 nblocks:u32 dict_offset:u32 dict_length:u32 (first:u32 offset:u32 length:u32)*
-/// dict block*`, offsets from the section's start.
+/// A blocked section's bytes (`omp_core::blocked`), and how many blocks it has.
 pub fn blocked(count: usize, blocks: Blocks, dict_kib: usize) -> Result<(Vec<u8>, u64)> {
     let (frames, dict) = compress_blocks(blocks, dict_kib)?;
-    let mut out = Vec::new();
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
-    let dict_at = 16 + 12 * frames.len();
-    for v in [dict_at, dict.len()] {
-        out.extend_from_slice(&(v as u32).to_le_bytes());
-    }
-    let mut offset = dict_at + dict.len();
-    for (f, b) in &frames {
-        out.extend_from_slice(&f.to_le_bytes());
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        offset += b.len();
-    }
-    out.extend_from_slice(&dict);
-    for (_, b) in &frames {
-        out.extend_from_slice(b);
-    }
+    let out = blocked_section(count as u32, &dict, &frames)?;
     Ok((out, frames.len() as u64))
 }
 
@@ -227,9 +210,9 @@ pub fn read_blocks(section: &[u8]) -> io::Result<(usize, Blocks)> {
     let mut dec = zstd::bulk::Decompressor::with_dictionary(dict)?;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let first = u32_at(16 + 12 * i)?;
-        let offset = u32_at(20 + 12 * i)? as usize;
-        let len = u32_at(24 + 12 * i)? as usize;
+        let first = u32_at(FIXED + 12 * i)?;
+        let offset = u32_at(FIXED + 4 + 12 * i)? as usize;
+        let len = u32_at(FIXED + 8 + 12 * i)? as usize;
         let frame = section
             .get(offset..offset + len)
             .ok_or_else(|| invalid("block past the end"))?;

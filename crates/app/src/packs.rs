@@ -42,6 +42,8 @@ pub struct Opened {
     pub reader: Arc<TileReader>,
     /// The header's bounding box in world coordinates, `[x0, y0, x1, y1]`.
     pub bounds: [f64; 4],
+    /// What the map opens on: `META`'s home rectangle, else the bounds.
+    pub home: [f64; 4],
     /// Layer, class and prop names, which the style is resolved against.
     pub schema: Schema,
     /// For "About this map"; a pack opens without it.
@@ -50,6 +52,11 @@ pub struct Opened {
 
 pub fn open(first_chunk: &Path) -> Result<Opened, String> {
     let err = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::Unsupported => format!(
+            "{}: this map was made for another version of Offline Road Maps ({e}). Build the \
+             map again with the builder of this version, or use the version it came with.",
+            first_chunk.display()
+        ),
         std::io::ErrorKind::UnexpectedEof => format!(
             "{}: the file ends too early; it may not have been copied completely",
             first_chunk.display()
@@ -61,9 +68,13 @@ pub fn open(first_chunk: &Path) -> Result<Opened, String> {
         ),
     };
     let pack = Pack::open(first_chunk).map_err(err)?;
-    let [w, s, e, n] = pack.info.bbox.map(|v| f64::from(v) * 1e-7);
-    let [x0, y0] = geo::lonlat_to_unit(w, n);
-    let [x1, y1] = geo::lonlat_to_unit(e, s);
+    // `None` for a rectangle without an area.
+    let rect = |[w, s, e, n]: [f64; 4]| {
+        let [x0, y0] = geo::lonlat_to_unit(w, n);
+        let [x1, y1] = geo::lonlat_to_unit(e, s);
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+    };
+    let bounds = rect(pack.info.bbox.map(|v| f64::from(v) * 1e-7)).unwrap_or([0.0, 0.0, 1.0, 1.0]);
     let section = pack.section(schema::ID).copied().ok_or_else(|| {
         format!(
             "{}: the map has no list of its layers, so it is incomplete or damaged",
@@ -79,15 +90,12 @@ pub fn open(first_chunk: &Path) -> Result<Opened, String> {
         None => Err("The map has no details section".into()),
     };
     let reader = TileReader::open(pack).map_err(err)?;
-    let bounds = if x1 > x0 && y1 > y0 {
-        [x0, y0, x1, y1]
-    } else {
-        [0.0, 0.0, 1.0, 1.0]
-    };
+    let home = meta.as_ref().ok().and_then(|m: &Meta| m.home);
     Ok(Opened {
         first_chunk: first_chunk.to_path_buf(),
         reader: Arc::new(reader),
         bounds,
+        home: home.and_then(rect).unwrap_or(bounds),
         schema,
         meta,
     })

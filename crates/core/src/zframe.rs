@@ -1,6 +1,6 @@
 //! zstd frames as the pack uses them: one frame per payload, with the content size and no
 //! dictionary ID. JSON sections are ordinary frames with a checksum; tile frames
-//! ([`tile_compressor`]) leave out the magic number and the checksum (format 0.3), since
+//! ([`tile_compressor`]) leave out the magic number and the checksum since
 //! `TIDX` says where each one is and the section checksums cover corruption.
 
 use std::io;

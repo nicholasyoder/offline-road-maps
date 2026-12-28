@@ -212,7 +212,7 @@ fn open(args: &RouteArgs) -> Result<(PathBuf, Arc<Pack>, Routing)> {
     let first = first_chunk(pack)?;
     let pack = Arc::new(Pack::open(&first).with_context(|| format!("open {}", first.display()))?);
     let Some(mut r) = Routing::open(pack.clone())? else {
-        bail!("the pack has no routing sections (format 0.{})", pack.minor);
+        bail!("the pack has no routing sections");
     };
     if let Some(m) = args.node_cache {
         r = r.with_node_cache(m << 20);

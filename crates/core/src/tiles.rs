@@ -225,7 +225,7 @@ impl TileReader {
             return Ok(d);
         }
         let zd = self.zooms[z as usize];
-        let dir = tile::decode_directory(&self.read(zd.dir_offset, zd.dir_len())?)?;
+        let dir = tile::decode_directory(&self.read(zd.dir_offset, zd.dir_len())?, &zd)?;
         // Each block starts after the directory and before the next block.
         let blocks_start = zd.dir_offset + zd.dir_len() as u32;
         let ends = dir

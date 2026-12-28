@@ -1,6 +1,6 @@
 # Pack format
 
-*Version 0.8 (draft), 2026-12-28. Written in phase 0 step 0.6 from the measurements in [phase0-plan.md](dev/phase0-plan.md) and [size-table.md](dev/size-table.md). 0.2 (phase 1 step 1.5b): a tile that is not stored is drawn from its nearest stored ancestor, and tiles that one polygon covers (open ocean, mostly) are left out. 0.3 (phase 1 step 1.5c): tile frames have no magic number and no checksum, and a layer may stop at a `maxzoom` (land cover and water areas at z13), above which it is drawn from the tile at that zoom. 0.4 (phase 2 step 2.5): the search, address, admin and street sections are specified, with their readers in `omp-core`; `SGRD` (the spatial grid) is new, and `SAPL` takes the block layout the other sections share. 0.5 (phase 3 step 3.3): the routing sections are specified, and a blocked section may be spanning. 0.6 (phase 4 step 4.5): the time zones (`TZON`). 0.7 (phase 5 step 5.12): `RCHE`'s blocks are zstd frames, and every blocked section has a dictionary field in its header (empty, or a zstd dictionary for `RCHE`, `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG`); 0.6 and older packs keep the old header and a raw `RCHE`, which the reader still opens. 0.8 (phase 8): a suffix may hold what is written before the house number; `SKEY` is new; numbered routes have more tokens; and every token's postings are listed in full.*
+*Version 1.0, 2026-12-28. It began in phase 0 as version 0.1; what changed up to 0.8, and why, is in the plans in [dev/](dev/) and in this file's history. 1.0 (phase 9) is the first version that later ones stay readable against: see [Versioning](#versioning).*
 
 A **pack** holds everything the app needs for one region: map tiles, addresses, and later routing and search data. It is built by `omp-builder` and read by `omp-app`, usually from a USB flash drive. This document is the contract between the two.
 
@@ -11,12 +11,12 @@ Status of each part:
 | Container: header, section table, chunking, checksums | **Specified.** Reader and writer in `omp-core::pack`, with round-trip tests. |
 | Metadata and attribution (`META`), schema (`SCHM`) | **Specified.** In `omp-core::meta` and `omp-core::schema`. |
 | Tiles (`TIDX`, `TDIC`, `TDAT`) | **Specified** (encoding V4 from phase 0). Codec in `omp-core::tile`, reader and writer in `omp-core::tiles`, with round-trip tests. |
-| Addresses (`ASTR`, `ASUF`, `AUNI`, `ALSE`, `ARNG`, `APCD`) | **Specified** (0.4; encoding A3 from phase 0, blocked for random access in phase 2 step 2.4). Reader in `omp-core::addr`. |
-| Routing (`RHDR`, `RCHE`, `RGEO`, `RNAM`, `RGRD`, `RCPY`, `RJCT`) | **Specified** (0.5, phase 3 step 3.3). Reader in `omp-core::route`, with a round-trip test against the builder's encoder that compares every route with Dijkstra. |
-| Time zones (`TZON`) | **Specified** (0.6, phase 4 step 4.5). Reader and encoder in `omp-core::tz`. |
-| Admin areas (`SADM`, `SAPL`) | **Specified** (0.4, phase 2 step 2.1). Reader in `omp-core::admin`. |
-| Streets (`SSTR`, `SGEO`) and the spatial grid (`SGRD`) | **Specified** (0.4, phase 2 steps 2.2 and 2.5). Readers in `omp-core::street` and `omp-core::grid`. |
-| Search (`SENT`, `SKEY`, `STWN`, `SFST`, `SPST`) | **Specified** (0.4, phase 2 step 2.3). Reader in `omp-core::search`, whose `Search` opens all of the above together. Round-trip tests against a test writer in `omp-core` (`search_tests.rs`) and against the builder's encoders. |
+| Addresses (`ASTR`, `ASUF`, `AUNI`, `ALSE`, `ARNG`, `APCD`) | **Specified** (encoding A3 from phase 0, blocked for random access in phase 2 step 2.4). Reader in `omp-core::addr`. |
+| Routing (`RHDR`, `RCHE`, `RGEO`, `RNAM`, `RGRD`, `RCPY`, `RJCT`) | **Specified** (phase 3 step 3.3). Reader in `omp-core::route`, with a round-trip test against the builder's encoder that compares every route with Dijkstra. |
+| Time zones (`TZON`) | **Specified** (phase 4 step 4.5). Reader and encoder in `omp-core::tz`. |
+| Admin areas (`SADM`, `SAPL`) | **Specified** (phase 2 step 2.1). Reader in `omp-core::admin`. |
+| Streets (`SSTR`, `SGEO`) and the spatial grid (`SGRD`) | **Specified** (phase 2 steps 2.2 and 2.5). Readers in `omp-core::street` and `omp-core::grid`. |
+| Search (`SENT`, `SKEY`, `STWN`, `SFST`, `SPST`) | **Specified** (phase 2 step 2.3). Reader in `omp-core::search`, whose `Search` opens all of the above together. Round-trip tests against a test writer in `omp-core` (`search_tests.rs`) and against the builder's encoders. |
 | Label data in tiles (`labels` layer, `routes` prop) | **Specified** (phase 1 step 1.3, whitelist v2). |
 | Style (`STYL`) | **Not used:** the style lives in the app (phase 1 decision 8). |
 
@@ -55,8 +55,8 @@ The tile data of a continent is several GiB, so it must be spanning. So are the 
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | `[u8; 8]` | Magic `89 4F 4D 50 0D 0A 1A 0A` (`\x89OMP\r\n\x1a\n`). Like PNG's, it catches text-mode and 7-bit transfers. |
-| 8 | `u16` | Major version (currently 0) |
-| 10 | `u16` | Minor version (currently 7) |
+| 8 | `u16` | Major version (currently 1) |
+| 10 | `u16` | Minor version (currently 0) |
 | 12 | `u32` | Header length used, in bytes (fields plus strings; the rest of the page is zero) |
 | 16 | `[u8; 16]` | Pack ID: random, chosen at build time. Each chunk header repeats it. |
 | 32 | `u64` | Chunk capacity |
@@ -103,19 +103,20 @@ Each section ID appears at most once. Sections do not overlap. The table itself 
 
 - **Major** version: the reader opens a pack only if the major version equals its own. Any change that an old reader would misread bumps it: a changed field, encoding or meaning.
 - **Minor** version: additions only. New sections, and new fields in space that older versions wrote as zero (the header's tail, reserved flag bits). A reader ignores section IDs it does not know, and accepts any minor version. It may show "built by a newer builder".
-- Version 0.x is the development series. Until 1.0, the app and builder are released together and the major version stays 0. Breaking changes bump the minor version, and the reader requires a minor version it knows: 0.8, 0.7, 0.6, 0.5, 0.4, and 0.3, since 0.4 only changed sections the 0.3 reader never read (`SAPL`) and added others, 0.5 only added the routing sections, 0.6 only `TZON`, and 0.7 changed the blocked layout and `RCHE` (the reader tells the old and new apart by the pack's minor version). 0.8 only gives a suffix a new form. A 0.3 pack opens with its tiles; the search readers need 0.4, the routing reader 0.5 and the time zones 0.6, so the app hides what an older pack lacks (without `TZON`, a schedule's times are all in the computer's zone).
+- The versions before 1.0 were the development series. The reader opens none of them: a map is built again instead.
 
 ## Checksums
 
 Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 9 GiB from a USB 2 drive would take minutes. Instead:
 - The header, the chunk headers and the section table are checked on every open. They are small.
-- A **"Verify pack"** command hashes every section and reports any that fail. The app suggests running it after copying a pack, and when a decode fails.
-- The JSON sections' zstd frames also carry zstd's own content checksum. **Tile frames do not** (0.3): at 8 bytes a frame with the magic number, they cost 253 MiB on North America. A damaged tile usually fails in zstd or in the payload decoder, which return an error and never panic (a fuzz test in `omp-core::tile` checks this); when it decodes anyway, it draws wrong until "Verify pack" finds it.
+- A **"Verify pack"** command hashes every section and reports any that fail. The app suggests running it after copying a pack, and when a decode fails. It goes on after a section that cannot be read and lists every damaged one.
+- **The indexes** of the blocked sections, of `RCHE` and of `TIDX` have a hash of their own, checked when they are read: a flipped bit there would send the reader to a wrong block, and blocks have no checksum.
+- The JSON sections' zstd frames also carry zstd's own content checksum. **Tile frames do not**: at 8 bytes a frame with the magic number, they cost 253 MiB on North America. A damaged tile usually fails in zstd or in the payload decoder, which return an error and never panic (a fuzz test in `omp-core::tile` checks this); when it decodes anyway, it draws wrong until "Verify pack" finds it.
 
 ## `META`: metadata and attribution (contiguous)
 
 A UTF-8 JSON object, zstd-compressed (one frame). Fields:
-- `region`, `bbox` (west, south, east, north in degrees), `build_time` (Unix seconds), `builder_version`, `format_version` (`"0.8"`).
+- `region`, `bbox` (west, south, east, north in degrees), `home` (what the app opens on, as `bbox`: the rectangle holding all but the outermost 0.5% of the roads on each side, where that cuts off more than a twentieth; left out without roads), `build_time` (Unix seconds), `builder_version`, `format_version` (`"1.0"`).
 - `sources`: the `fetch` manifest. For each input: `name`, `url`, `date` (of download, RFC 3339), `sha256`, `license`, and optionally `license_url` and `attribution`. Every OpenAddresses source is listed, including those whose license is `unspecified` (decision 13).
 - `attribution`: the text the app shows on its "About this map" screen, built from `sources` (e.g. "© OpenStreetMap contributors, ODbL", the Statistics Canada NAR licence, each OpenAddresses source's attribution).
 - `settings`: the build options that shaped the data (whitelist version, simplification tolerances, address dedup and attach distances).
@@ -126,7 +127,7 @@ JSON keeps this section easy to extend: readers ignore fields they do not know. 
 
 The ID tables that the tile and address sections refer to, so the app does not depend on a compiled-in whitelist. A zstd-compressed JSON object:
 - `whitelist_version`.
-- `layers`: in layer-ID order. For each layer: `name`, `geometry` (`point`, `line` or `area`), `props` (in prop-key order), `maxzoom` (0.3; left out when the layer goes up to z14, see [capped layers](#capped-layers-maxzoom)) and `classes` (in class-ID order; each has `name` and `minzoom`).
+- `layers`: in layer-ID order. For each layer: `name`, `geometry` (`point`, `line` or `area`), `props` (in prop-key order), `maxzoom` (left out when the layer goes up to z14, see [capped layers](#capped-layers-maxzoom)) and `classes` (in class-ID order; each has `name` and `minzoom`).
 
 The style (Phase 1) refers to layers and classes by name. The app resolves names to IDs through this section when it opens the pack.
 
@@ -148,7 +149,7 @@ The ocean comes from `water-polygons-split`, whose pieces are cut along whole-de
 
 ### Capped layers (`maxzoom`)
 
-A layer may stop at a **`maxzoom`** below 14 (0.3; `SCHM`, from the whitelist). Tiles above it do not hold the layer, and the app draws it there from the tile at `maxzoom` that contains the tile, scaled up and clipped to the tile's square, while the other layers come from the tile itself. If that tile is left out, its nearest stored ancestor stands in, as for any left-out tile. A tile that holds nothing but capped layers is not stored, so it is drawn from its ancestor like any other.
+A layer may stop at a **`maxzoom`** below 14 (`SCHM`, from the whitelist). Tiles above it do not hold the layer, and the app draws it there from the tile at `maxzoom` that contains the tile, scaled up and clipped to the tile's square, while the other layers come from the tile itself. If that tile is left out, its nearest stored ancestor stands in, as for any left-out tile. A tile that holds nothing but capped layers is not stored, so it is drawn from its ancestor like any other.
 
 The default whitelist caps **`landcover` and `water`** (the areas: ocean, lakes, riverbanks) **at z13**; rivers, canals and streams are in their own `waterways` layer and go to z14, since roads cross them on bridges. This costs no edge precision: their z14 tolerance (16 units) is the same distance on the ground as z13's (8 units). What z13 drops that z14 kept is rings under 256 grid units (about 2×2 z13 pixels, some 14 m across at 45° N) and lines under 8 units. It saves 1.65 GiB on North America (phase 1 step 1.5c).
 
@@ -223,8 +224,8 @@ The compressed layer payloads, one **record per tile**, with the tile's layers b
 Sparse and Hilbert-ordered (decision 7). For North America it is about 66 MiB over all zooms (1.1% of tile bytes, with left-out tiles and capped layers; 275 MiB before them); dense offset arrays over each zoom's bounding box would be 3.2 GiB, because most cells are empty (95% of Quebec's z14 bounding box).
 
 ```
-TIDX       = zoom_dir[15]  block*
-zoom_dir   = block_count:u32  dir_offset:u32       ; offsets from the start of TIDX
+TIDX       = zoom_dir[15]  hash:u64  (directory block*)[15]    ; hash of the zoom_dirs
+zoom_dir   = block_count:u32  dir_offset:u32  dir_hash:u64      ; offsets from the start of TIDX
 dir_entry  = first_key:u64  data_offset:u64  block_offset:u32  tiles:u32   ; per block, at dir_offset
 block      = (key_delta:varint  layer_mask:u16  layer_len:varint*)*        ; `tiles` tiles
 ```
@@ -232,7 +233,7 @@ block      = (key_delta:varint  layer_mask:u16  layer_len:varint*)*        ; `ti
 - `key` is the tile's Hilbert index `d(z, x, y)` on the 2^z × 2^z grid, using the curve in `omp_core::tile::hilbert`. `key_delta` is the difference from the previous tile in the block. The first tile's delta is from `first_key`, so it is 0.
 - `layer_mask` has bit *i* set when layer *i* is present. One `layer_len` follows per set bit, in layer order: the compressed length of that layer's frame.
 - Blocks hold 256 tiles. The directory gives each block's first key, the virtual offset in `TDAT` of its first tile, and where the block starts in `TIDX`.
-- **Layout:** the 15 `zoom_dir` entries (120 bytes), then for each zoom in order its directory (`block_count × 24` bytes, at `dir_offset`) followed directly by its blocks. A zoom with no tiles has `block_count` 0 and a `dir_offset` at the current position, so each zoom's bytes end where the next zoom's `dir_offset` starts (or at the end of `TIDX` for z14). A block ends where the next block starts, or at the end of its zoom.
+- **Layout:** the 15 `zoom_dir` entries and their hash (248 bytes), then for each zoom in order its directory (`block_count × 24` bytes, at `dir_offset`) followed directly by its blocks. A zoom with no tiles has `block_count` 0 and a `dir_offset` at the current position, so each zoom's bytes end where the next zoom's `dir_offset` starts (or at the end of `TIDX` for z14). A block ends where the next block starts, or at the end of its zoom.
 - **Lookup of `(z, x, y)`:** binary-search zoom `z`'s directory by `first_key` and decode one block (at most 256 entries). Sum the frame lengths of the tiles before the target to get its offset from `data_offset`. Padding at a chunk boundary is never inside a block: the writer starts a new block at the first tile after padding.
 
 ## Addresses
@@ -242,10 +243,10 @@ Addresses are stored per **street**, as in roadmap §4 and decision 9 (A3). A st
 `build --addresses` writes six sections (phase 2 step 2.4); `omp-core::addr` reads them, and `omp-core::search::Search` places them along their streets and finds the addresses near a point through [`SGRD`](#sgrd-spatial-grid-contiguous). Each is a run of zstd blocks (level 19) behind an index, in the same layout as the [street sections](#streets):
 
 ```
-section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  (first:u32  offset:u32  length:u32)*  dict  block*
+section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first:u32  offset:u32  length:u32)*  dict  block*
 ```
 
-From 0.7 (before, the header was `count` and `nblocks` alone and no section had a dictionary). `dict` is a zstd dictionary the blocks were compressed with, `dict_length` bytes at `dict_offset` (0 for none: then `dict_offset` is not read); in a spanning section it is a record of its own between the index and the first block. The builder trains one (112 KiB, from blocks sampled evenly) for `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG` when the section has at least 16 times that much data; the rest have none. The frames have no checksum and no dictionary ID.
+`hash` is the XXH3-64 of the 16 bytes before it, the index and the dictionary. `dict` is a zstd dictionary the blocks were compressed with, `dict_length` bytes at `dict_offset` (0 for none: then `dict_offset` is not read); in a spanning section it is a record of its own between the index and the first block. The builder trains one (112 KiB, from blocks sampled evenly) for `RGEO`, `SSTR`, `SENT`, `ASUF`, `AUNI`, `ALSE` and `ARNG` when the section has at least 16 times that much data; the rest have none. The frames have no checksum and no dictionary ID.
 
 `offset` is from the start of the section. What `count` and `first` mean depends on the section. Blocks hold about 16 KiB uncompressed. 4 KiB blocks would make the sections 5.1% larger (North America) and save about 0.3 ms per USB 2 read, which the 1 s cold-lookup target does not need.
 
@@ -277,7 +278,7 @@ AUNI block = (ordinal_delta:varint  nunits:varint  unit:str*)*
 ```
 
 - Ordinal deltas run from 0 within each list of each block.
-- `suffix`: "A", "1/2", "-125", … From 0.8, a house number on a county's grid has what is written before the number too, ended by `|`: "N7168" is number 7168 with suffix `N|`, "N95W16500" 16500 with `N95W|`, "28W680" 680 with `28W|`, "1N050" 50 with `1N0|`, and "N7168A" 7168 with `N|A`. So `number` is the part that grows along the street. The same holds for `ALSE`. `postcode` (an index + 1 into `APCD`): the address's postcode, where it differs from its street's.
+- `suffix`: "A", "1/2", "-125", … A house number on a county's grid has what is written before the number too, ended by `|`: "N7168" is number 7168 with suffix `N|`, "N95W16500" 16500 with `N95W|`, "28W680" 680 with `28W|`, "1N050" 50 with `1N0|`, and "N7168A" 7168 with `N|A`. So `number` is the part that grows along the street. The same holds for `ALSE`. `postcode` (an index + 1 into `APCD`): the address's postcode, where it differs from its street's.
 - `unit`: "Apt 2", "Unit 101", …, in natural order ("Apt 2" before "Apt 10").
 - `count` is the number of suffixes in `ASUF` and of units in `AUNI`.
 
@@ -315,7 +316,7 @@ block = code:str*
 
 ## Routing
 
-The car routing sections (0.5, phase 3 step 3.3): a contraction hierarchy over the car graph, the road segments it stands for with their geometry, names and signs, a grid to find segments near a point, the node copies made by turn restrictions, and exit numbers. `omp-core::route` reads them; the builder writes them from its `graph` and `ch` stages. All but `RHDR` are in the [blocked layout](#streets) (`count:u32 nblocks:u32 (first:u32 offset:u32 length:u32)* block*`), and may be **spanning**: then the index is one record and each block another, and `offset` (from the section's start) points past any padding. North America's sizes are in the [size table](dev/size-table.md#phase-3-step-33-the-routing-sections).
+The car routing sections (phase 3 step 3.3): a contraction hierarchy over the car graph, the road segments it stands for with their geometry, names and signs, a grid to find segments near a point, the node copies made by turn restrictions, and exit numbers. `omp-core::route` reads them; the builder writes them from its `graph` and `ch` stages. All but `RHDR` are in the [blocked layout](#streets) (`count:u32 nblocks:u32 (first:u32 offset:u32 length:u32)* block*`), and may be **spanning**: then the index is one record and each block another, and `offset` (from the section's start) points past any padding. North America's sizes are in the [size table](dev/size-table.md#phase-3-step-33-the-routing-sections).
 
 **The graph.** Its nodes are intersections, way ends and the ends at blocking barriers (the **plain** nodes), and one **copy** of a node per approach that a turn restriction names, with only the edges out of the node that the approach allows (phase 3 decision 2). A **segment** is a stretch of one way between two plain nodes; each of its one or two directions is an edge of the graph, from a plain node or from one of its copies. Edge weights are driving times in tenths of a second, plus 3,600 s on an edge that enters a road a car may use only to start or end a route on (`access=destination` and the like) from an open one.
 
@@ -327,7 +328,7 @@ A zstd-compressed JSON object: `nodes`, `edges` (of the hierarchy), `segments`, 
 
 ### `RCHE`: the hierarchy (spanning)
 
-`count` is the number of nodes. Block *k* holds nodes *k* × `block_nodes` onwards (32, fewer in the last block), and its `first` is its first node. Blocks are zstd frames from 0.7 (level 19, a 64 KiB dictionary trained on them, no checksum or dictionary ID): about 700 bytes each uncompressed, they shrink by a third, and the reader decodes a block once into its cache. Before 0.7 they were stored raw, since decoding varints beats decompressing; Ohio's routes took 0.2–0.3 ms longer on a cache miss for it ([phase 5 step 5.12](dev/phase5-plan.md#512-perf-builder-and-pack-size)). The section starts with `nodes:u32  nblocks:u32  dict_offset:u32  dict_length:u32  offset:u32 × (nblocks + 1)` (before 0.7 without the dictionary fields), then the dictionary, then the blocks; each block runs to the next one's offset, and a frame's end is found in the frame, so the padding at a chunk boundary after it is ignored. The block below is what a frame holds.
+`count` is the number of nodes. Block *k* holds nodes *k* × `block_nodes` onwards (32, fewer in the last block), and its `first` is its first node. Blocks are zstd frames (level 19, a 64 KiB dictionary trained on them, no checksum or dictionary ID): about 700 bytes each uncompressed, they shrink by a third, and the reader decodes a block once into its cache. The section starts with `nodes:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  offset:u32 × (nblocks + 1)` (the hash as in the [other blocked sections](#addresses)), then the dictionary, then the blocks; each block runs to the next one's offset, and a frame's end is found in the frame, so the padding at a chunk boundary after it is ignored. The block below is what a frame holds.
 
 ```
 block = node*
@@ -430,10 +431,10 @@ area  = level:u8  parent:varint  flags:varint  name:str  abbr:str  population:va
 
 ### `SAPL`: admin polygons (contiguous)
 
-Polygons simplified to 50 m, in zstd blocks of consecutive areas (about 64 KiB uncompressed each), in the layout of the [street sections](#streets) (0.4; 0.3 had no `count`):
+Polygons simplified to 50 m, in zstd blocks of consecutive areas (about 64 KiB uncompressed each), in the layout of the [street sections](#streets):
 
 ```
-SAPL    = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  (first_area:u32  offset:u32  length:u32)*  dict  block*
+SAPL    = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first_area:u32  offset:u32  length:u32)*  dict  block*
 block   = polygon*                                        ; one per area, first_area onwards
 polygon = nrings:varint  (npts:varint  (dx:zvarint  dy:zvarint)*)*
 ```
@@ -449,7 +450,7 @@ One record per street (phase 2 step 2.2): connected named OSM ways whose `name` 
 Both sections are zstd blocks (level 19) of consecutive streets, about 32 KiB uncompressed each, with an index in front:
 
 ```
-section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  (first_street:u32  offset:u32  length:u32)*  dict  block*
+section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first_street:u32  offset:u32  length:u32)*  dict  block*
 ```
 
 `count` is the number of streets; `offset` is from the start of the section. To read street `s`, binary-search `first_street` and decompress that block. A street never spans two blocks.
@@ -485,7 +486,7 @@ street = nparts:varint  (npts:varint  (dx:zvarint  dy:zvarint)*)*
 For each **z14 cell** (`(x >> 18, y >> 18)` of world coordinates, about 1.9 km at 40° N) that holds part of a street or an unattached address, the streets with a segment in it and whether it has `ALSE` points, so "what's here" and snapping (phase 3) read only the streets near a point. Cells are in **Hilbert order** (`omp_core::tile::hilbert` at z14, as `TIDX`), in zstd blocks of about 16 KiB uncompressed, in the layout of the street sections:
 
 ```
-SGRD  = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  (first_key:u32  offset:u32  length:u32)*  dict  block*
+SGRD  = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first_key:u32  offset:u32  length:u32)*  dict  block*
 block = cell*
 cell  = key_delta:varint  (nstreets << 1 | loose):varint  [first:zvarint  street_delta:varint*]
 ```
@@ -501,14 +502,14 @@ Admin areas are not in the grid: their bounding boxes in `SADM` find the candida
 
 The search index (phase 2 step 2.3). Five sections: the entries (`SENT`), their blocks' first keys (`SKEY`), the towns shown with them (`STWN`), an `fst` from token to postings (`SFST`) and the postings (`SPST`). The app holds `SFST`, `STWN` and the block indexes in RAM and reads entries and postings with positioned reads (phase 2 decision 1). Sizes are in the [size table](dev/size-table.md#phase-2-step-23-search).
 
-**Tokens.** A name's tokens are `omp_core::normalize::search_tokens`: case and accents folded, abbreviations expanded ("St" → "street" or "saint" by position, "Mt" → "mount", "N" → "north"), French directions in English, ordinals as numbers ("21st" → "21"), route designators shortened ("State Route 161" → "sr 161"; "OH 161" → "sr 161 oh"; a county road's letter stays one, "CTH E" → "cr e"), possessives joined ("Tim's" → "tims") and French elisions split ("l'Église" → "l eglise"). Each entry is posted under the tokens of its name and of each alternative name. A numbered route among a street's names is posted under more (0.8, `omp_core::normalize::route_names`): `route`, whatever its designator, so "Route 1" finds it; and for a state's or province's own, `sr` and the state's code. The state is that of the entry's admin area: it makes "CO 12" Colorado's route 12 there and a county road elsewhere, and a province's "Highway 7" or bare "40" its own. `omp_core::search::entry_names` gives all of an entry's names as tokens, for the builder and the query alike. A postcode has one token, its display form folded without the space ("K7L 3N6" → `k7l3n6`). The query side uses the same functions.
+**Tokens.** A name's tokens are `omp_core::normalize::search_tokens`: case and accents folded, abbreviations expanded ("St" → "street" or "saint" by position, "Mt" → "mount", "N" → "north"), French directions in English, ordinals as numbers ("21st" → "21"), route designators shortened ("State Route 161" → "sr 161"; "OH 161" → "sr 161 oh"; a county road's letter stays one, "CTH E" → "cr e"), possessives joined ("Tim's" → "tims") and French elisions split ("l'Église" → "l eglise"). Each entry is posted under the tokens of its name and of each alternative name. A numbered route among a street's names is posted under more (`omp_core::normalize::route_names`): `route`, whatever its designator, so "Route 1" finds it; and for a state's or province's own, `sr` and the state's code. The state is that of the entry's admin area: it makes "CO 12" Colorado's route 12 there and a county road elsewhere, and a province's "Highway 7" or bare "40" its own. `omp_core::search::entry_names` gives all of an entry's names as tokens, for the builder and the query alike. A postcode has one token, its display form folded without the space ("K7L 3N6" → `k7l3n6`). The query side uses the same functions.
 
 ### `SENT`: entries (contiguous)
 
 zstd blocks (level 19) of consecutive entries, about 16 KiB uncompressed each, in the same layout as the [street sections](#streets):
 
 ```
-section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  (first_entry:u32  offset:u32  length:u32)*  dict  block*
+section = count:u32  nblocks:u32  dict_offset:u32  dict_length:u32  hash:u64  (first_entry:u32  offset:u32  length:u32)*  dict  block*
 block   = entry*
 entry   = (class << 3 | kind):varint  importance:u8  name:str  dx:zvarint  dy:zvarint
           admin:varint  town:varint  ref:varint  nalt:varint  alt:str*
@@ -537,7 +538,7 @@ entry   = (class << 3 | kind):varint  importance:u8  name:str  dx:zvarint  dy:zv
 
 ### `SKEY`: first keys (contiguous)
 
-From 0.8: a `u64` per `SENT` block, in order, that says where its first entry is in the order of the IDs: `(15 - (importance >> 4)) << 52 | morton >> 12`, with the Morton code (x bits even) of the stored point. The binary searches above then need no block; without this section the reader learns the keys by reading blocks. Optional.
+A `u64` per `SENT` block, in order, that says where its first entry is in the order of the IDs: `(15 - (importance >> 4)) << 52 | morton >> 12`, with the Morton code (x bits even) of the stored point. The binary searches above then need no block.
 
 ### `STWN`: towns (contiguous)
 
@@ -550,17 +551,17 @@ An [`fst`](https://docs.rs/fst) map (the crate's own byte format, version 3) fro
 ### `SPST`: postings (contiguous)
 
 ```
-list = n:varint  total:varint  bytes:varint  id_delta:varint*      ; n deltas in `bytes` bytes
+list = n:varint  bytes:varint  id_delta:varint*      ; n deltas in `bytes` bytes
 ```
 
 - The entry IDs holding the token, ascending (so by importance bucket), as deltas from the previous ID, the first from 0. `bytes` lets a reader read the list in one go, or stop after the first IDs.
-- `total` is the number of entries holding the token. It equals `n` from 0.8. Older packs left most entries out for **generic tokens** (`omp_core::normalize::is_generic`: "street", "road", "north", "de") in more than 100,000 entries, and listed only those with no other token. A reader must not take a list with fewer IDs than `total`, or one it read in part, to rule an entry out.
+- Every entry holding the token is listed. A reader must not take a list it read in part to rule an entry out.
 
 ## Time zones
 
 ### `TZON`: time zones (contiguous)
 
-Each zone's IANA name and polygon (0.6, phase 4 step 4.5), so the schedule shows each time in the zone where it happens. The polygons are [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder)'s (made from OSM boundaries, ODbL; `fetch --sources tz` pins a release, 2026e, the tz database version `jiff` bundles), without the ocean zones. The builder keeps a zone if its polygon meets the region (its `--clip-poly`, else its bounding box), simplifies each ring to 100 m and clips it to the bounding box. One zstd frame:
+Each zone's IANA name and polygon (phase 4 step 4.5), so the schedule shows each time in the zone where it happens. The polygons are [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder)'s (made from OSM boundaries, ODbL; `fetch --sources tz` pins a release, 2026e, the tz database version `jiff` bundles), without the ocean zones. The builder keeps a zone if its polygon meets the region (its `--clip-poly`, else its bounding box), simplifies each ring to 100 m and clips it to the bounding box. One zstd frame:
 
 ```
 TZON = count:varint  zone*

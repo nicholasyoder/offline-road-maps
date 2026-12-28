@@ -352,6 +352,7 @@ pub fn meta(
     Meta {
         region: region.to_owned(),
         bbox,
+        home: None,
         build_time,
         builder_version: env!("CARGO_PKG_VERSION").into(),
         format_version: format!("{}.{}", pack::MAJOR, pack::MINOR),

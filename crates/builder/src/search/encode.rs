@@ -96,8 +96,7 @@ fn blocks(entries: &[Entry], block: usize) -> (Blocks, u64, Vec<u64>) {
     (out, raw, by_kind)
 }
 
-/// `n:varint total:varint bytes:varint` then `bytes` of ID deltas (the first from 0). All of
-/// a token's entries are listed, so `total` is `n`.
+/// `n:varint bytes:varint` then `bytes` of ID deltas (the first from 0).
 fn postings_list(ids: &[u32], out: &mut Vec<u8>) {
     let mut deltas = Vec::with_capacity(ids.len() * 2);
     let mut prev = 0;
@@ -105,7 +104,6 @@ fn postings_list(ids: &[u32], out: &mut Vec<u8>) {
         put(&mut deltas, u64::from(id - prev));
         prev = id;
     }
-    put(out, ids.len() as u64);
     put(out, ids.len() as u64);
     put(out, deltas.len() as u64);
     out.extend_from_slice(&deltas);
@@ -230,9 +228,8 @@ pub fn decode_towns(stwn: &[u8]) -> io::Result<Vec<String>> {
     (0..r.count()?).map(|_| string(&mut r)).collect()
 }
 
-/// The postings of `token`: its stored entry IDs and the number of entries holding it
-/// (more than stored if it was left out of postings).
-pub fn lookup(sfst: &[u8], spst: &[u8], token: &str) -> io::Result<Option<(Vec<u32>, u64)>> {
+/// The postings of `token`: the IDs of the entries holding it.
+pub fn lookup(sfst: &[u8], spst: &[u8], token: &str) -> io::Result<Option<Vec<u32>>> {
     let map = fst::Map::new(sfst).map_err(|_| invalid("bad SFST"))?;
     let Some(offset) = map.get(token) else {
         return Ok(None);
@@ -242,7 +239,6 @@ pub fn lookup(sfst: &[u8], spst: &[u8], token: &str) -> io::Result<Option<(Vec<u
             .ok_or_else(|| invalid("postings past the end"))?,
     );
     let n = r.count()?;
-    let total = r.varint()?;
     let bytes = r.count()?;
     let mut d = Reader::new(r.bytes(bytes)?);
     let mut ids = Vec::with_capacity(n);
@@ -251,5 +247,5 @@ pub fn lookup(sfst: &[u8], spst: &[u8], token: &str) -> io::Result<Option<(Vec<u
         prev += d.varint()? as u32;
         ids.push(prev);
     }
-    Ok(Some((ids, total)))
+    Ok(Some(ids))
 }

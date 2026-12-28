@@ -888,7 +888,7 @@ fn write_pack(
     args: &BuildArgs,
     setup: &Setup,
     (store, mut entries): (TempFile, Vec<Entry>),
-    meta: Meta,
+    mut meta: Meta,
     sections: Vec<([u8; 4], Spill<u8>)>,
     route_sections: &routing::Sections,
     t: &mut Timer,
@@ -896,6 +896,7 @@ fn write_pack(
     let dicts = dict::train(store.file(), &entries)?;
     t.stage("dictionaries");
 
+    meta.home = home(&entries, &setup.wl);
     let mut w = Writer::create(&setup.staging.0, &setup.file_name, args.chunk_capacity)?;
     let mut written = vec![
         w.section(pack_meta::ID, &meta.encode()?)?,
@@ -1003,6 +1004,48 @@ fn write_pack(
         tidx: tidx.len,
         dictionaries: dicts.0.values().filter(|d| !d.is_empty()).count(),
     })
+}
+
+/// The rectangle (west, south, east, north) that holds all but the outermost 0.5% of the
+/// roads on each side, by the size of their tiles. A side where that cuts little off, a
+/// twentieth of the whole, stays where the roads end.
+fn home(entries: &[Entry], wl: &Whitelist) -> Option<[f64; 4]> {
+    let roads = wl.layer_index("roads")? as u8;
+    let n = 1usize << tiles::MAX_ZOOM;
+    let (mut cols, mut rows) = (vec![0u64; n], vec![0u64; n]);
+    for e in entries {
+        if e.z == tiles::MAX_ZOOM && e.layer == roads {
+            cols[e.x as usize] += u64::from(e.len);
+            rows[e.y as usize] += u64::from(e.len);
+        }
+    }
+    /// The first and last tile of `sums` to show, as a range.
+    fn span(sums: &[u64]) -> Option<(usize, usize)> {
+        let (lo, hi) = (
+            sums.iter().position(|&v| v > 0)?,
+            sums.iter().rposition(|&v| v > 0)?,
+        );
+        let cut = sums.iter().sum::<u64>() / 200;
+        let inner = |tiles: &mut dyn Iterator<Item = usize>| {
+            let mut sum = 0;
+            for i in tiles {
+                sum += sums[i];
+                if sum > cut {
+                    return Some(i);
+                }
+            }
+            None
+        };
+        let little = (hi + 1 - lo) / 20;
+        let a = inner(&mut (lo..=hi)).filter(|a| a - lo > little);
+        let b = inner(&mut (lo..=hi).rev()).filter(|b| hi - b > little);
+        Some((a.unwrap_or(lo), b.unwrap_or(hi) + 1))
+    }
+    let ((x0, x1), (y0, y1)) = (span(&cols)?, span(&rows)?);
+    let at =
+        |x: usize, y: usize| omp_core::geo::unit_to_lonlat([x, y].map(|v| v as f64 / n as f64));
+    let ([w, north], [e, s]) = (at(x0, y0), at(x1, y1));
+    Some([w, s, e, north])
 }
 
 /// Returns a [`FrameCompressor`] to its pool when a rayon split is done with it.
@@ -1192,6 +1235,36 @@ pub fn test_pack(dir: &Path, sections: &[([u8; 4], &[u8])]) -> std::sync::Arc<pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_leaves_out_far_corners_only() {
+        let wl = Whitelist::parse(omp_core::whitelist::DEFAULT).unwrap();
+        let roads = wl.layer_index("roads").unwrap() as u8;
+        let entry = |x, y, len| Entry {
+            z: tiles::MAX_ZOOM,
+            x,
+            y,
+            layer: roads,
+            offset: 0,
+            len,
+        };
+        assert_eq!(home(&[], &wl), None);
+        // Even roads over a square: all of it.
+        let mut v: Vec<Entry> = (0..100)
+            .flat_map(|x| (0..100).map(move |y| (x, y)))
+            .map(|(x, y)| entry(4000 + x, 6000 + y, 100))
+            .collect();
+        let whole = home(&v, &wl).unwrap();
+        let world = |b: [f64; 4]| {
+            let [x0, y0] = omp_core::geo::lonlat_to_unit(b[0], b[3]);
+            let [x1, y1] = omp_core::geo::lonlat_to_unit(b[2], b[1]);
+            [x0, y0, x1, y1].map(|v| (v * 16384.0).round() as i32)
+        };
+        assert_eq!(world(whole), [4000, 6000, 4100, 6100]);
+        // An island on the other side of 180° changes nothing.
+        v.push(entry(16000, 6050, 100));
+        assert_eq!(world(home(&v, &wl).unwrap()), [4000, 6000, 4100, 6100]);
+    }
 
     #[test]
     fn a_failed_build_keeps_the_old_pack() {

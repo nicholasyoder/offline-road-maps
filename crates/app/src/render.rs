@@ -8,7 +8,7 @@
 //! overlap and semi-transparent fills have no seams. A tile's land square hides the parent
 //! drawn under it.
 //!
-//! A pass whose layers are capped below a tile's zoom (format 0.3, layer `maxzoom`) is drawn
+//! A pass whose layers are capped below a tile's zoom (layer `maxzoom`) is drawn
 //! in that tile from its source, the stored tile at the cap zoom, with the source's transform
 //! and the tile's scissor.
 //!

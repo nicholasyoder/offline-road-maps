@@ -26,9 +26,9 @@ use serde::{Deserialize, Serialize};
 use zstd::zstd_safe::DDict;
 
 pub use crate::blocked::write_spanning;
-use crate::blocked::{Blocked, Cache, string};
+use crate::blocked::{Blocked, Cache, Head, string};
 use crate::geo::{self, P};
-use crate::pack::{DICT_MINOR, Pack};
+use crate::pack::Pack;
 use crate::tile::hilbert;
 use crate::varint::{Reader, invalid};
 use crate::zframe;
@@ -38,9 +38,6 @@ pub use matrix::Optimized;
 pub use order::{Ends, Matrix};
 pub use query::Seed;
 pub use trip::{FAR_SNAP_M, Leg, Piece, Snap, Stop, Trip};
-
-/// The first minor version with routing sections; older packs have no routing.
-pub const MIN_MINOR: u16 = 5;
 
 pub const RHDR: [u8; 4] = *b"RHDR";
 pub const RCHE: [u8; 4] = *b"RCHE";
@@ -324,8 +321,7 @@ pub struct Reads {
 struct BlockIndex {
     section: u64,
     at: Vec<u32>,
-    /// From 0.7 the blocks are zstd frames, with this dictionary if there is one.
-    compressed: bool,
+    /// What its blocks were compressed with, if any.
     dict: Option<DDict<'static>>,
 }
 
@@ -334,47 +330,28 @@ impl BlockIndex {
         let s = *pack
             .section(RCHE)
             .ok_or_else(|| invalid("no RCHE section"))?;
-        // From 0.7: `nodes nblocks dict_offset dict_length offset × (nblocks + 1)`; before, the
-        // first two and the offsets.
-        let compressed = pack.minor >= DICT_MINOR;
-        let fixed: u64 = if compressed { 16 } else { 8 };
-        if s.len < fixed + 4 {
+        let head = Head::read(pack, &s, |n| 4 * (n + 1))?;
+        let n = head.blocks;
+        if head.count != nodes || n != nodes.div_ceil(block_nodes.max(1)) as usize {
             return Err(invalid("RHDR does not match RCHE"));
         }
-        let head = pack.read(s.offset, fixed as usize)?;
-        let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        let (count, n) = (u32_at(&head, 0), u32_at(&head, 4) as usize);
-        if count != nodes || n != nodes.div_ceil(block_nodes.max(1)) as usize {
-            return Err(invalid("RHDR does not match RCHE"));
-        }
-        let raw = pack.read(s.offset + fixed, 4 * (n + 1))?;
-        let at: Vec<u32> = (0..=n).map(|k| u32_at(&raw, 4 * k)).collect();
-        let head_len = fixed + 4 * (n as u64 + 1);
-        if u64::from(at[0]) < head_len
+        let at: Vec<u32> = head
+            .index
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        if u64::from(at[0]) < head.end
             || at.windows(2).any(|w| w[1] < w[0])
             || u64::from(at[n]) > s.len
         {
             return Err(invalid("bad RCHE block index"));
         }
-        let mut dict = None;
-        if compressed {
-            let (o, len) = (u64::from(u32_at(&head, 8)), u64::from(u32_at(&head, 12)));
-            if len > 0 {
-                if o < head_len || o + len > u64::from(at[0]) {
-                    return Err(invalid("RCHE dictionary is out of bounds"));
-                }
-                let bytes = pack.read(s.offset + o, len as usize)?;
-                dict = Some(
-                    DDict::try_create(&bytes)
-                        .ok_or_else(|| invalid("RCHE has a bad zstd dictionary"))?,
-                );
-            }
-        }
         Ok(BlockIndex {
             section: s.offset,
             at,
-            compressed,
-            dict,
+            dict: head.dict,
         })
     }
 
@@ -419,9 +396,9 @@ fn need(b: Option<Blocked>, id: [u8; 4]) -> io::Result<Blocked> {
 }
 
 impl Routing {
-    /// Opens the routing sections, or `None` if the pack has none (built before 0.5).
+    /// Opens the routing sections, or `None` if the pack has none.
     pub fn open(pack: Arc<Pack>) -> io::Result<Option<Self>> {
-        let Some(&hdr) = pack.section(RHDR).filter(|_| pack.minor >= MIN_MINOR) else {
+        let Some(&hdr) = pack.section(RHDR) else {
             return Ok(None);
         };
         let header = Header::decode(&pack.read_section(&hdr)?)?;
@@ -509,13 +486,8 @@ impl Routing {
             let frame = self.pack.read(at, len as usize)?;
             let first = b as u32 * bn;
             let n = bn.min(self.header.nodes - first);
-            let blk = match self.rche.compressed {
-                true => {
-                    let raw = zframe::decompress_block(&frame, self.rche.dict.as_ref())?;
-                    decode_nodes(&raw, first, n, self.header.nodes)?
-                }
-                false => decode_nodes(&frame, first, n, self.header.nodes)?,
-            };
+            let raw = zframe::decompress_block(&frame, self.rche.dict.as_ref())?;
+            let blk = decode_nodes(&raw, first, n, self.header.nodes)?;
             let bytes = blk.nodes.capacity() * 16 + blk.edges.capacity() * 16;
             Ok((blk, bytes, frame.len() as u64))
         })?;

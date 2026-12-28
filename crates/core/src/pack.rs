@@ -10,16 +10,9 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use crate::varint::invalid;
 
 pub const MAGIC: [u8; 8] = *b"\x89OMP\r\n\x1a\n";
-pub const MAJOR: u16 = 0;
-pub const MINOR: u16 = 8;
-/// The first minor version whose blocked sections have a dictionary field in their header
-/// and whose `RCHE` blocks are compressed.
-pub const DICT_MINOR: u16 = 7;
-/// The oldest minor version the reader opens: 0.4 only added sections (`SGRD`) and
-/// changed provisional ones that the 0.3 reader did not read; 0.5 added the routing
-/// sections, 0.6 the time zones (`TZON`), and 0.7 compressed `RCHE` blocks and zstd
-/// dictionaries in the blocked sections. 0.8 gave house number suffixes a new form.
-pub const MIN_MINOR: u16 = 3;
+/// The reader opens packs of this major version only, of any minor version.
+pub const MAJOR: u16 = 1;
+pub const MINOR: u16 = 0;
 /// Chunk pages and section alignment.
 pub const PAGE: u64 = 4096;
 /// Payload bytes per chunk file, so a file stays under FAT32's 4 GiB − 1 byte.
@@ -385,6 +378,14 @@ impl Writer {
     }
 }
 
+/// A damaged section, as [`Pack::verify`] finds it.
+#[derive(Debug)]
+pub struct Damage {
+    pub id: [u8; 4],
+    /// Why it could not be read; `None` when it was and its checksum does not match.
+    pub error: Option<io::Error>,
+}
+
 /// An open pack.
 pub struct Pack {
     pub info: Info,
@@ -415,11 +416,15 @@ impl Pack {
         let u64_at = |i: usize| u64::from_le_bytes(page[i..i + 8].try_into().unwrap());
         let i32_at = |i: usize| i32::from_le_bytes(page[i..i + 4].try_into().unwrap());
         let (major, minor) = (u16_at(8), u16_at(10));
-        // Before 1.0, minor versions may break the format too.
-        if major != MAJOR || (MAJOR == 0 && !(MIN_MINOR..=MINOR).contains(&minor)) {
-            return Err(invalid(format!(
-                "pack format {major}.{minor}, this reader supports {MAJOR}.{MINOR}"
-            )));
+        if major != MAJOR {
+            let than = if major < MAJOR { "older" } else { "newer" };
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "map format {major}.{minor} is {than} than this version reads \
+                     ({MAJOR}.{MINOR})"
+                ),
+            ));
         }
         let len = u32_at(12) as usize;
         if !(106..=PAGE as usize).contains(&len) || xxh3_64(&page[..len - 8]) != u64_at(len - 8) {
@@ -549,13 +554,13 @@ impl Pack {
         self.read(s.offset, s.len as usize)
     }
 
-    /// Hashes every section; returns the IDs whose checksum does not match.
-    pub fn verify(&self) -> io::Result<Vec<[u8; 4]>> {
+    /// Hashes every section; returns those that are damaged.
+    pub fn verify(&self) -> io::Result<Vec<Damage>> {
         self.verify_with(|_, _| {})
     }
 
     /// [`Pack::verify`], calling `progress(bytes hashed, total)` every 8 MiB.
-    pub fn verify_with(&self, mut progress: impl FnMut(u64, u64)) -> io::Result<Vec<[u8; 4]>> {
+    pub fn verify_with(&self, mut progress: impl FnMut(u64, u64)) -> io::Result<Vec<Damage>> {
         self.verify_until(|done, total| {
             progress(done, total);
             true
@@ -563,30 +568,46 @@ impl Pack {
     }
 
     /// [`Pack::verify_with`], stopped with [`io::ErrorKind::Interrupted`] when `progress`
-    /// returns `false` (the app's "Verify pack", which can be cancelled).
+    /// returns `false` (the app's "Verify map", which can be cancelled). A section that
+    /// cannot be read is damaged and the check goes on with the next; only when none can
+    /// (the stick was pulled out) is that an error.
     pub fn verify_until(
         &self,
         mut progress: impl FnMut(u64, u64) -> bool,
-    ) -> io::Result<Vec<[u8; 4]>> {
+    ) -> io::Result<Vec<Damage>> {
         const STEP: u64 = 8 << 20;
         let total: u64 = self.sections.iter().map(|s| s.len).sum();
         let mut done = 0;
-        let mut bad = Vec::new();
+        let mut bad: Vec<Damage> = Vec::new();
         for s in &self.sections {
             let mut h = Xxh3::new();
             let (mut v, end) = (s.offset, s.offset + s.len);
+            let mut error = None;
             while v < end {
-                let n = (end - v).min(STEP).min(self.capacity - v % self.capacity);
-                h.update(&self.read(v, n as usize)?);
+                let mut n = (end - v).min(STEP).min(self.capacity - v % self.capacity);
+                match self.read(v, n as usize) {
+                    Ok(b) => h.update(&b),
+                    // The rest of it may take a failing stick minutes and changes nothing.
+                    Err(e) => {
+                        error = Some(e);
+                        n = end - v;
+                    }
+                }
                 v += n;
                 done += n;
                 if !progress(done, total) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
             }
-            if h.digest() != s.checksum {
-                bad.push(s.id);
+            if error.is_some() || h.digest() != s.checksum {
+                bad.push(Damage { id: s.id, error });
             }
+        }
+        if bad.len() == self.sections.len()
+            && bad.iter().all(|d| d.error.is_some())
+            && let Some(e) = bad.pop().and_then(|d| d.error)
+        {
+            return Err(e);
         }
         Ok(bad)
     }
@@ -681,15 +702,44 @@ mod tests {
             .unwrap();
         write_at(&f, &[0xff], PAGE + 10).unwrap();
         let p = Pack::open(&paths[0]).unwrap();
-        assert_eq!(p.verify().unwrap(), vec![*b"META"]);
+        let bad = p.verify().unwrap();
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].id == *b"META" && bad[0].error.is_none());
 
         // A damaged header is refused on open.
         write_at(&f, b"X", 100).unwrap();
         assert!(Pack::open(&paths[0]).is_err());
     }
 
+    /// A chunk cut short under the open pack stands for a stick with bad spots.
     #[test]
-    fn opens_older_minor_versions() {
+    fn verify_goes_on_after_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Writer::create(dir.path(), "t", 4 * PAGE).unwrap();
+        w.section(*b"AAAA", &[1; 100]).unwrap();
+        w.section(*b"BBBB", &[2; 100]).unwrap();
+        w.section(*b"CCCC", &[3; 3 * PAGE as usize]).unwrap();
+        w.section(*b"DDDD", &[4; 100]).unwrap();
+        let paths = w.finish(&info()).unwrap();
+        let p = Pack::open(&paths[0]).unwrap();
+        let open = |i: usize| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&paths[i])
+                .unwrap()
+        };
+        write_at(&open(0), &[0xff], PAGE + 10).unwrap();
+        open(1).set_len(PAGE + 10).unwrap();
+        let bad = p.verify().unwrap();
+        let got: Vec<_> = bad.iter().map(|d| (d.id, d.error.is_some())).collect();
+        assert_eq!(got, [(*b"AAAA", false), (*b"CCCC", true), (*b"DDDD", true)]);
+        // Nothing can be read any more: that is the error.
+        open(0).set_len(0).unwrap();
+        assert!(p.verify().is_err());
+    }
+
+    #[test]
+    fn opens_its_own_major_version_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Writer::create(dir.path(), "t", 2 * PAGE).unwrap();
         w.section(*b"META", &[1; 100]).unwrap();
@@ -699,21 +749,23 @@ mod tests {
             .write(true)
             .open(&paths[0])
             .unwrap();
-        let set_minor = |minor: u16| {
+        let set_version = |major: u16, minor: u16| {
             let mut page = vec![0; PAGE as usize];
             read_at(&f, &mut page, 0).unwrap();
+            page[8..10].copy_from_slice(&major.to_le_bytes());
             page[10..12].copy_from_slice(&minor.to_le_bytes());
             let len = u32::from_le_bytes(page[12..16].try_into().unwrap()) as usize;
             let h = xxh3_64(&page[..len - 8]);
             page[len - 8..len].copy_from_slice(&h.to_le_bytes());
             write_at(&f, &page, 0).unwrap();
         };
-        set_minor(MIN_MINOR);
-        assert_eq!(Pack::open(&paths[0]).unwrap().minor, MIN_MINOR);
-        set_minor(MIN_MINOR - 1);
-        assert!(Pack::open(&paths[0]).is_err());
-        set_minor(MINOR + 1);
-        assert!(Pack::open(&paths[0]).is_err());
+        set_version(MAJOR, MINOR + 1);
+        assert_eq!(Pack::open(&paths[0]).unwrap().minor, MINOR + 1);
+        for major in [MAJOR - 1, MAJOR + 1] {
+            set_version(major, 8);
+            let e = Pack::open(&paths[0]).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

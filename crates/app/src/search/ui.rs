@@ -184,7 +184,7 @@ impl SearchUi {
                 mib(s.bytes_read),
                 self.session.dropped
             ),
-            Status::Missing(_) => "search: none in this map".into(),
+            Status::Missing => "search: none in this map".into(),
             Status::Failed(e) => format!("search: failed: {e}"),
         }];
         if let Some((text, t)) = &self.session.last {
@@ -352,7 +352,7 @@ impl SearchUi {
                 });
             }
             let hint = match &status {
-                Status::Missing(_) | Status::Failed(_) => "No search in this map".to_owned(),
+                Status::Missing | Status::Failed(_) => "No search in this map".to_owned(),
                 _ => format!("Search  ({})", keys::keys_text(Command::Search)),
             };
             let filter = EventFilter {
@@ -386,8 +386,8 @@ impl SearchUi {
                 self.session.results = None;
             }
             match &status {
-                Status::Missing(why) => {
-                    resp.on_disabled_hover_text(why.as_str());
+                Status::Missing => {
+                    resp.on_disabled_hover_text(crate::search::NO_SEARCH);
                 }
                 Status::Failed(e) => {
                     resp.on_disabled_hover_text(format!(

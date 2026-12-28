@@ -73,7 +73,7 @@ pub fn run(first: &Path, want: usize) -> Result<()> {
     let pack = Arc::new(Pack::open(first).with_context(|| format!("open {}", first.display()))?);
     let t = Instant::now();
     let Some(s) = Search::open(pack.clone())? else {
-        bail!("the pack has no search sections (format 0.{})", pack.minor);
+        bail!("the pack has no search sections");
     };
     println!(
         "\nreaders  opened in {:.1} ms, holding {:.2} MiB",
@@ -205,14 +205,11 @@ pub fn run(first: &Path, want: usize) -> Result<()> {
             let p = t_post
                 .time(|| s.index.postings(&tok))?
                 .with_context(|| format!("entry {id}: token {tok:?} not indexed"))?;
-            // Generic tokens list only some of their entries.
-            if p.stored == p.total {
-                ensure!(
-                    p.ids.binary_search(&id).is_ok(),
-                    "entry {id} not posted to {tok:?}"
-                );
-                checked_postings += 1;
-            }
+            ensure!(
+                p.ids.binary_search(&id).is_ok(),
+                "entry {id} not posted to {tok:?}"
+            );
+            checked_postings += 1;
         }
     }
     f_entry.line("entry, first");

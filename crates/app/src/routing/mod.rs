@@ -1480,7 +1480,7 @@ impl RouteUi {
                     self.dropped
                 )
             }
-            Status::Missing(_) | Status::Failed(_) => {
+            Status::Missing | Status::Failed(_) => {
                 format!("routing: {}", self.status().why_not().unwrap_or_default())
             }
         }];

@@ -118,9 +118,6 @@ pub(super) struct List {
 /// Postings as cached.
 pub(super) struct Read {
     list: List,
-    /// Reading more of it gives no more: it is whole, or the rest was left out of the pack (a
-    /// generic token in very many entries, before 0.8).
-    end: bool,
 }
 
 impl Read {
@@ -231,7 +228,7 @@ impl Run<'_> {
         // Postings are read most important first, so a shorter read is the start of a
         // longer one.
         if let Some(r) = self.postings.get(token)
-            && (r.end || r.list.ids.len() >= limit)
+            && (r.list.whole || r.list.ids.len() >= limit)
         {
             let list = if r.list.ids.len() <= limit {
                 r.list.clone()
@@ -249,10 +246,7 @@ impl Run<'_> {
             ids: Rc::new(p.ids),
             whole: n == p.total,
         };
-        let r = Read {
-            end: n == p.stored,
-            list: list.clone(),
-        };
+        let r = Read { list: list.clone() };
         self.postings.insert(token.to_owned(), r);
         Ok(Some(list))
     }

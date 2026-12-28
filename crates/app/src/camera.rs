@@ -29,6 +29,8 @@ pub struct Camera {
     pub size: Vec2,
     /// World rectangle `[x0, y0, x1, y1]` the centre is kept near.
     pub bounds: [f64; 4],
+    /// What the map opens on, inside the bounds: all of them, unless [`Self::with_home`].
+    home: [f64; 4],
 }
 
 impl Camera {
@@ -43,9 +45,17 @@ impl Camera {
             zoom: 2.0,
             size: [800.0, 600.0],
             bounds,
+            home: bounds,
         };
-        c.fit_bounds();
+        c.fit_home();
         c
+    }
+
+    /// The same camera, showing `home` when it has no other view.
+    pub fn with_home(mut self, home: [f64; 4]) -> Self {
+        self.home = home;
+        self.fit_home();
+        self
     }
 
     /// Points per world unit.
@@ -104,9 +114,9 @@ impl Camera {
         geo::unit_to_lonlat(self.center)
     }
 
-    /// Centres the bounds and zooms so they fill the viewport.
-    pub fn fit_bounds(&mut self) {
-        let [x0, y0, x1, y1] = self.bounds;
+    /// Centres the home rectangle and zooms so it fills the viewport.
+    pub fn fit_home(&mut self) {
+        let [x0, y0, x1, y1] = self.home;
         self.center = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
         let fit = |extent: f64, px: f64| (px / (extent.max(1e-9) * TILE_PX)).log2();
         self.zoom = fit(x1 - x0, self.size[0])
@@ -312,9 +322,16 @@ mod tests {
     fn fit_shows_bounds() {
         let mut c = Camera::new([0.1, 0.2, 0.3, 0.3]);
         c.size = [1024.0, 512.0];
-        c.fit_bounds();
+        c.fit_home();
         let [x0, y0, x1, y1] = c.visible();
         assert!(x0 <= 0.1 + 1e-9 && x1 >= 0.3 - 1e-9 && y0 <= 0.2 + 1e-9 && y1 >= 0.3 - 1e-9);
+        // A home of its own is shown instead, and the rest can still be reached.
+        let mut c = c.with_home([0.2, 0.2, 0.22, 0.21]);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(c.center[0], 0.21) && near(c.center[1], 0.205));
+        c.center = [0.11, 0.29];
+        c.clamp();
+        assert_eq!(c.center, [0.11, 0.29]);
     }
 
     #[test]

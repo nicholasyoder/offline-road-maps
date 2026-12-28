@@ -465,10 +465,9 @@ mod tests {
             .unwrap()
             .compress(&block)
             .unwrap();
-        let mut rche = Vec::new();
-        for v in [3, 1, 0, 0, 24, 24 + block.len() as u32] {
-            rche.extend_from_slice(&v.to_le_bytes());
-        }
+        let at = crate::blocked::FIXED as u32 + 8;
+        let index = [at, at + block.len() as u32].map(u32::to_le_bytes).concat();
+        let mut rche = crate::blocked::head(3, 1, at, &[], &index);
         rche.extend_from_slice(&block);
         let header = Header {
             nodes: 3,
@@ -480,7 +479,8 @@ mod tests {
         w.section(RHDR, &header.encode().unwrap()).unwrap();
         w.section(RCHE, &rche).unwrap();
         for id in [RGEO, RNAM, RGRD, RCPY, RJCT] {
-            w.section(id, &[0; 16]).unwrap();
+            let empty = crate::blocked::section(0, &[], &[]).unwrap();
+            w.section(id, &empty).unwrap();
         }
         let info = Info {
             pack_id: [1; 16],

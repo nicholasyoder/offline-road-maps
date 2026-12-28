@@ -101,8 +101,8 @@ fn sections_round_trip() {
         }
         assert_eq!(decode_towns(&s.stwn).unwrap(), ix.towns);
         for (token, ids) in &ix.postings {
-            let (got, t) = lookup(&s.sfst, &s.spst, token).unwrap().unwrap();
-            assert_eq!((&got, t), (ids, ids.len() as u64), "{token}");
+            let got = lookup(&s.sfst, &s.spst, token).unwrap().unwrap();
+            assert_eq!(&got, ids, "{token}");
         }
         assert_eq!(lookup(&s.sfst, &s.spst, "nowhere").unwrap(), None);
 
@@ -147,13 +147,13 @@ fn tokens_list_all_their_entries() {
     let ix = sample();
     let (s, _) = sections(&ix, 64).unwrap();
     let names = |token: &str| -> (Vec<String>, u64) {
-        let (ids, total) = lookup(&s.sfst, &s.spst, token).unwrap().unwrap();
+        let ids = lookup(&s.sfst, &s.spst, token).unwrap().unwrap();
         let mut n: Vec<String> = ids
             .iter()
             .map(|&i| ix.entries[i as usize].name.clone())
             .collect();
         n.sort();
-        (n, total)
+        (n, ids.len() as u64)
     };
     // The most common words too: they tell "Main Street" from the other Mains.
     assert_eq!(names("street").1, 5);

@@ -172,7 +172,7 @@ pub struct Plan {
     pub draws: Vec<(TileId, Cover)>,
     /// For drawn tiles above a cap zoom: `(tile, cap, source)`, where `source` is the stored
     /// tile at or above the cap zoom whose capped layers are drawn in `tile`'s square, once
-    /// it is loaded (format 0.3, layer `maxzoom`).
+    /// it is loaded (layer `maxzoom`).
     pub capped: Vec<(TileId, u8, TileId)>,
     /// Where each visible tile's labels come from: `(tile, square, cap)` draws the labels of
     /// loaded `tile` whose anchor is in `square`'s square, so an ancestor standing in for some

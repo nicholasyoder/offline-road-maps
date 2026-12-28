@@ -4,8 +4,8 @@
 //! Two kinds of damage: bytes flipped where the section lies in the file, as a bad stick
 //! does; and bytes flipped inside a decompressed block that is compressed again and put
 //! back, so the decoders see damage that zstd itself might have stopped (a builder bug, or
-//! damage that still decompresses: the blocks' frames have no checksum since format 0.7). Unoptimized, so a sum that overflows panics here,
-//! where release builds would wrap.
+//! damage that still decompresses: the blocks' frames have no checksum). Unoptimized, so a sum that
+//! overflows panics here, where release builds would wrap.
 //!
 //! `OMP_TEST_PACK=<first chunk> cargo test -p omp-core -- --ignored --nocapture damaged`,
 //! with a pack built with addresses (`--addresses US-DE` for Delaware: 16 MiB, about 15
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::xxh3_64;
 use zstd::zstd_safe::{DCtx, DDict};
 
+use crate::blocked::{self, FIXED};
 use crate::geo::P;
 use crate::pack::{self, PAGE, Pack};
 use crate::route::{AVOID, AltParams, Ends, Routing, Stop};
@@ -437,10 +438,12 @@ fn unseal(id: [u8; 4], b: &[u8]) -> Option<Sealed> {
     if let Ok(raw) = zframe::decompress(&mut DCtx::create(), b, None) {
         return Some(Sealed::Frame(raw));
     }
-    if matches!(&id, b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST") {
+    if matches!(
+        &id,
+        b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY"
+    ) {
         return None;
     }
-    // The header of format 0.7: `count nblocks dict_offset dict_length`.
     let (count, n) = (u32_at(0)?, u32_at(4)? as usize);
     let (d, dlen) = (u32_at(8)? as usize, u32_at(12)? as usize);
     let dict = match dlen {
@@ -450,21 +453,24 @@ fn unseal(id: [u8; 4], b: &[u8]) -> Option<Sealed> {
     if id == crate::route::RCHE {
         let blocks = (0..n)
             .map(|k| {
-                let (at, end) = (u32_at(16 + 4 * k)? as usize, u32_at(20 + 4 * k)? as usize);
+                let (at, end) = (
+                    u32_at(FIXED + 4 * k)? as usize,
+                    u32_at(FIXED + 4 + 4 * k)? as usize,
+                );
                 zframe::decompress_block(b.get(at..end)?, dict.as_ref()).ok()
             })
             .collect::<Option<_>>()?;
         return Some(Sealed::Nodes(count, blocks));
     }
-    if n == 0 || 16 + 12 * n > b.len() {
+    if n == 0 || FIXED + 12 * n > b.len() {
         return None;
     }
     let mut blocks = Vec::with_capacity(n);
     for i in 0..n {
         let (first, at, len) = (
-            u32_at(16 + 12 * i)?,
-            u32_at(20 + 12 * i)? as usize,
-            u32_at(24 + 12 * i)? as usize,
+            u32_at(FIXED + 12 * i)?,
+            u32_at(FIXED + 4 + 12 * i)? as usize,
+            u32_at(FIXED + 8 + 12 * i)? as usize,
         );
         let frame = b.get(at..at + len)?;
         blocks.push((first, zframe::decompress_block(frame, dict.as_ref()).ok()?));
@@ -477,36 +483,19 @@ fn seal(s: &Sealed) -> Vec<u8> {
     match s {
         Sealed::Frame(raw) => compress(raw),
         Sealed::Blocks(count, blocks) => {
-            let frames: Vec<Vec<u8>> = blocks.iter().map(|(_, b)| compress(b)).collect();
-            let mut out = Vec::new();
-            out.extend_from_slice(&count.to_le_bytes());
-            out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
-            let mut at = 16 + 12 * blocks.len();
-            for v in [at as u32, 0] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for ((first, _), f) in blocks.iter().zip(&frames) {
-                for v in [*first, at as u32, f.len() as u32] {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                at += f.len();
-            }
-            for f in &frames {
-                out.extend_from_slice(f);
-            }
-            out
+            let frames: Vec<_> = blocks.iter().map(|(f, b)| (*f, compress(b))).collect();
+            blocked::section(*count, &[], &frames).unwrap()
         }
         Sealed::Nodes(count, blocks) => {
             let frames: Vec<Vec<u8>> = blocks.iter().map(|b| compress(b)).collect();
-            let mut at = 16 + 4 * (blocks.len() as u32 + 1);
-            let mut out = Vec::new();
-            for v in [*count, blocks.len() as u32, at, 0, at] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            let dict_at = FIXED as u32 + 4 * (blocks.len() as u32 + 1);
+            let mut at = dict_at;
+            let mut index = at.to_le_bytes().to_vec();
             for f in &frames {
                 at += f.len() as u32;
-                out.extend_from_slice(&at.to_le_bytes());
+                index.extend_from_slice(&at.to_le_bytes());
             }
+            let mut out = blocked::head(*count, blocks.len() as u32, dict_at, &[], &index);
             out.extend(frames.iter().flatten());
             out
         }
@@ -621,7 +610,10 @@ fn damaged_sections_are_errors_not_panics() {
         let original = subject.section(s).to_vec();
         let sealed = unseal(s.id, &original);
         // So that a new layout cannot drop out of the test unnoticed.
-        let raw = matches!(&s.id, b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST");
+        let raw = matches!(
+            &s.id,
+            b"TIDX" | b"TDIC" | b"TDAT" | b"SFST" | b"SPST" | b"SKEY"
+        );
         assert_eq!(sealed.is_none(), raw, "{name} could not be decompressed");
         let t = Instant::now();
         for i in 0..trials {

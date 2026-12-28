@@ -17,9 +17,9 @@ pub enum Outcome {
         sections: usize,
         bytes: u64,
     },
-    /// These sections' checksums do not match.
+    /// These sections cannot be read, or their checksums do not match.
     Damaged(Vec<String>),
-    /// A read failed.
+    /// Nothing could be read.
     Failed(String),
     Cancelled,
 }
@@ -101,7 +101,7 @@ impl Verify {
                     },
                     Ok(bad) => Outcome::Damaged(
                         bad.iter()
-                            .map(|id| String::from_utf8_lossy(id).into_owned())
+                            .map(|d| String::from_utf8_lossy(&d.id).into_owned())
                             .collect(),
                     ),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Outcome::Cancelled,

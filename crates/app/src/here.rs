@@ -212,8 +212,8 @@ impl HereUi {
                 ui.close();
             }
             match &status {
-                Status::Missing(why) => {
-                    r.on_disabled_hover_text(why.as_str());
+                Status::Missing => {
+                    r.on_disabled_hover_text(crate::search::NO_SEARCH);
                 }
                 Status::Failed(e) => {
                     r.on_disabled_hover_text(format!(

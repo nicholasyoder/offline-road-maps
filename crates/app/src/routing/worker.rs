@@ -39,11 +39,11 @@ pub enum Status {
     Ready {
         reader: Arc<route::Routing>,
         open: Duration,
-        /// The pack's time zones (format 0.6), for the schedule (phase 4 step 4.5).
+        /// The pack's time zones, for the schedule (phase 4 step 4.5).
         zones: Option<Arc<Zones>>,
     },
-    /// No routing sections; the pack's minor version.
-    Missing(u16),
+    /// No routing sections.
+    Missing,
     Failed(String),
 }
 
@@ -56,11 +56,7 @@ impl Status {
     /// Why routing cannot be used, for a disabled menu item's tip.
     pub fn why_not(&self) -> Option<String> {
         match self {
-            Status::Missing(minor) if *minor < route::MIN_MINOR => Some(format!(
-                "This map was built before routing was added (format 0.{minor}). Build it \
-                 again with a newer omp-builder to plan routes."
-            )),
-            Status::Missing(_) => Some("This map was built without routing.".into()),
+            Status::Missing => Some("This map was built without routing.".into()),
             Status::Failed(e) => Some(format!(
                 "Routes are not available: the map may be damaged. Choose Verify map in the \u{2630} menu to check it. ({e})"
             )),
@@ -373,16 +369,15 @@ fn work(
 ) {
     let t0 = Instant::now();
     let opened = Pack::open(&first_chunk).map(Arc::new).and_then(|p| {
-        let minor = p.minor;
         let streets = Streets::open(p.clone())?;
         let grid = Grid::open(p.clone())?;
         let zones = Zones::open(&p)?;
-        route::Routing::open(p).map(|r| (r, streets.zip(grid), zones, minor))
+        route::Routing::open(p).map(|r| (r, streets.zip(grid), zones))
     });
     let (reader, streets, zones) = match opened {
-        Ok((Some(r), streets, zones, _)) => (Arc::new(r), streets, zones.map(Arc::new)),
-        Ok((None, _, _, minor)) => {
-            shared.slot.lock().unwrap().status = Status::Missing(minor);
+        Ok((Some(r), streets, zones)) => (Arc::new(r), streets, zones.map(Arc::new)),
+        Ok((None, ..)) => {
+            shared.slot.lock().unwrap().status = Status::Missing;
             wake();
             return;
         }

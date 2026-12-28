@@ -132,7 +132,9 @@ Test on Ohio, Delaware and Quebec; no North America build yet, except to measure
 
 ### Phase 9: Format 1.0, smaller packs, the rebuild
 
-- [ ] **9.1 Format 1.0** (S; review 3, 22). Read only the current format and delete the code for older ones. Add a "home" rectangle to `META`, so North America no longer opens on the whole world. A hash over each section's block index (*format 5*). *Verify map* goes on after a read error and lists every damaged part (*format 7*). All further format changes in 8 and 9 go into 1.0.
+Results: [phase9-plan.md](dev/phase9-plan.md).
+
+- [x] **9.1 Format 1.0** (S; review 3, 22). Read only the current format and delete the code for older ones. Add a "home" rectangle to `META`, so North America no longer opens on the whole world. A hash over each section's block index (*format 5*). *Verify map* goes on after a read error and lists every damaged part (*format 7*). All further format changes in 8 and 9 go into 1.0. **Done 2026-12-28**.
 - [ ] **9.2 Fewer zoom levels** (M; review 14–16). Waterways to z13; water and land cover to z12 with z13's detail; no unused names. About −1,700 MiB. *Measure z12 speed and memory on the old laptops before keeping the second one.*
 - [ ] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless.
 - [ ] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless.

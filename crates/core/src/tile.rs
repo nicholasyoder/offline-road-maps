@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;
 
+use xxhash_rust::xxh3::xxh3_64;
+
 use crate::varint::{self, Reader, invalid, zigzag};
 
 /// Tile-local grid: 4096 units per tile edge.
@@ -404,10 +406,10 @@ impl Dictionaries {
 
 // --- TIDX ---
 
-const ZOOM_DIR_LEN: usize = 8;
+const ZOOM_DIR_LEN: usize = 16;
 const DIR_ENTRY_LEN: usize = 24;
-/// Bytes of the per-zoom header at the start of `TIDX`.
-pub const TIDX_HEADER_LEN: usize = ZOOMS * ZOOM_DIR_LEN;
+/// Bytes of the per-zoom header at the start of `TIDX`, and its hash.
+pub const TIDX_HEADER_LEN: usize = ZOOMS * ZOOM_DIR_LEN + 8;
 
 /// One block in a zoom's directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,6 +446,8 @@ pub struct ZoomDir {
     pub blocks: u32,
     /// From the start of `TIDX`; the zoom's blocks follow its directory.
     pub dir_offset: u32,
+    /// XXH3-64 of the directory.
+    pub hash: u64,
 }
 
 impl ZoomDir {
@@ -456,16 +460,25 @@ pub fn decode_tidx_header(b: &[u8]) -> io::Result<[ZoomDir; ZOOMS]> {
     if b.len() < TIDX_HEADER_LEN {
         return Err(invalid("truncated TIDX header"));
     }
+    let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    if xxh3_64(&b[..TIDX_HEADER_LEN - 8]) != u64_at(TIDX_HEADER_LEN - 8) {
+        return Err(invalid("the TIDX header is damaged"));
+    }
     let mut z = [ZoomDir::default(); ZOOMS];
     for (i, d) in z.iter_mut().enumerate() {
         let at = i * ZOOM_DIR_LEN;
         d.blocks = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         d.dir_offset = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+        d.hash = u64_at(at + 8);
     }
     Ok(z)
 }
 
-pub fn decode_directory(b: &[u8]) -> io::Result<Vec<DirEntry>> {
+/// The directory `d` describes, from its bytes `b`.
+pub fn decode_directory(b: &[u8], d: &ZoomDir) -> io::Result<Vec<DirEntry>> {
+    if xxh3_64(b) != d.hash {
+        return Err(invalid("a TIDX directory is damaged"));
+    }
     if !b.len().is_multiple_of(DIR_ENTRY_LEN) {
         return Err(invalid("TIDX directory length"));
     }
@@ -649,7 +662,7 @@ impl IndexBuilder {
         Ok(())
     }
 
-    /// `zoom_dir[15]`, then per zoom its directory followed by its blocks.
+    /// `zoom_dir[15]` and their hash, then per zoom its directory followed by its blocks.
     pub fn finish(self) -> io::Result<Vec<u8>> {
         let mut out = vec![0; TIDX_HEADER_LEN];
         for (z, zb) in self.zooms.into_iter().enumerate() {
@@ -665,11 +678,15 @@ impl IndexBuilder {
                 d.block_offset += base as u32;
                 d.encode(&mut out);
             }
+            let hash = xxh3_64(&out[dir_offset..]);
             out.extend_from_slice(&zb.blocks);
             let at = z * ZOOM_DIR_LEN;
             out[at..at + 4].copy_from_slice(&(zb.dir.len() as u32).to_le_bytes());
             out[at + 4..at + 8].copy_from_slice(&(dir_offset as u32).to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&hash.to_le_bytes());
         }
+        let hash = xxh3_64(&out[..TIDX_HEADER_LEN - 8]);
+        out[TIDX_HEADER_LEN - 8..TIDX_HEADER_LEN].copy_from_slice(&hash.to_le_bytes());
         Ok(out)
     }
 }
@@ -740,7 +757,7 @@ mod tests {
         assert!(empty.features.is_empty());
     }
 
-    /// Tile frames have no checksum (format 0.3), so a damaged payload must fail in the
+    /// Tile frames have no checksum, so a damaged payload must fail in the
     /// decoder, or decode to something the accessors can walk, and never panic.
     #[test]
     fn damaged_payloads_never_panic() {
@@ -856,7 +873,16 @@ mod tests {
         // 256 + 144 before the padding, then 200.
         assert_eq!(z.blocks, 3);
         let dir_bytes = &bytes[z.dir_offset as usize..z.dir_offset as usize + z.dir_len()];
-        let dir = decode_directory(dir_bytes).unwrap();
+        let dir = decode_directory(dir_bytes, &z).unwrap();
+        // A flipped bit in the header or the directory is found.
+        for at in [3, TIDX_HEADER_LEN - 1] {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            assert!(decode_tidx_header(&bad).is_err());
+        }
+        let mut bad = dir_bytes.to_vec();
+        bad[9] ^= 1;
+        assert!(decode_directory(&bad, &z).is_err());
         assert_eq!(
             dir.iter().map(|d| d.tiles).collect::<Vec<_>>(),
             [256, 144, 200]

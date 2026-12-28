@@ -23,6 +23,7 @@ use std::io;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
+use omp_core::blocked::{self, FIXED};
 use omp_core::pack::Writer;
 use omp_core::profile;
 use omp_core::route::{self as core, GRID_ZOOM, Header, SHORTCUT};
@@ -265,7 +266,7 @@ pub struct BlockedSection {
 
 impl BlockedSection {
     fn bytes(&self) -> u64 {
-        16 + 12 * self.frames.index.len() as u64 + self.frames.bytes()
+        FIXED as u64 + 12 * self.frames.index.len() as u64 + self.frames.bytes()
     }
 }
 
@@ -277,10 +278,10 @@ pub struct Sections {
     pub blocked: Vec<BlockedSection>,
 }
 
-/// `RCHE`'s bytes before its dictionary and blocks:
-/// `nodes:u32 nblocks:u32 dict_offset:u32 dict_length:u32 offset:u32 × (nblocks + 1)`.
+/// `RCHE`'s bytes before its dictionary and blocks: the head of a blocked section, with
+/// `offset:u32 × (nblocks + 1)` as its index.
 fn rche_head_len(blocks: usize) -> u64 {
-    16 + 4 * (blocks as u64 + 1)
+    FIXED as u64 + 4 * (blocks as u64 + 1)
 }
 
 impl Sections {
@@ -295,16 +296,13 @@ impl Sections {
             .chain(index.iter().map(|&(_, len)| u64::from(len)));
         let offsets = w.spanning_offsets(lens);
         let end = offsets.last().unwrap() + index.last().map_or(0, |&(_, len)| u64::from(len));
-        let mut head = Vec::with_capacity(head_len as usize);
-        head.extend_from_slice(&self.nodes.to_le_bytes());
-        head.extend_from_slice(&(index.len() as u32).to_le_bytes());
-        for v in [offsets[1], dict.len() as u64] {
-            head.extend_from_slice(&(v as u32).to_le_bytes());
-        }
+        let mut at = Vec::with_capacity(4 * (index.len() + 1));
         for &o in offsets[2..].iter().chain([&end]) {
             let o = u32::try_from(o).map_err(|_| anyhow::anyhow!("RCHE is over 4 GiB"))?;
-            head.extend_from_slice(&o.to_le_bytes());
+            at.extend_from_slice(&o.to_le_bytes());
         }
+        let dict_at = offsets[1] as u32;
+        let head = blocked::head(self.nodes, index.len() as u32, dict_at, dict, &at);
         w.begin_spanning(core::RCHE);
         w.record(&head)?;
         w.record(dict)?;

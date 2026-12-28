@@ -118,7 +118,7 @@ fn open(pack: &Path) -> Result<(Arc<Pack>, Search)> {
     let first = first_chunk(pack)?;
     let pack = Arc::new(Pack::open(&first).with_context(|| format!("open {}", first.display()))?);
     let Some(s) = Search::open(pack.clone())? else {
-        bail!("the pack has no search sections (format 0.{})", pack.minor);
+        bail!("the pack has no search sections");
     };
     Ok((pack, s))
 }

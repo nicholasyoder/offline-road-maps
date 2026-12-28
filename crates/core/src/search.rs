@@ -8,7 +8,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::addr::{self, Address, Addresses, Loose, Range};
 use crate::admin::Admin;
@@ -25,7 +24,7 @@ pub const SENT: [u8; 4] = *b"SENT";
 pub const STWN: [u8; 4] = *b"STWN";
 pub const SFST: [u8; 4] = *b"SFST";
 pub const SPST: [u8; 4] = *b"SPST";
-/// The [`order_key`] of each `SENT` block's first entry (0.8).
+/// The [`order_key`] of each `SENT` block's first entry.
 pub const SKEY: [u8; 4] = *b"SKEY";
 /// `SENT` points are in units of 2^6 world units.
 pub const SHIFT: u32 = 6;
@@ -34,8 +33,6 @@ const CACHE_BYTES: usize = 12 << 20;
 /// How far [`Index::town_near`] looks for a city or town, and for a village.
 pub const TOWN_M: f64 = 25_000.0;
 pub const VILLAGE_M: f64 = 10_000.0;
-/// The first minor version whose search sections this reader understands (format 0.4).
-pub const MIN_MINOR: u16 = 4;
 
 /// What an entry is (`SENT` `kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,11 +139,8 @@ pub fn entry_names(kind: Kind, name: &str, alts: &[String], state: Option<&str>)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Postings {
     pub ids: Vec<u32>,
-    /// Entries holding the token: more than `ids` for a generic token left out of postings,
-    /// or when the list was read only in part.
+    /// Entries holding the token: more than `ids` when the list was read only in part.
     pub total: u64,
-    /// IDs in the whole list.
-    pub stored: u64,
 }
 
 fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
@@ -185,9 +179,6 @@ pub fn order_key(importance: u8, p: P) -> u64 {
     (u64::from(15 - (importance >> 4)) << 52) | (geo::morton(p) >> 12)
 }
 
-/// A block's first key not yet read.
-const UNKNOWN: u64 = u64::MAX;
-
 /// Entries, towns and the token index.
 pub struct Index {
     pack: Arc<Pack>,
@@ -196,16 +187,16 @@ pub struct Index {
     towns: Vec<String>,
     fst: fst::Map<Vec<u8>>,
     entries: Cache<usize, Vec<Entry>>,
-    /// Per `SENT` block, the [`order_key`] of its first entry: from `SKEY`, or filled as
-    /// blocks are read.
-    first_keys: Vec<AtomicU64>,
+    /// Per `SENT` block, the [`order_key`] of its first entry, from `SKEY`.
+    first_keys: Vec<u64>,
 }
 
 impl Index {
     pub fn open(pack: Arc<Pack>) -> io::Result<Option<Self>> {
         let sent = Blocked::open(&pack, SENT)?;
-        let (Some(sent), Some(&stwn), Some(&sfst), Some(&spst)) = (
+        let (Some(sent), Some(&skey), Some(&stwn), Some(&sfst), Some(&spst)) = (
             sent,
+            pack.section(SKEY),
             pack.section(STWN),
             pack.section(SFST),
             pack.section(SPST),
@@ -224,21 +215,15 @@ impl Index {
         fst.as_fst()
             .verify()
             .map_err(|_| invalid("SFST is damaged"))?;
-        // Without them (before 0.8), a search reads blocks only to learn their first key.
-        let mut keys = vec![UNKNOWN; sent.blocks()];
-        if let Some(&skey) = pack.section(SKEY) {
-            let raw = pack.read_section(&skey)?;
-            if raw.len() != 8 * keys.len() {
-                return Err(invalid("SKEY does not match SENT"));
-            }
-            for (k, b) in keys.iter_mut().zip(raw.as_chunks().0) {
-                *k = u64::from_le_bytes(*b);
-            }
-            if !keys.is_sorted() {
-                return Err(invalid("SKEY is out of order"));
-            }
+        let raw = pack.read_section(&skey)?;
+        let (keys, rest) = raw.as_chunks();
+        if keys.len() != sent.blocks() || !rest.is_empty() {
+            return Err(invalid("SKEY does not match SENT"));
         }
-        let first_keys = keys.into_iter().map(AtomicU64::new).collect();
+        let first_keys: Vec<u64> = keys.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        if !first_keys.is_sorted() {
+            return Err(invalid("SKEY is out of order"));
+        }
         Ok(Some(Self {
             pack,
             sent,
@@ -274,9 +259,6 @@ impl Index {
             let bytes = v.iter().map(Entry::heap_bytes).sum();
             Ok((v, bytes, read))
         })?;
-        if let Some(e) = entries.first() {
-            self.first_keys[block].store(order_key(e.importance, e.p), Ordering::Relaxed);
-        }
         Ok(entries)
     }
 
@@ -290,30 +272,6 @@ impl Index {
             .get((id - self.sent.first(block)) as usize)
             .cloned()
             .ok_or_else(|| invalid("SENT block holds fewer entries"))
-    }
-
-    fn first_key(&self, block: usize) -> io::Result<u64> {
-        match self.first_keys[block].load(Ordering::Relaxed) {
-            UNKNOWN => {
-                self.block(block)?;
-                Ok(self.first_keys[block].load(Ordering::Relaxed))
-            }
-            k => Ok(k),
-        }
-    }
-
-    /// The first block whose first key is not below `key` (`pred` false), by binary search.
-    fn block_partition(&self, pred: impl Fn(u64) -> bool) -> io::Result<usize> {
-        let (mut lo, mut hi) = (0, self.sent.blocks());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if pred(self.first_key(mid)?) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(lo)
     }
 
     /// Entry ID intervals, half open and ascending, holding every entry whose point is in
@@ -341,8 +299,11 @@ impl Index {
         for bucket in 0..=15 - u64::from(min_importance >> 4) {
             for &(lo, hi) in &ranges {
                 let (klo, khi) = ((bucket << 52) | lo, (bucket << 52) | hi);
-                let start = self.block_partition(|k| k < klo)?.saturating_sub(1);
-                let end = self.block_partition(|k| k <= khi)?;
+                let start = self
+                    .first_keys
+                    .partition_point(|&k| k < klo)
+                    .saturating_sub(1);
+                let end = self.first_keys.partition_point(|&k| k <= khi);
                 if end > start {
                     let to = if end < blocks {
                         self.sent.first(end)
@@ -450,7 +411,7 @@ impl Index {
             .pack
             .read(self.spst.offset + offset, (len - offset).min(30) as usize)?;
         let mut r = Reader::new(&head);
-        let (n, total, bytes) = (r.varint()?, r.varint()?, r.varint()?);
+        let (n, bytes) = (r.varint()?, r.varint()?);
         let at = offset + r.i as u64;
         if at.checked_add(bytes).is_none_or(|end| end > len) || n > bytes {
             return Err(invalid("postings list past the end of SPST"));
@@ -487,11 +448,7 @@ impl Index {
             }
             pos += d.i as u64;
         }
-        Ok(Postings {
-            ids,
-            total,
-            stored: n,
-        })
+        Ok(Postings { ids, total: n })
     }
 
     pub fn heap_bytes(&self) -> usize {
@@ -553,12 +510,8 @@ pub struct Search {
 }
 
 impl Search {
-    /// Opens the search readers; `None` for a pack without search (built before format
-    /// 0.4). The address sections are optional.
+    /// Opens the search readers; `None` for a pack without search. The address sections are optional.
     pub fn open(pack: Arc<Pack>) -> io::Result<Option<Self>> {
-        if pack.minor < MIN_MINOR {
-            return Ok(None);
-        }
         let (Some(index), Some(admin), Some(streets), Some(grid)) = (
             Index::open(pack.clone())?,
             Admin::open(pack.clone())?,

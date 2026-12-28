@@ -5,8 +5,8 @@ use std::io;
 use super::candidates::MAX_LOCALITIES;
 use super::{Hit, HitKind, QTok, Reading, Run, Scored};
 use crate::normalize::{
-    ANY_ROUTE, abbreviated_types, begun_ordinal, is_any_route, is_generic, search_tokens,
-    state_code, tokens, typed_token,
+    ANY_ROUTE, abbreviated_types, begun_ordinal, is_any_route, is_generic, search_tokens, tokens,
+    typed_token,
 };
 use crate::query::{Number, Parsed, Word};
 use crate::search::Search;
@@ -348,12 +348,6 @@ fn qtoks(words: &[Word], prefix: bool) -> Vec<QTok> {
         for q in out.iter_mut().filter(|q| is_any_route(&q.text)) {
             q.or.push(ANY_ROUTE);
         }
-    }
-    // "PA 28" is "sr 28 pa"; packs before 0.8 have it as "pa 28" alone.
-    if let Some(code) = out.last().and_then(|q| state_code(&q.text))
-        && out[0].text == "sr"
-    {
-        out[0].or.push(code);
     }
     if prefix
         && let Some(raw) = words.last().and_then(|w| typed_token(&w.text))

@@ -120,7 +120,7 @@ impl Snapshot {
             eprintln!("{w}");
         }
         let ppp = f64::from(self.pixels_per_point);
-        let mut cam = Camera::new(opened.bounds);
+        let mut cam = Camera::new(opened.bounds).with_home(opened.home);
         cam.size = self.size.map(|v| f64::from(v) / ppp);
         let Routing {
             lines: route,
@@ -422,7 +422,7 @@ impl Snapshot {
             let area = if routed {
                 Area::fit(bounds, layout.aspect(), 0.06)
             } else {
-                let mut cam = Camera::new(opened.bounds);
+                let mut cam = Camera::new(opened.bounds).with_home(opened.home);
                 cam.size = self.size.map(f64::from);
                 if let Some((lat, lon)) = self.center {
                     cam.center = omp_core::geo::lonlat_to_unit(lon, lat);

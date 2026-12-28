@@ -24,6 +24,9 @@ pub use session::Taken;
 pub use ui::{BenchKey, Out, SearchUi};
 pub use worker::Status;
 
+/// Why nothing can be searched, for a disabled button's tip.
+pub const NO_SEARCH: &str = "This map was built without search.";
+
 /// The most a place or street is zoomed in to, and the least.
 const FIT_ZOOM: [f64; 2] = [4.0, 17.0];
 
@@ -109,12 +112,9 @@ mod tests {
 
     #[test]
     fn views_fit_results() {
-        let mut size = camera::Camera {
-            center: [0.5, 0.5],
-            zoom: 3.0,
-            size: [1280.0, 800.0],
-            bounds: [0.0, 0.0, 1.0, 1.0],
-        };
+        let mut size = camera::Camera::new([0.0, 0.0, 1.0, 1.0]);
+        size.zoom = 3.0;
+        size.size = [1280.0, 800.0];
         let (_, z) = view_for(&hit(HitKind::Address, 40.0, -83.0, 10.0), &size);
         assert_eq!(z, camera::POINT_ZOOM);
         // Already closer than that: the zoom stays.

@@ -44,8 +44,8 @@ pub enum Status {
     /// Reading the search sections; queries asked meanwhile wait.
     Opening,
     Ready,
-    /// The pack has no search, and why.
-    Missing(String),
+    /// The pack has no search.
+    Missing,
     Failed(String),
 }
 
@@ -316,10 +316,7 @@ fn work(
     wake: &dyn Fn(),
 ) {
     let t0 = Instant::now();
-    let opened = Pack::open(first_chunk).map(Arc::new).and_then(|p| {
-        let minor = p.minor;
-        Search::open(p).map(|s| (s, minor))
-    });
+    let opened = Pack::open(first_chunk).map(Arc::new).and_then(Search::open);
     let set = |status: Status, stats: Option<Stats>| {
         let mut slot = shared.slot.lock().unwrap();
         slot.status = status;
@@ -328,7 +325,7 @@ fn work(
         }
     };
     let search = match opened {
-        Ok((Some(s), _)) => {
+        Ok(Some(s)) => {
             let stats = Stats {
                 open: Some(t0.elapsed()),
                 heap_bytes: s.heap_bytes(),
@@ -338,16 +335,8 @@ fn work(
             set(Status::Ready, Some(stats));
             s
         }
-        Ok((None, minor)) => {
-            let why = if minor < omp_core::search::MIN_MINOR {
-                format!(
-                    "This map was built before search was added (format 0.{minor}). Build it \
-                     again with a newer omp-builder to search it."
-                )
-            } else {
-                "This map was built without search.".into()
-            };
-            set(Status::Missing(why), None);
+        Ok(None) => {
+            set(Status::Missing, None);
             wake();
             return;
         }

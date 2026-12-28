@@ -14,10 +14,15 @@ pub struct Meta {
     pub region: String,
     /// West, south, east, north in degrees.
     pub bbox: [f64; 4],
+    /// Where most of the map is, as `bbox`: what the app opens on. North America's `bbox` is
+    /// the whole width of the world, because the Aleutians cross 180°. `None` for a pack
+    /// without roads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<[f64; 4]>,
     /// Unix seconds, UTC.
     pub build_time: i64,
     pub builder_version: String,
-    /// `major.minor` of the container, e.g. `0.1`.
+    /// `major.minor` of the container, e.g. `1.0`.
     pub format_version: String,
     #[serde(default)]
     pub sources: Vec<Source>,
@@ -64,9 +69,10 @@ mod tests {
         let mut m = Meta {
             region: "Ohio".into(),
             bbox: [-84.82, 38.4, -80.51, 41.98],
+            home: Some([-84.8, 38.4, -80.5, 41.9]),
             build_time: 1_793_000_000,
             builder_version: "0.1.0".into(),
-            format_version: "0.1".into(),
+            format_version: "1.0".into(),
             sources: vec![Source {
                 name: "osm".into(),
                 url: "https://download.geofabrik.de/north-america/us/ohio-261001.osm.pbf".into(),
@@ -84,7 +90,7 @@ mod tests {
 
         // A newer builder's extra field is ignored.
         let json = br#"{"region":"X","bbox":[0,0,1,1],"build_time":0,"builder_version":"9",
-            "format_version":"0.2","later":true}"#;
+            "format_version":"1.1","later":true}"#;
         let frame = zstd::bulk::compress(json, 3).unwrap();
         assert_eq!(Meta::decode(&frame).unwrap().region, "X");
     }
