@@ -84,14 +84,6 @@ pub struct Entry {
     pub alts: Vec<String>,
 }
 
-impl Entry {
-    fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.name.capacity()
-            + self.alts.iter().map(|a| 24 + a.capacity()).sum::<usize>()
-    }
-}
-
 /// The tokens of one of an entry's names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -125,6 +117,10 @@ pub fn entry_names(kind: Kind, name: &str, alts: &[String], state: Option<&str>)
         .collect();
     if matches!(kind, Kind::Street | Kind::AddressStreet) {
         for (of, n) in given().enumerate() {
+            // Most names hold no number, and a search asks this of a thousand a keystroke.
+            if !out[of].tokens.iter().any(|t| normalize::is_route_number(t)) {
+                continue;
+            }
             for tokens in normalize::route_names(n, state, of > 0) {
                 let tokens = tokens.to_vec();
                 if !out.iter().any(|o| o.tokens == tokens) {
@@ -144,8 +140,62 @@ pub struct Postings {
     pub total: u64,
 }
 
-/// A `SENT` block.
-pub fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
+/// A `SENT` block: its numbers read, its names left as they are stored. A search wants a few
+/// entries of each of hundreds of blocks, so a string is made only for those asked for.
+pub struct Entries {
+    records: Vec<Record>,
+    /// The names, each ended by a zero byte: an entry's own, then its alternatives.
+    names: Box<str>,
+}
+
+/// An [`Entry`] without its names.
+struct Record {
+    kind: Kind,
+    importance: u8,
+    class: u16,
+    /// Where its names begin, and how many alternatives there are.
+    names: u32,
+    alts: u32,
+    p: P,
+    admin: Option<u32>,
+    town: Option<u32>,
+    reference: u64,
+}
+
+impl Entries {
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn get(&self, i: usize) -> Option<Entry> {
+        let r = self.records.get(i)?;
+        let mut names = self.names[r.names as usize..]
+            .split('\0')
+            .map(str::to_owned);
+        Some(Entry {
+            kind: r.kind,
+            class: r.class,
+            importance: r.importance,
+            name: names.next()?,
+            p: r.p,
+            admin: r.admin,
+            town: r.town,
+            reference: r.reference,
+            alts: names.take(r.alts as usize).collect(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.records.capacity() * std::mem::size_of::<Record>() + self.names.len()
+    }
+}
+
+/// Reads a `SENT` block.
+pub fn decode_entries(raw: &[u8]) -> io::Result<Entries> {
     let [
         mut kinds,
         mut importances,
@@ -157,7 +207,8 @@ pub fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
         names,
     ] = columns::split(raw)?;
     let mut names = Text::new(names)?;
-    let mut out: Vec<Entry> = Vec::new();
+    let text = names;
+    let mut out: Vec<Record> = Vec::new();
     let mut point = 0;
     let mut last = [0; 8];
     while !kinds.at_end() {
@@ -174,23 +225,31 @@ pub fn decode_entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
         point = undelta(points.varint()?, point);
         let reference = &mut last[kind as usize];
         *reference = undelta(references.varint()?, *reference);
-        out.push(Entry {
+        let at = text.left() - names.left();
+        let alts = alts.varint()?;
+        names.skip(1)?;
+        names.skip(alts)?;
+        out.push(Record {
             kind,
             class: (kc >> 3) as u16,
             importance,
-            name: names.read()?.to_owned(),
+            names: at as u32,
+            alts: alts as u32,
             p: geo::unmorton(point).map(|c| c << SHIFT),
             admin: admins.varint()?.checked_sub(1).map(|a| a as u32),
             town: towns.varint()?.checked_sub(1).map(|t| t as u32),
             reference: *reference,
-            alts: names.list(alts.varint()?)?,
         });
     }
     columns::finish(
         &[importances, points, admins, towns, references, alts],
         &[names],
     )?;
-    Ok(out)
+    out.shrink_to_fit();
+    Ok(Entries {
+        records: out,
+        names: text.rest().into(),
+    })
 }
 
 /// The order of entry IDs as one number: importance bucket, highest first, then the Morton
@@ -206,7 +265,7 @@ pub struct Index {
     spst: Section,
     towns: Vec<String>,
     fst: fst::Map<Vec<u8>>,
-    entries: Cache<usize, Vec<Entry>>,
+    entries: Cache<usize, Entries>,
     /// Per `SENT` block, the [`order_key`] of its first entry, from `SKEY`.
     first_keys: Vec<u64>,
 }
@@ -272,14 +331,13 @@ impl Index {
         &self.fst
     }
 
-    fn block(&self, block: usize) -> io::Result<Arc<Vec<Entry>>> {
-        let entries = self.entries.get(block, || {
+    fn block(&self, block: usize) -> io::Result<Arc<Entries>> {
+        self.entries.get(block, || {
             let (raw, read) = self.sent.read(&self.pack, block)?;
             let v = decode_entries(&raw)?;
-            let bytes = v.iter().map(Entry::heap_bytes).sum();
+            let bytes = v.heap_bytes();
             Ok((v, bytes, read))
-        })?;
-        Ok(entries)
+        })
     }
 
     pub fn entry(&self, id: u32) -> io::Result<Entry> {
@@ -290,7 +348,6 @@ impl Index {
             .ok_or_else(|| invalid("no such entry"))?;
         self.block(block)?
             .get((id - self.sent.first(block)) as usize)
-            .cloned()
             .ok_or_else(|| invalid("SENT block holds fewer entries"))
     }
 
@@ -368,13 +425,18 @@ impl Index {
                 let block = self.sent.find(id).ok_or_else(|| invalid("no such entry"))?;
                 let first = self.sent.first(block);
                 let entries = self.block(block)?;
-                for (i, e) in entries.iter().enumerate().skip((id - first) as usize) {
+                for (i, r) in entries
+                    .records
+                    .iter()
+                    .enumerate()
+                    .skip((id - first) as usize)
+                {
                     let eid = first + i as u32;
                     if eid >= b {
                         break;
                     }
-                    if inside(e.p) {
-                        out.push((eid, e.clone()));
+                    if inside(r.p) {
+                        out.extend(entries.get(i).map(|e| (eid, e)));
                     }
                 }
                 let next = first.saturating_add(entries.len() as u32);

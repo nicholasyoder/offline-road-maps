@@ -7,11 +7,11 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 | Step | State |
 |---|---|
 | 9.1 Format 1.0 | **Done** 2026-12-28 |
-| 9.2 Fewer zoom levels | In progress: built and kept for now; z12 is still to be timed on the old laptops |
+| 9.2 Fewer zoom levels | **Done** 2026-12-28 |
 | 9.3 Road segments in columns | **Done** 2026-12-28 |
 | 9.4 The smaller sections | **Done** 2026-12-28 |
 | 9.5 Check the regions | **Done** 2026-12-28 |
-| 9.6 Fetch again and rebuild North America | In progress: built and checked; the old laptops, a stick and the release are open |
+| 9.6 Fetch again and rebuild North America | In progress: built, checked and run on the laptops from a stick; the last build with the whole ocean and the release are open |
 
 ## How it is tested
 
@@ -35,7 +35,7 @@ Every step builds Delaware, Ohio and Quebec with their own addresses from the in
 
 ## 9.2 Fewer zoom levels
 
-> **2026-12-28.** Kept in the builder. The roadmap asks for z12's speed and memory on the old laptops first; that is on the list in [9.6](#96-fetch-again-and-rebuild-north-america), and one line per layer in the whitelist undoes it.
+> **Done 2026-12-28.** Kept: on the three laptops z12 is as fast as before and takes the same memory ([9.6](#96-fetch-again-and-rebuild-north-america)). One line per layer in the whitelist undoes it.
 
 - **Waterways stop at z13**, and z14 draws them from there. Lines are at most 10 m off what z14 had.
 - **Water and land cover stop at z12**, with the detail z13 had: a tolerance of 4 units and rings from 64 square units. A layer's last zoom now always drops only what the next one would (`thinning` in `tiles/mod.rs`).
@@ -131,20 +131,54 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 
 ## 9.6 Fetch again and rebuild North America
 
-> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. Open: the old laptops, a real stick, the release.
+> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. The laptops have run it from the stick. Open: the last build, the release.
 
 - [x] Fetch the newest data into a separate folder (`$OMP_WORK/refresh`), so the inputs of 2026-10-01 stay until the new map is checked.
 - [x] Build and `verify`.
 - [x] The North America query, address and route sets; the size and speed of 8.4's search; the home view.
 - [x] Sizes in the roadmap, the README, BUILDING.md and the format's description.
-- [ ] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
-- [ ] A real stick.
+- [x] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
+- [x] A real stick.
 - [ ] Build North America once more, with the whole ocean (`--all-ocean`) and what the laptops decide about z12.
 - [ ] Release 1.1.0.
 
 **Decided 2026-12-28 (owner).** The ocean is kept whole, about 85 MiB, since the pack has shrunk so much: `build --all-ocean`, which `tools/build-north-america.sh` now gives. The rebuild waits until the laptops are done. The October inputs and pack stay on the data disk for now, for reference.
 
 **The laptop test**, prepared 2026-12-28 on the 16 GB stick (`OMPTEST`, now exFAT): the release as `tools/package.sh` makes it, with CI's programs of `d319d88` and the pack above, and `laptop-test/` beside it. `run-test.bat` or `run-test.sh` flies North America cold, warm and with phase 4's features, then `z12.toml`, a flight over lakes and woods in Quebec, by turns on two packs that differ only in where water and land cover stop: z13 (509 MiB) and z12 (376 MiB). The results of November cannot answer that, as the app has changed since. On the development machine (llvmpipe, one run each) the two are level: frame p95 27.4 and 27.1 ms, peak RSS 201 and 206 MiB. What was on the stick before, but for the October pack, is in `$OMP_WORK/stick-backup-2026-12-28`.
+
+**On the laptops**, 2026-12-28 (the owner, from the stick; logs in [baselines/9.6](baselines/9.6)). All 33 flights ended well, with no tile errors. The owner also used the app by hand on each and saw nothing wrong, without going through the list in the stick's README. The E6430 now runs Debian 13 instead of Windows 10, and one 7490 Fedora 45 (in November the Linux one had Debian), so only the Windows 7490 compares directly with November.
+
+| z12 flight, frame p95 of runs 1–3 | To z13 | To z12 (9.2) | Peak RSS, both |
+|---|---|---|---|
+| E6430, Debian (GL) | 18.0 / 17.9 / 18.2 ms | 17.4 / 17.8 ms | 114–115 MiB |
+| 7490, Fedora (Vulkan) | 6.3 / 6.5 / 6.4 ms | 6.5 / 6.9 / 6.5 ms | 92–93 MiB |
+| 7490, Windows 11 (DX12) | 11.2 / 11.1 / 10.6 ms | 11.3 / 10.4 / 11.5 ms | 305–306 MiB |
+
+The E6430's third z12 run is left out: its screen went blank and the app drew one frame a second.
+
+| North America, cold / warm | 7490 Windows, November | 7490 Windows, now | 7490 Fedora | E6430 Debian |
+|---|---|---|---|---|
+| Frame p95 | 12.4 / 11.8 ms | 10.0 / 9.7 ms | 7.3 / 7.2 ms | 18.7 / 18.6 ms |
+| Peak RSS | 556 / 546 MiB | 565 / 554 MiB | 298 / 297 MiB | 325 / 315 MiB |
+| First route | 6.2 / 1.35 s | 5.2 / 1.10 s | 5.0 / 1.52 s | 4.9 / 0.78 s |
+| Keystroke p50 | 133 / 100 ms | **166 / 142 ms** | 253 / 285 ms | 117 / 86 ms |
+| Keystroke p95 | 581 / 381 ms | **753 / 568 ms** | 981 / 1,067 ms | 498 / 317 ms |
+
+**Search had become slower, fixed the same day.** The bench's nine searches typed letter by letter, all 160 keystrokes, warm on the development machine:
+
+| Version | Pack | p50 | p95 | Sum |
+|---|---|---:|---:|---:|
+| November (`cb9f322`) | October | 16.5 ms | 79.6 ms | 3.9 s |
+| Phase 7 (`e4d698b`) | October | 15.0 ms | 85 ms | 3.9 s |
+| 8.5 (`976bec3`) | October | 25.4 ms | 91.7 ms | 5.2 s |
+| 9.6 (`9e6de1b`) | New | 29.1 ms | 112.8 ms | 6.0 s |
+| Fixed | New | **11.5 ms** | **81.8 ms** | **3.7 s** |
+
+- Since 8.3 and 8.4 every candidate's name was split into words up to five times, for lettered county roads, states' routes and numbered routes. Now it is split once, and only a name with a number is looked at as a route.
+- A keystroke unpacks some 240 blocks of entries and made strings of every name in them; a quarter of the time was `malloc` and `free`. The names now stay as stored and only the entries asked for become strings. More blocks fit in the same 12 MiB, so a quarter less is read. Of a larger cache, 24 MiB would give another 10%; not taken.
+- The pack is not affected: all 14.6 million entries and the words of their 16.8 million names are the same with the old and the new code. The query and address sets give the same answers on North America, in 28 instead of 46 ms (p50). Not yet timed on the laptops.
+
+**Seen in the flights, the same in November, not fixed:** "Tim Hortons Kingston" goes to a McDonald's in Kingston, and "45201" (a Cincinnati ZIP code) to 05201 in Vermont.
 
 **The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
 

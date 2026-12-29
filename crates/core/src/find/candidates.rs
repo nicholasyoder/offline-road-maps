@@ -159,14 +159,14 @@ pub(super) struct Towns {
 }
 
 /// Sorted, deduplicated union.
-fn union(lists: &[List]) -> Vec<u32> {
+fn union(lists: &[List]) -> Rc<Vec<u32>> {
     if let [one] = lists {
-        return one.ids.to_vec();
+        return one.ids.clone();
     }
     let mut v: Vec<u32> = lists.iter().flat_map(|l| l.ids.iter().copied()).collect();
     v.sort_unstable();
     v.dedup();
-    v
+    Rc::new(v)
 }
 
 fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -291,7 +291,7 @@ impl Run<'_> {
         }
         whole &= lists.iter().all(|l| l.whole);
         Ok(List {
-            ids: Rc::new(union(&lists)),
+            ids: union(&lists),
             whole,
         })
     }
@@ -365,14 +365,7 @@ impl Run<'_> {
         for t in std::iter::once(q.text.as_str()).chain(q.or.iter().copied()) {
             lists.extend(self.postings(t, limit)?);
         }
-        Ok(match lists.pop() {
-            Some(l) if lists.is_empty() => l.ids,
-            Some(l) => {
-                lists.push(l);
-                Rc::new(union(&lists))
-            }
-            None => Rc::default(),
-        })
+        Ok(union(&lists))
     }
 
     /// Whether any word of the query is a rare token.
@@ -607,6 +600,6 @@ mod tests {
             ids: Rc::new(ids.to_vec()),
             whole: true,
         };
-        assert_eq!(union(&[list(&[1, 4]), list(&[2, 4])]), [1, 2, 4]);
+        assert_eq!(*union(&[list(&[1, 4]), list(&[2, 4])]), [1, 2, 4]);
     }
 }

@@ -77,6 +77,21 @@ impl<'a> Text<'a> {
         (0..n).map(|_| self.read().map(str::to_owned)).collect()
     }
 
+    /// The strings not read yet, as they are stored.
+    pub fn rest(&self) -> &'a str {
+        self.0
+    }
+
+    /// Bytes not read yet.
+    pub fn left(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Passes over the next `n` strings.
+    pub fn skip(&mut self, n: u64) -> io::Result<()> {
+        (0..n).try_for_each(|_| self.read().map(drop))
+    }
+
     pub fn at_end(&self) -> bool {
         self.0.is_empty()
     }

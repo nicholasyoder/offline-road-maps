@@ -1,0 +1,18 @@
+OfflineRoadMaps 1.1.0: bench bench/z12.toml on maps/z12-old/z12-old.omp.000
+adapter: Intel(R) UHD Graphics 620 (KBL GT2) (Vulkan)
+z12: 9840 frames, interval p50 4.22 / p95 6.43 / max 45.2 ms, cpu p95 0.93 ms, labels p95 0.36 ms
+start-up 149 ms; tiles 356 loaded + 12 absent, 0 errors; latency p50 3.62 / p95 29.91 ms, read p95 0.30 ms, decode p95 0.94 ms, prepare p95 7.60 ms
+2.1 MiB read; RSS peak 93 MiB; GPU allocator 52 of 124 MiB; tile slabs peak 16 MiB; cache peak 12.0 MiB of 96; idle CPU 0.00% (0 frames)
+idle wake: 1 × crates/app/src/app/bench.rs:189 
+  Laurentides z12                207 frames, p95   6.67 ms,   25 tiles, detailed in 44 ms, RSS 88 MiB
+  Laurentides pan z12           1713 frames, p95   6.47 ms,   44 tiles, RSS 89 MiB
+  Laurentides zoom to z14.5     1071 frames, p95   6.35 ms,   50 tiles, RSS 89 MiB
+  Laurentides pan z14.5         1299 frames, p95   5.44 ms,   18 tiles, RSS 89 MiB
+  Laurentides zoom out to z11   1065 frames, p95   6.43 ms,   38 tiles, RSS 91 MiB
+  Abitibi z12                      3 frames, p95  10.17 ms,   25 tiles, detailed in 10 ms, RSS 91 MiB
+  Abitibi pan z12.9             1962 frames, p95   5.77 ms,   76 tiles, RSS 91 MiB
+  Montreal z12                     6 frames, p95   7.31 ms,   13 tiles, detailed in 19 ms, RSS 93 MiB
+  Montreal to Saint-Hyacinthe z12  1643 frames, p95   7.17 ms,   49 tiles, RSS 93 MiB
+  Saint-Hyacinthe z13            871 frames, p95   6.35 ms,   30 tiles, RSS 93 MiB
+report written to results/laptop1-linux-z12-old-3.json
+exit code 0

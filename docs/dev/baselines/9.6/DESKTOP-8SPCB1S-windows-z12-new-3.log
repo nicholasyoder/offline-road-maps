@@ -1,0 +1,18 @@
+OfflineRoadMaps 1.1.0: bench bench\z12.toml on maps\z12-new\z12-new.omp.000
+adapter: Intel(R) UHD Graphics 620 (Dx12)
+z12: 5748 frames, interval p50 7.12 / p95 11.52 / max 80.0 ms, cpu p95 0.76 ms, labels p95 0.31 ms
+start-up 809 ms; tiles 393 loaded + 15 absent, 0 errors; latency p50 3.12 / p95 14.36 ms, read p95 0.52 ms, decode p95 0.84 ms, prepare p95 6.01 ms
+2.2 MiB read; RSS peak 306 MiB; GPU allocator 52 of 132 MiB; tile slabs peak 16 MiB; cache peak 14.1 MiB of 96; idle CPU 0.00% (0 frames)
+idle wake: 1 × crates\app\src\app\bench.rs:189 
+  Laurentides z12                111 frames, p95  14.58 ms,   25 tiles, detailed in 77 ms, RSS 299 MiB
+  Laurentides pan z12            877 frames, p95  12.26 ms,   47 tiles, RSS 265 MiB
+  Laurentides zoom to z14.5      518 frames, p95  13.76 ms,   55 tiles, RSS 265 MiB
+  Laurentides pan z14.5          591 frames, p95  11.49 ms,   19 tiles, RSS 265 MiB
+  Laurentides zoom out to z11    649 frames, p95  11.05 ms,   51 tiles, RSS 276 MiB
+  Abitibi z12                      3 frames, p95  10.71 ms,   25 tiles, detailed in 7 ms, RSS 275 MiB
+  Abitibi pan z12.9             1311 frames, p95   9.23 ms,   93 tiles, RSS 276 MiB
+  Montreal z12                     5 frames, p95  10.43 ms,   21 tiles, detailed in 20 ms, RSS 277 MiB
+  Montreal to Saint-Hyacinthe z12  1096 frames, p95  10.93 ms,   42 tiles, RSS 279 MiB
+  Saint-Hyacinthe z13            587 frames, p95   9.79 ms,   30 tiles, RSS 279 MiB
+report written to results\DESKTOP-8SPCB1S-windows-z12-new-3.json
+exit code 0

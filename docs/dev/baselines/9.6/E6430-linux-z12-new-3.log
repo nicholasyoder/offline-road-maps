@@ -1,0 +1,20 @@
+OfflineRoadMaps 1.1.0: bench bench/z12.toml on maps/z12-new/z12-new.omp.000
+MESA-INTEL: warning: Ivy Bridge Vulkan support is incomplete
+adapter: Mesa Intel(R) HD Graphics 4000 (IVB GT2) (Gl)
+z12: 65 frames, interval p50 1001.79 / p95 1003.15 / max 1003.7 ms, cpu p95 1.41 ms, labels p95 0.65 ms
+start-up 193 ms; tiles 327 loaded + 14 absent, 0 errors; latency p50 26.91 / p95 4010.78 ms, read p95 0.20 ms, decode p95 1.08 ms, prepare p95 1001.72 ms
+1.7 MiB read; RSS peak 117 MiB; GPU allocator - MiB; tile slabs peak 16 MiB; cache peak 11.0 MiB of 96; idle CPU 0.70% (29 frames)
+idle wake: 23 × /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/egui-0.37.0/src/context.rs:579 
+idle wake: 30 × crates/app/src/app/bench.rs:189 
+  Laurentides z12                  6 frames, p95 1000.12 ms,   25 tiles, detailed in 36 ms, RSS 114 MiB
+  Laurentides pan z12              9 frames, p95 1003.16 ms,   33 tiles, RSS 116 MiB
+  Laurentides zoom to z14.5        6 frames, p95 1002.45 ms,   62 tiles, RSS 116 MiB
+  Laurentides pan z14.5            6 frames, p95 1002.52 ms,   12 tiles, RSS 116 MiB
+  Laurentides zoom out to z11      6 frames, p95 1002.70 ms,   28 tiles, RSS 116 MiB
+  Abitibi z12                      5 frames, p95 1002.96 ms,   17 tiles, detailed in 3006 ms, RSS 116 MiB
+  Abitibi pan z12.9                9 frames, p95 1003.65 ms,   80 tiles, RSS 116 MiB
+  Montreal z12                     5 frames, p95 1003.15 ms,   26 tiles, detailed in 3008 ms, RSS 117 MiB
+  Montreal to Saint-Hyacinthe z12     9 frames, p95 1003.34 ms,   34 tiles, RSS 117 MiB
+  Saint-Hyacinthe z13              4 frames, p95 1003.14 ms,   24 tiles, RSS 117 MiB
+report written to results/E6430-linux-z12-new-3.json
+exit code 0

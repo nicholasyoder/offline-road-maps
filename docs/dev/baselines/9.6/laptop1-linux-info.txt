@@ -1,0 +1,9 @@
+Linux laptop1 7.3.6-300.fc45.x86_64 #1 SMP PREEMPT_DYNAMIC Mon Nov 23 18:24:22 UTC 2026 x86_64 GNU/Linux
+
+CPU(s):                                  8
+Model name:                              Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz
+CPU(s) scaling MHz:                      35%
+
+MemTotal:       16096980 kB
+
+00:02.0 VGA compatible controller: Intel Corporation Kaby Lake-R GT2 [UHD Graphics 620] (rev 07)

@@ -1,0 +1,34 @@
+OfflineRoadMaps 1.1.0: bench bench\north-america-p4.toml on ..\maps\north-america\north-america.omp.000
+adapter: Intel(R) UHD Graphics 620 (Dx12)
+bench: print page opened
+bench: preview done in 485 ms: Ok(())
+bench: saving the PDF at 300 dpi
+bench: PDF done in 919 ms: Ok(())
+bench: print page opened
+bench: preview done in 340 ms: Ok(())
+bench: saving the PDF at 360 dpi
+bench: PDF done in 1098 ms: Ok(())
+bench: print page opened
+bench: preview done in 447 ms: Ok(())
+bench: saving the PDF at 360 dpi
+bench: PDF done in 2358 ms: Ok(())
+north-america-p4: 9599 frames, interval p50 6.54 / p95 10.37 / max 128.3 ms, cpu p95 2.21 ms, labels p95 0.00 ms
+start-up 910 ms; tiles 45 loaded + 1 absent, 0 errors; latency p50 34.54 / p95 152.65 ms, read p95 0.88 ms, decode p95 5.53 ms, prepare p95 60.85 ms
+2.4 MiB read; RSS peak 962 MiB; GPU allocator 109 of 200 MiB; tile slabs peak 32 MiB; cache peak 25.3 MiB of 96; idle CPU 0.00% (0 frames)
+idle wake: 1 × crates\app\src\app\bench.rs:189 
+  continent z4                   116 frames, p95  14.19 ms,   21 tiles, detailed in 95 ms, RSS 336 MiB
+  route: coast to coast, 5 stops, schedule  1209 frames, p95  10.50 ms,    0 tiles, detailed in 11 ms, RSS 377 MiB
+    route: 5 stops, 4808.6 km, 3290 min, 18138 points, 90 steps; shown after 2524 ms (trip 1756.2 ms, directions 760.9 ms); 6 alternatives shown after 4398 ms
+  print: map at 300 dpi          764 frames, p95   9.74 ms,    0 tiles, detailed in 9 ms, RSS 646 MiB
+    print map at 300 dpi: preview 485 ms, PDF 919 ms (2120 KiB); RSS MiB before 377, preview 427, peak 715, after 646
+  print: map at 360 dpi          816 frames, p95   9.41 ms,    0 tiles, detailed in 8 ms, RSS 413 MiB
+    print map at 360 dpi: preview 340 ms, PDF 1098 ms (2612 KiB); RSS MiB before 646, preview 653, peak 962, after 633
+  print: directions at 360 dpi  1023 frames, p95   9.84 ms,    0 tiles, detailed in 7 ms, RSS 539 MiB
+    print directions at 360 dpi: preview 447 ms, PDF 2358 ms (3231 KiB); RSS MiB before 413, preview 428, peak 589, after 539
+  route: short, Cincinnati-Cleveland   221 frames, p95  11.78 ms,   25 tiles, detailed in 111 ms, RSS 498 MiB
+    route: 2 stops, 405.1 km, 292 min, 1638 points, 17 steps; shown after 136 ms (trip 86.3 ms, directions 45.7 ms); 2 alternatives shown after 703 ms
+  route: 25 stops, optimized    5450 frames, p95  10.25 ms,    0 tiles, detailed in 7 ms, RSS 531 MiB
+    route: 25 stops, 72855.0 km, 48410 min, 242479 points, 775 steps; shown after 27476 ms (trip 16717.3 ms, directions 10718.8 ms)
+    optimized: 16935.3 km, 11677 min; shown after 8573 ms (order 256.7 ms)
+report written to results\DESKTOP-8SPCB1S-windows-p4.json
+exit code 0

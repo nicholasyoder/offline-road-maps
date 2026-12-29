@@ -7,6 +7,13 @@ use unicode_normalization::char::is_combining_mark;
 /// Lowercases, strips accents (NFKD minus combining marks) and splits on anything that is
 /// not a letter or digit. "Saint-Jérôme" gives `["saint", "jerome"]`.
 pub fn tokens(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        return text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+    }
     let folded: String = text
         .nfkd()
         .filter(|c| !is_combining_mark(*c))
@@ -206,7 +213,12 @@ pub fn is_direction(word: &str) -> bool {
 /// French directions in English and ordinals as plain numbers ("Twenty-First" and "21st"
 /// both give "21").
 pub fn street_tokens(name: &str) -> Vec<String> {
-    let mut t: Vec<String> = tokens(name)
+    canonical(tokens(name))
+}
+
+/// [`street_tokens`] of a name's [`tokens`].
+fn canonical(raw: Vec<String>) -> Vec<String> {
+    let mut t: Vec<String> = raw
         .into_iter()
         .flat_map(|w| match lookup(COMPOUNDS, &w) {
             Some(parts) => parts.iter().map(|p| (*p).to_owned()).collect(),
@@ -292,7 +304,7 @@ fn designator(t: Vec<String>) -> Vec<String> {
 }
 
 /// "161", "1a": what follows a route's designator.
-fn is_route_number(w: &str) -> bool {
+pub(crate) fn is_route_number(w: &str) -> bool {
     let digits = w.bytes().take_while(u8::is_ascii_digit).count();
     let rest = &w[digits..];
     (1..=4).contains(&digits)
@@ -333,6 +345,9 @@ fn state_route(t: &[String]) -> Option<(&'static str, usize)> {
 /// has them: not a direction there.
 fn lettered_county_road(t: &[String]) -> Option<&str> {
     let (last, words) = t.split_last()?;
+    if last.len() > 3 || words.is_empty() {
+        return None;
+    }
     let words: Vec<&str> = words
         .iter()
         .map(|w| lookup(ABBREVIATIONS, w).unwrap_or(w))
@@ -340,8 +355,7 @@ fn lettered_county_road(t: &[String]) -> Option<&str> {
     let county = DESIGNATORS
         .iter()
         .any(|(d, short)| *short == "cr" && d[0] != "co" && *d == words);
-    let letters = last.len() <= 3
-        && last.bytes().all(|b| b.is_ascii_lowercase())
+    let letters = last.bytes().all(|b| b.is_ascii_lowercase())
         && !matches!(
             last.as_str(),
             "ne" | "nw" | "se" | "sw" | "nb" | "sb" | "eb" | "wb"
@@ -354,20 +368,26 @@ fn lettered_county_road(t: &[String]) -> Option<&str> {
 /// shortened ("State Route 161", "OH 161" → "sr 161"), and directions moved to the end and
 /// sorted, so "N High St" and "High Street North" agree.
 pub fn street_key(name: &str) -> String {
-    let raw = tokens(name);
+    key_words(tokens(name)).0.join(" ")
+}
+
+/// The words of a name's [`street_key`], from its [`tokens`], and the code of the state or
+/// province whose route it is ([`state_route`]).
+fn key_words(mut raw: Vec<String>) -> (Vec<String>, Option<&'static str>) {
+    let route = state_route(&raw);
+    let code = route.map(|(code, _)| code);
     if let Some(letter) = lettered_county_road(&raw) {
-        return format!("cr {letter}");
+        return (vec!["cr".to_owned(), letter.to_owned()], code);
     }
-    let rewritten = state_route(&raw).map(|(_, n)| format!("sr {}", raw[n..].join(" ")));
-    let name = rewritten.as_deref().unwrap_or(name);
-    let (dirs, words): (Vec<String>, Vec<String>) = street_tokens(name)
-        .into_iter()
-        .partition(|w| is_direction(w));
-    let mut dirs = dirs;
+    if let Some((_, number)) = route {
+        raw.splice(..number, ["sr".to_owned()]);
+    }
+    let (mut dirs, words): (Vec<String>, Vec<String>) =
+        canonical(raw).into_iter().partition(|w| is_direction(w));
     dirs.sort_unstable();
     let mut t = designator(words);
     t.extend(dirs);
-    t.join(" ")
+    (t, code)
 }
 
 /// The search tokens of a name, as both the index and the query use them: the words of its
@@ -377,16 +397,18 @@ pub fn street_key(name: &str) -> String {
 /// word, as in French elision ("l'Église" gives "l", "eglise"); any other joins it, so
 /// "Tim's" gives "tims" rather than "tim" and "s".
 pub fn search_tokens(name: &str) -> Vec<String> {
-    let text = without_apostrophes(name);
-    let mut out: Vec<String> = Vec::new();
-    for w in street_key(&text).split(' ').filter(|w| !w.is_empty()) {
-        if !out.iter().any(|o| o == w) {
-            out.push(w.to_owned());
+    let raw = match name.contains(['\'', '’']) {
+        true => tokens(&without_apostrophes(name)),
+        false => tokens(name),
+    };
+    let (words, code) = key_words(raw);
+    let mut out: Vec<String> = Vec::with_capacity(words.len() + 1);
+    for w in words {
+        if !out.contains(&w) {
+            out.push(w);
         }
     }
-    if let Some((code, _)) = state_route(&tokens(&text)) {
-        out.push(code.to_owned());
-    }
+    out.extend(code.map(str::to_owned));
     out
 }
 

@@ -239,7 +239,8 @@ pub fn decode_entries(sent: &[u8]) -> io::Result<Vec<Decoded>> {
         if *first as usize != out.len() {
             return Err(invalid("SENT block out of order"));
         }
-        for e in omp_core::search::decode_entries(b)? {
+        let entries = omp_core::search::decode_entries(b)?;
+        for e in (0..entries.len()).filter_map(|i| entries.get(i)) {
             out.push(Decoded {
                 kind: Kind::from_code(e.kind as u8).ok_or_else(|| invalid("bad kind"))?,
                 class: e.class,
