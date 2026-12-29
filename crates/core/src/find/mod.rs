@@ -456,7 +456,7 @@ impl Session<'_> {
                 .sum::<usize>()
             + r.name_ids
                 .iter()
-                .map(|(k, v)| 48 + k.len() + 4 * (v.ids.len() + v.loose.len()))
+                .map(|(k, v)| 48 + k.len() + 4 * v.sets().map(Vec::len).sum::<usize>())
                 .sum::<usize>()
             + r.localities
                 .values()

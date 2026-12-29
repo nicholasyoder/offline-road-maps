@@ -11,7 +11,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 | 9.3 Road segments in columns | **Done** 2026-12-28 |
 | 9.4 The smaller sections | **Done** 2026-12-28 |
 | 9.5 Check the regions | **Done** 2026-12-28 |
-| 9.6 Fetch again and rebuild North America | In progress: downloading |
+| 9.6 Fetch again and rebuild North America | In progress: built and checked; the old laptops, a stick and the release are open |
 
 ## How it is tested
 
@@ -131,10 +131,54 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 
 ## 9.6 Fetch again and rebuild North America
 
-- [ ] Fetch the newest data into a separate folder, so the inputs of 2026-10-01 stay until the new map is checked.
-- [ ] Build and `verify`.
-- [ ] The North America query, address and route sets; the size and speed of 8.4's search; the home view.
-- [ ] Sizes in the roadmap, the README, BUILDING.md and the format's description.
-- [ ] The old laptops: **z12's speed and memory** (9.2), then the usual flights and searches.
+> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. Open: the old laptops, a real stick, the release.
+
+- [x] Fetch the newest data into a separate folder (`$OMP_WORK/refresh`), so the inputs of 2026-10-01 stay until the new map is checked.
+- [x] Build and `verify`.
+- [x] The North America query, address and route sets; the size and speed of 8.4's search; the home view.
+- [x] Sizes in the roadmap, the README, BUILDING.md and the format's description.
+- [ ] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
 - [ ] A real stick.
 - [ ] Release 1.1.0.
+
+**The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
+
+**The build.** 28 min 35 s, peak 9,997 MiB, 16.0 GiB of temporary files; `verify` passes. The manifest in the pack says builder 1.0.0, as it was built before the version changed.
+
+| MiB | Before | After |
+|---|---:|---:|
+| Roads | 1,837 | 1,842 |
+| Water | 1,779 | 1,109 |
+| Land cover | 1,255 | 731 |
+| Waterways | 1,158 | 553 |
+| Hierarchy (`RCHE`) | 880 | 628 |
+| Segments (`RGEO`) | 1,254 | 732 |
+| Tile index (`TIDX`) | 67 | 16 |
+| Entries (`SENT`) | 196 | 137 |
+| Search lists (`SPST`) | 48 | 60 |
+| **Pack** | **9,414** | **6,693** |
+
+The data is three months newer and the ocean is clipped, so not all of the difference is phase 9's.
+
+**The sets**, beside the October pack with the code of 8.5, the last that reads it:
+
+| Set | October pack | New pack |
+|---|---|---|
+| Hand-written queries, first / top 5 | 40 / 43 of 44 | 42 / 44 of 45 |
+| 1,000 addresses of the October pack, first at its point / the same address | 966 / 981 | 946 / 967 |
+| 1,000 addresses of its own | 966 / 981 | 968 / 988 |
+| "What's here" at its own addresses | 995 | 996 |
+| Routes | – | 72 of 72 |
+| 40 random routes and their variants that differ from Dijkstra | – | 0 |
+
+- **The address set is redrawn.** On the old one the new pack finds 20 fewer, because towns and streets have other names now. Of the 16 that found nothing right, most were corrected ("Cincinnati Ham Oh" is Cincinnati, "2634 W ST" is on West 1st Street). Some are a matter of taste: Ancaster is Hamilton, and one address in Soddy-Daisy has its county for a town.
+- **Reads.** The query set reads 96 MiB instead of 177 and the address set 2.6 GiB instead of 3.5.
+- **Fixed: "Autoroute 40" gave Route 40 in California.** Since 8.4 every numbered route is posted under `route`, and with thousands of routes 40 the 300 looked at left out Quebec's. The ones with the word as written are now looked at too. This is in the search, not the pack. The rebuilt regions were too small to show it.
+- **Worse: "1600 Pennsylvania Avenue"** with no town gives streets of just that name (Southport, New York first) before Washington's, whose names end in Northwest and Southeast. With ", Washington" the White House is first. Before, the first was 1600 Pennsylvania Avenue Southeast.
+- **Home.** The app opens on the continent, from British Columbia to Guatemala, and uses 223 MiB there.
+
+**Found on the way, not fixed:**
+
+- The ocean ends at the outline of the extract, in steps, and is drawn as land beyond it: in the Atlantic east of the Bahamas and in the Caribbean, on the view the app opens on. That is `--clip-poly`, which saves 87 MiB.
+- OpenAddresses' file for Sandoval County, New Mexico (`us/nm/sandoval/county`) has 1.17 million addresses whose points are all in San Diego County, California. It was the same size in October. They match no street in New Mexico and take up room. `build` could leave out a file whose points are far outside its state.
+- "1324 6th Street, Greeley, CO" is in the pack, at its point, but the search says the number is not found. It did not find it in the October pack either.

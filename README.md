@@ -5,10 +5,10 @@ Road maps, search and driving directions for the whole of North America that wor
 ![The app window with a three-stop route, its alternatives and directions](docs/img/window.png)
 
 - **Map:** detailed street maps built from [OpenStreetMap](https://www.openstreetmap.org/) data and stored in compact map packs, with several built-in styles.
-- **Search:** places, streets and addresses (151 million in the North America pack), as you type.
+- **Search:** places, streets and addresses (150 million in the North America pack), as you type.
 - **Routes:** car routes with alternatives, turn-by-turn directions, saved trips and pushpins.
 - **Print:** a route's map and directions to a printer or a PDF.
-- **Portable:** the program, the maps, and your settings, trips and pins live in one folder that works on both Windows and Linux. All of North America, with the program, is under 10 GB.
+- **Portable:** the program, the maps, and your settings, trips and pins live in one folder that works on both Windows and Linux. All of North America, with the program, is about 7 GB.
 
 | Street map | Night style | Print |
 |---|---|---|
@@ -16,7 +16,7 @@ Road maps, search and driving directions for the whole of North America that wor
 
 ## Get it
 
-You build it yourself: the program from this repository, and the maps from open data. The maps for all of North America are about 9 GB, far too large for the git repository, so there is no download of them. The result is one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
+You build it yourself: the program from this repository, and the maps from open data. The maps for all of North America are about 7 GB, far too large for the git repository, so there is no download of them. The result is one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
 
 It needs a reasonably modern computer and an internet connection for the one-time download of the map data, and you run a few commands in a terminal. [docs/BUILDING.md](docs/BUILDING.md) goes through it step by step:
 

@@ -33,7 +33,7 @@ StatCan    ┘   → encode tiles → routing graph            (mmap-able, FAT32
 
 ## 2. Does this already exist?
 
-Not quite. **CoMaps**, the community fork of Organic Maps, is the closest, but it is mobile-first and has no trip planner. Its maps, which include buildings and paths, are the size to beat: about 22 GB for the USA and Canada, against 9.9 GB here for all of North America. The rest are unmaintained, server-based, Windows-only or without a real desktop app. So this is built from scratch in Rust, with ideas from CoMaps and Protomaps.
+Not quite. **CoMaps**, the community fork of Organic Maps, is the closest, but it is mobile-first and has no trip planner. Its maps, which include buildings and paths, are the size to beat: about 22 GB for the USA and Canada, against 7.0 GB here for all of North America. The rest are unmaintained, server-based, Windows-only or without a real desktop app. So this is built from scratch in Rust, with ideas from CoMaps and Protomaps.
 
 ## 3. Data sources
 
@@ -50,16 +50,16 @@ The builder merges the address sources by street, number and distance; OSM wins.
 
 ## 4. Size budget
 
-The first target was 6–10 GB. The shipped North America pack is **9,414 MiB (9.9 GB) in 3 files**:
+The first target was 6–10 GB. The North America pack is **6,693 MiB (7.0 GB) in 2 files** (2026-12-28; it was 9,414 MiB in 3 before phase 9):
 
 | Part | MiB |
 |---|---:|
-| Map tiles and their index: roads 1,837, water 1,779, land cover 1,255, waterways 1,158, other 201 | 6,297 |
-| Routing: hierarchy 880, segments 1,254, other 15 | 2,149 |
-| Search, streets and admin areas | about 580 |
-| Addresses (151 million) | about 380 |
+| Map tiles and their index: roads 1,842, water 1,109, land cover 731, waterways 553, other 220 | 4,455 |
+| Routing: segments 732, hierarchy 628, other 15 | 1,376 |
+| Search, streets and admin areas | about 530 |
+| Addresses (150 million) | about 332 |
 
-Phase 9 aims for about **7,000 MiB in 2 files**. No map detail is given up for size (owner, 2026-11-04). The history of the figures is in [size-table.md](dev/size-table.md), the breakdown and options in the [pack-size review](dev/review-2026-12/pack-size.md). A planet would be about 42–50 GiB.
+No map detail is given up for size (owner, 2026-11-04). The history of the figures is in [size-table.md](dev/size-table.md), the breakdown and options in the [pack-size review](dev/review-2026-12/pack-size.md). A planet would be about 42–50 GiB.
 
 Addresses are stored grouped by street, as sorted, delta-encoded runs of house number and offset along the street: about 2 bytes each ([format.md](format.md#addresses)).
 
@@ -104,7 +104,7 @@ Take the steps in order; each is about one session, except 8.0. The order matter
 - *Review 20* is the item's number in the [review](dev/review-2026-12.md). Names like *ui D1* point into its [area reports](dev/review-2026-12/), which have the code locations and evidence. Line numbers there are from 2026-12-26.
 - Size: S = small, M = medium, L = large.
 
-**Waiting for the rebuild.** Four faults are fixed in the code but still in the shipped pack: impossible speeds, main roads skipped when placing a stop, some toll booths, and 87 MiB of ocean and time zones from elsewhere. Building again from the inputs already here, with the command in [BUILDING.md](BUILDING.md#33-all-of-north-america), fixes them at any time without waiting for 9.6.
+**The rebuild** of 2026-12-28 (9.6) also fixes four faults of the October pack: impossible speeds, main roads skipped when placing a stop, some toll booths, and 87 MiB of ocean and time zones from elsewhere.
 
 ### Phase 7: Trips are safe, answers are right (app only)
 
@@ -127,7 +127,7 @@ Test on Ohio, Delaware and Quebec; no North America build yet, except to measure
 - [x] **8.1 Report what is dropped** (S–M; *data F6*). Per stage and source: read, kept, dropped by reason, with samples, in the build's output and compared with the last build. First, because it shows what the rest of the phase gains and may find more. **Done 2026-12-28**: it also found about 650,000 addresses lost because their number holds the unit (added to 8.3).
 - [x] **8.2 Builds that cannot go wrong quietly** (S; review 35, *pipeline 3, 4, 8, 9, 11*, *data F9*). Missing water or time zones is an error; hashes are checked early; a full disk is an error; the unused address layer is not read. One script holds the North America build command. **Done 2026-12-28.**
 - [x] **8.3 Addresses** (M; review 4, 5, 8). Grid house numbers (`N7168`, `28W680`) in the builder, format and query; no more "Cincinnati Ham Oh"; one copy of an address found by two sources. Draw the Ohio address test set again, since it contains the bad names. Units written into the number. **Done 2026-12-28.**
-- [x] **8.4 Search index** (M–L; review 6, 7, 10, 11, section 6). "SR 1" and "Route 1" for every state and province; "Elm Court" finds the exact name anywhere, with token lists that know whether they are complete; theme parks, zoos, museums, stadiums and airport codes; each block's first key stored. **Done 2026-12-28**; the size and speed on North America are to be measured in 9.6.
+- [x] **8.4 Search index** (M–L; review 6, 7, 10, 11, section 6). "SR 1" and "Route 1" for every state and province; "Elm Court" finds the exact name anywhere, with token lists that know whether they are complete; theme parks, zoos, museums, stadiums and airport codes; each block's first key stored. **Done 2026-12-28**; on North America in [9.6](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america).
 - [x] **8.5 Areas and roads** (M; review 9, 12, section 6). Parks and lakes with a piece outside the extract are kept; the `polylabel` cap (R12); truck stops are not streets; `only_*` restrictions that ban every exit; winter roads; a count of ignored speeds. One shared rule for streets and for assembling relations. **Done 2026-12-28**; roads closed at times are counted, not avoided.
 
 ### Phase 9: Format 1.0, smaller packs, the rebuild
@@ -136,10 +136,10 @@ Results: [phase9-plan.md](dev/phase9-plan.md).
 
 - [x] **9.1 Format 1.0** (S; review 3, 22). Read only the current format and delete the code for older ones. Add a "home" rectangle to `META`, so North America no longer opens on the whole world. A hash over each section's block index (*format 5*). *Verify map* goes on after a read error and lists every damaged part (*format 7*). All further format changes in 8 and 9 go into 1.0. **Done 2026-12-28**.
 - [ ] **9.2 Fewer zoom levels** (M; review 14–16). Waterways to z13; water and land cover to z12 with z13's detail; no unused names. About −1,700 MiB. *Measure z12 speed and memory on the old laptops before keeping the second one.*
-- [x] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless. **Done 2026-12-28**; by a sample, −525 MiB on North America.
-- [x] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless. **Done 2026-12-28**; by Ohio's and Quebec's shares, −390 MiB.
+- [x] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless. **Done 2026-12-28**; −522 MiB on North America.
+- [x] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless. **Done 2026-12-28**; the hierarchy alone lost 252 MiB on North America.
 - [x] **9.5 Check the regions** (S). Ohio, Quebec and Delaware built with everything in 8 and 9: all check sets, damage test, sizes against the review's. **Done 2026-12-28** ([results](dev/phase9-plan.md#95-check-the-regions)).
-- [ ] **9.6 Fetch again and rebuild North America.** `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
+- [ ] **9.6 Fetch again and rebuild North America.** *Built, verified and checked 2026-12-28 ([results](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america)); the old laptops, a real stick and the release are open.* `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
 
 The tile range coder (review 19: about −780 MiB, decoding 4–7× slower, L) is left out unless size still matters after this.
 

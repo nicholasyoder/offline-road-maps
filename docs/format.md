@@ -34,7 +34,7 @@ Status of each part:
 
 A pack is a directory containing **chunk files** named `<name>.omp.000`, `<name>.omp.001`, …, three decimal digits, in order. `<name>` is free (e.g. `north-america-2026-10`). A pack that fits in one chunk still uses the `.000` suffix.
 
-Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack is about 9.2 GiB (2026-11), so it needs three chunks.
+Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack is about 6.5 GiB (2026-12), so it needs two chunks.
 
 **Layout of each chunk file:**
 - Bytes `0..4096`: the **chunk page**. In chunk 0 it holds the pack header; in every other chunk, a chunk header. Both are described below.
@@ -46,7 +46,7 @@ Chunks exist because FAT32, the default format of most USB drives, caps a file a
 - **Contiguous** (flag bit 0 clear): the section lies inside one chunk, so one positioned read gets it, or any part of it. If it would cross a boundary, the writer starts it at the next chunk instead. A contiguous section can be at most `chunk_capacity` long.
 - **Spanning** (flag bit 0 set): the section may cross chunk boundaries, but none of its **records** does. The section defines what a record is (one tile for `TDAT`, one zstd block for `ASTR`). The writer pads with zero bytes before a record that would cross a boundary, and the section's own index points past the padding. The reader reads one record at a time and never sees a boundary.
 
-The tile data of a continent is several GiB, so it must be spanning. So are the larger routing sections (`RCHE` and `RGEO` are over 1 GiB each for North America), whose records are their blocks, so that none of them pads to the next chunk. The other sections are under 1 GiB for North America and are contiguous.
+The tile data of a continent is several GiB, so it must be spanning. So are the larger routing sections (`RCHE` and `RGEO` are 0.6 and 0.7 GiB for North America), whose records are their blocks, so that none of them pads to the next chunk. The other sections are under 1 GiB for North America and are contiguous.
 
 **Alignment.** Every section starts at a virtual offset that is a multiple of 4096. The reader uses positioned reads, never `mmap` (a stick pulled out is then a read error, not a crash). The gap before it is zero-filled.
 
@@ -107,7 +107,7 @@ Each section ID appears at most once. Sections do not overlap. The table itself 
 
 ## Checksums
 
-Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 9 GiB from a USB 2 drive would take minutes. Instead:
+Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 6.5 GiB from a USB 2 drive would take minutes. Instead:
 - The header, the chunk headers and the section table are checked on every open. They are small.
 - A **"Verify pack"** command hashes every section and reports any that fail. The app suggests running it after copying a pack, and when a decode fails. It goes on after a section that cannot be read and lists every damaged one.
 - **The indexes** of the blocked sections, of `RCHE` and of `TIDX` have a hash of their own, checked when they are read: a flipped bit there would send the reader to a wrong block, and blocks have no checksum.
@@ -221,7 +221,7 @@ The compressed layer payloads, one **record per tile**, with the tile's layers b
 
 ### `TIDX`: tile index (contiguous)
 
-Sparse and Hilbert-ordered (decision 7). For North America it is some 30 MiB over all zooms (0.5% of tile bytes); dense offset arrays over each zoom's bounding box would be 3.2 GiB, because most cells are empty (95% of Quebec's z14 bounding box).
+Sparse and Hilbert-ordered (decision 7). For North America it is 16 MiB over all zooms (0.4% of tile bytes); dense offset arrays over each zoom's bounding box would be 3.2 GiB, because most cells are empty (95% of Quebec's z14 bounding box).
 
 ```
 TIDX       = zoom_dir[15]  dict_length:u32  hash:u64  dict  (directory block*)[15]

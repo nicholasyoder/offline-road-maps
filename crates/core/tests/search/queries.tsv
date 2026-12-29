@@ -275,6 +275,7 @@ north america	addresses	100 E Broad St, Columbus, OH 43215, USA	-	5	address	100 
 north america	rebuild	Elm Court	-	5	street	Elm Court	-	-
 north america	rebuild	Oak Lane	-	5	street	Oak Lane	-	-
 north america	rebuild	Autoroute 40	-	5	street	Autoroute	46.0,-73.0	250000
+north america	rebuild	Autoroute 20	-	5	street	Autoroute	46.0,-73.0	400000
 north america	rebuild	Route 1, Delaware	-	5	street	-	39.0,-75.5	90000
 # Postal codes against towns, coordinates, a unit first (roadmap step 7.7).
 ohio	zip	2525 E Main St, Columbus, 43209	-	5	address	2525 East Main	39.957,-82.931	300

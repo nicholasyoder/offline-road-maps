@@ -129,6 +129,9 @@ impl Read {
 /// The entries a name's tokens give. Those of one set are in the next too.
 #[derive(Default)]
 pub(super) struct NameIds {
+    /// Those of `exact` holding the generic words as written, when there are too many of it as
+    /// well: "Autoroute 40" of all the routes 40.
+    pub(super) written: Vec<u32>,
     /// Those holding the generic tokens too ("Elm Court" of all the Elms), when there are so
     /// many in `ids` that the most important of them may leave it out.
     pub(super) exact: Vec<u32>,
@@ -142,7 +145,7 @@ pub(super) struct NameIds {
 impl NameIds {
     /// The sets to take candidates from.
     pub(super) fn sets(&self) -> impl Iterator<Item = &Vec<u32>> {
-        [&self.exact, &self.ids, &self.loose]
+        [&self.written, &self.exact, &self.ids, &self.loose]
             .into_iter()
             .filter(|l| !l.is_empty())
     }
@@ -342,6 +345,16 @@ impl Run<'_> {
                 exact = Some(intersect(of, &generic));
             }
             out.exact = exact.unwrap_or_default();
+            if out.exact.len() > self.b.per_region
+                && qs.iter().any(|q| q.generic && !q.or.is_empty())
+            {
+                let mut written = out.exact.clone();
+                for q in qs.iter().filter(|q| q.generic) {
+                    let ids = self.postings(&q.text, limit)?.map(|l| l.ids);
+                    written = intersect(&written, &ids.unwrap_or_default());
+                }
+                out.written = written;
+            }
         }
         Ok(out)
     }

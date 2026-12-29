@@ -1207,35 +1207,38 @@ fn query_set_on_the_test_pack() {
     }
 }
 
-/// More streets named Elm than a search looks at: the word that says which one chooses
-/// among them, though the lists of such words are long.
+/// More streets of a like name than a search looks at: the word that says which one chooses
+/// among them, though the lists of such words are long, and though "Autoroute 40" may be any
+/// route 40.
 #[test]
 fn the_exact_name_is_found_among_very_many() {
     use crate::find::Request;
-    let mut f = fixture();
-    let street = f.entries.iter().find(|e| e.kind == Kind::Street).unwrap();
-    let named = |name: &str, importance: u8, i: u32| Entry {
-        name: name.into(),
-        alts: Vec::new(),
-        importance,
-        p: [street.p[0] + (i << 12), street.p[1]],
-        ..street.clone()
-    };
-    let mut entries: Vec<Entry> = (0..700).map(|i| named("Elm Street", 120, i)).collect();
-    entries.push(named("Elm Court", 60, 0));
-    entries.sort_by_key(|e| search::order_key(e.importance, e.p));
-    f.entries = entries;
-    let dir = tempfile::tempdir().unwrap();
-    let s = Search::open(write_pack(dir.path(), &sections(&f, 16)))
-        .unwrap()
-        .unwrap();
-    for prefix in [true, false] {
-        let req = Request {
-            prefix,
-            ..Request::new("Elm Court")
+    for (many, one) in [("Elm Street", "Elm Court"), ("US 40", "Autoroute 40")] {
+        let mut f = fixture();
+        let street = f.entries.iter().find(|e| e.kind == Kind::Street).unwrap();
+        let named = |name: &str, importance: u8, i: u32| Entry {
+            name: name.into(),
+            alts: Vec::new(),
+            importance,
+            p: [street.p[0] + (i << 12), street.p[1]],
+            ..street.clone()
         };
-        let hits = s.find(&req).unwrap();
-        assert_eq!(hits[0].name, "Elm Court", "typing: {prefix}");
+        let mut entries: Vec<Entry> = (0..700).map(|i| named(many, 120, i)).collect();
+        entries.push(named(one, 60, 0));
+        entries.sort_by_key(|e| search::order_key(e.importance, e.p));
+        f.entries = entries;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Search::open(write_pack(dir.path(), &sections(&f, 16)))
+            .unwrap()
+            .unwrap();
+        for prefix in [true, false] {
+            let req = Request {
+                prefix,
+                ..Request::new(one)
+            };
+            let hits = s.find(&req).unwrap();
+            assert_eq!(hits[0].name, one, "typing: {prefix}");
+        }
     }
 }
 
