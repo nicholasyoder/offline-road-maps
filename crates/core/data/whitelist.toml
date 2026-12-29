@@ -196,6 +196,7 @@ classes = [
   { name = "hotel", tags = { tourism = ["hotel", "motel"] }, minzoom = 13 },
   { name = "restaurant", tags = { amenity = "restaurant" }, minzoom = 14 },
   { name = "fast_food", tags = { amenity = "fast_food" }, minzoom = 14 },
+  { name = "cafe", tags = { amenity = "cafe" }, minzoom = 14 },
   { name = "hospital", tags = { amenity = "hospital" }, minzoom = 11 },
   { name = "airport", tags = { aeroway = "aerodrome" }, minzoom = 9 },
   { name = "campground", tags = { tourism = ["camp_site", "caravan_site"] }, minzoom = 12 },

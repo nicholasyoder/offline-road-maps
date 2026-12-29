@@ -616,7 +616,7 @@ fn badge(pen: &mut Flatten, w: f32, h: f32) {
 pub struct Icon(u8);
 
 /// The icons by their name in the style, and their Maki SVG.
-const ICONS: [(&str, &str); 11] = [
+const ICONS: [(&str, &str); 12] = [
     ("airport", include_str!("../data/icons/airport.svg")),
     ("hospital", include_str!("../data/icons/hospital.svg")),
     ("rest_area", include_str!("../data/icons/picnic-site.svg")),
@@ -630,6 +630,7 @@ const ICONS: [(&str, &str); 11] = [
     ("hotel", include_str!("../data/icons/lodging.svg")),
     ("restaurant", include_str!("../data/icons/restaurant.svg")),
     ("fast_food", include_str!("../data/icons/fast-food.svg")),
+    ("cafe", include_str!("../data/icons/cafe.svg")),
     ("parking", include_str!("../data/icons/parking.svg")),
 ];
 

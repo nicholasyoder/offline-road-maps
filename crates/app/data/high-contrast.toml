@@ -462,6 +462,13 @@ label = { size = 10, priority = 15, minzoom = 16 }
 
 [[rule]]
 layer = "pois"
+class = "cafe"
+icon = "cafe"
+icon_color = "#1a1a1a"
+label = { size = 10, priority = 15, minzoom = 16 }
+
+[[rule]]
+layer = "pois"
 class = "parking"
 icon = "parking"
 icon_color = "#1a1a1a"

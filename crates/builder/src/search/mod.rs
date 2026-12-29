@@ -177,7 +177,7 @@ pub fn poi_importance(class: &str) -> u8 {
         "hotel" | "campground" => 95,
         "fuel" => 90,
         "restaurant" => 85,
-        "fast_food" => 80,
+        "fast_food" | "cafe" => 80,
         "charging_station" => 75,
         "parking" => 50,
         _ => 60,
@@ -189,7 +189,7 @@ pub fn poi_importance(class: &str) -> u8 {
 fn is_business(class: &str) -> bool {
     matches!(
         class,
-        "fuel" | "charging_station" | "hotel" | "restaurant" | "fast_food"
+        "fuel" | "charging_station" | "hotel" | "restaurant" | "fast_food" | "cafe"
     )
 }
 

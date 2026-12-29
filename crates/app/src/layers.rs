@@ -43,7 +43,7 @@ impl Default for Layers {
 /// POI classes by group; classes in no group are "other".
 const FUEL: &[&str] = &["fuel", "charging_station"];
 const LODGING: &[&str] = &["hotel", "campground"];
-const FOOD: &[&str] = &["restaurant", "fast_food"];
+const FOOD: &[&str] = &["restaurant", "fast_food", "cafe"];
 
 impl Layers {
     /// The toggles with their names in the Map tab, in two groups: the map's, then the

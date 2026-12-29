@@ -43,6 +43,7 @@ impl Icons {
                 "rest_area" | "parking" => "🅿",
                 "hotel" => "🏨",
                 "restaurant" | "fast_food" => "🍴",
+                "cafe" => "☕",
                 "hospital" => "🏥",
                 "airport" => "✈",
                 "campground" => "⛺",

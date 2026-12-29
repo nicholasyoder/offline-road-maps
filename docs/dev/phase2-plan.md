@@ -496,7 +496,7 @@ Settled by the owner (2026-10-25):
 5. **Postcodes** (2.3): searchable, as a point at the centroid of their addresses. They are shown with addresses only if storing one per street turns out small.
    - *Measured in 2.3:* one per street with exceptions costs 7.6 MiB for North America (one per address 8.9 MiB), so they are shown; stored per street with exceptions in step 2.4.
 6. **Alternative names** (2.3): `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` and `brand` are searchable; only `name` is displayed.
-7. **No search-only POIs.** Search covers the POIs that are on the map. A larger POI set is left for later, once the final pack sizes are known, and would be added to the map and search together ([roadmap](../roadmap.md#later-or-optional)).
+7. **No search-only POIs.** Search covers the POIs that are on the map. (Cafés joined both on 2026-12-29, [phase 9](phase9-plan.md#96-fetch-again-and-rebuild-north-america).) A larger POI set is left for later, once the final pack sizes are known, and would be added to the map and search together ([roadmap](../roadmap.md#later-or-optional)).
 8. **"What's here" on right-click** (2.8), so left click stays for panning.
 
 Settled by the owner after 2.9 (2026-10-26):
