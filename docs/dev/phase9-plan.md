@@ -11,7 +11,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 | 9.3 Road segments in columns | **Done** 2026-12-28 |
 | 9.4 The smaller sections | **Done** 2026-12-28 |
 | 9.5 Check the regions | **Done** 2026-12-28 |
-| 9.6 Fetch again and rebuild North America | In progress: built, checked and run on the laptops, built again with the whole ocean and cafés, and checked; the release is open |
+| 9.6 Fetch again and rebuild North America | **Done** 2026-12-29 |
 
 ## How it is tested
 
@@ -131,7 +131,7 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 
 ## 9.6 Fetch again and rebuild North America
 
-> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. The laptops have run it from the stick. **2026-12-29: built again** with the whole ocean and cafés, **6,752 MiB**, and checked. Open: the release, after a last look on a laptop.
+> **Done 2026-12-29**, programs of `79244e0`, released as 1.1.0. Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. The laptops have run it from the stick. **2026-12-29: built again** with the whole ocean and cafés, **6,752 MiB**, checked, and run on the laptops. Open: the slowest keystrokes on the E6430 are just over phase 2's target ([below](#the-last-build-on-the-laptops)).
 
 - [x] Fetch the newest data into a separate folder (`$OMP_WORK/refresh`), so the inputs of 2026-10-01 stay until the new map is checked.
 - [x] Build and `verify`.
@@ -140,7 +140,7 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 - [x] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
 - [x] A real stick.
 - [x] Build North America once more, with the whole ocean (`--all-ocean`) and what the laptops decide about z12.
-- [ ] Release 1.1.0.
+- [x] Release 1.1.0: the tag `v1.1.0` and a GitHub release with the Windows and Linux programs in one zip, without a map.
 
 **Decided 2026-12-28 (owner).** The ocean is kept whole, about 85 MiB, since the pack has shrunk so much: `build --all-ocean`, which `tools/build-north-america.sh` now gives. The rebuild waits until the laptops are done. The October inputs and pack stay on the data disk for now, for reference.
 
@@ -176,7 +176,7 @@ The E6430's third z12 run is left out: its screen went blank and the app drew on
 
 - Since 8.3 and 8.4 every candidate's name was split into words up to five times, for lettered county roads, states' routes and numbered routes. Now it is split once, and only a name with a number is looked at as a route.
 - A keystroke unpacks some 240 blocks of entries and made strings of every name in them; a quarter of the time was `malloc` and `free`. The names now stay as stored and only the entries asked for become strings. More blocks fit in the same 12 MiB, so a quarter less is read. Of a larger cache, 24 MiB would give another 10%; not taken.
-- The pack is not affected: all 14.6 million entries and the words of their 16.8 million names are the same with the old and the new code. The query and address sets give the same answers on North America, in 28 instead of 46 ms (p50). Not yet timed on the laptops.
+- The pack is not affected: all 14.6 million entries and the words of their 16.8 million names are the same with the old and the new code. The query and address sets give the same answers on North America, in 28 instead of 46 ms (p50). On the laptops: [below](#the-last-build-on-the-laptops).
 
 **Two wrong results seen in the flights**, the same in November:
 
@@ -188,6 +188,20 @@ The E6430's third z12 run is left out: its screen went blank and the app drew on
 - **Sets:** 45 of 48 queries first and 47 in the first 5 (three are new: "45201", "Tim Hortons Kingston", "Starbucks Seattle"); addresses 967 at their point and 987 the same address, "what's here" 996; routes 72 of 72; 40 random routes and their variants do not differ from Dijkstra.
 - One address fewer than the day before, "2809 Hamilton Drive, Graford, TX": its street is at the edge of the 400,000 entries of a word's list that a keystroke reads. The search after a pause finds it, 0.3 s in all; there both packs give 971 / 991.
 - **The ocean** is whole from the Bahamas to Trinidad. Seen, not fixed: hair-thin lines of land beside a few islands (Andros), where the ocean's data is cut into squares.
+
+### The last build on the laptops
+
+2026-12-29, from the stick, by the owner, who also used the app by hand and found nothing wrong. Logs in [baselines/9.6/final](baselines/9.6/final). The E6430 ran twice: with the Debian disk, and with the Windows 10 disk of November's test back in. All 9 flights ended well. One warm run each:
+
+| Warm | Keystroke p50 / p95 | 2026-12-28, before the search fix | November | Frame p95 (November) | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Latitude 7490, Windows 11 | 65.8 / 389 ms | 141.6 / 568 ms | 99.9 / 381 ms | 9.96 ms (11.8) | 548 MiB |
+| E6430, Windows 10 | 49.9 / 289 ms | – | 63.5 / 233 ms | 16.53 ms (16.34) | 3,767 MiB (3,910 in November) |
+| E6430, Debian 13 | 49.8 / 231 ms | 85.5 / 317 ms | – | 18.57 ms | 312 MiB |
+
+- **The search fix holds:** the typical keystroke takes about half as long as the day before, and 21–34% less than in November.
+- **Not better: the slowest keystrokes.** On the E6430 with Windows 10 p95 is 289 ms instead of 233, over phase 2's 250 ms. It comes from long addresses: "8723 River Road, Amar" has a p95 of 397 ms instead of 284. The other searches are level or faster than in November. Not looked into.
+- The "cold" runs were not cold for the search (it opened in about 60 ms instead of 760–1,100), so they are not compared.
 
 **The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
 

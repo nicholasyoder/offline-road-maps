@@ -16,7 +16,7 @@ Road maps, search and driving directions for the whole of North America that wor
 
 ## Get it
 
-You build it yourself: the program from this repository, and the maps from open data. The maps for all of North America are about 7 GB, far too large for the git repository, so there is no download of them. The result is one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
+The program for Windows and Linux is on the [releases page](https://github.com/nicholasyoder/offline-road-maps/releases). The maps you build yourself from open data: all of North America is about 7 GB, too large to offer there, so there is no download of them. The result is one folder (or USB stick) that holds the program and the maps, and runs on Windows and Linux with nothing to install.
 
 It needs a reasonably modern computer and an internet connection for the one-time download of the map data, and you run a few commands in a terminal. [docs/BUILDING.md](docs/BUILDING.md) goes through it step by step:
 

@@ -139,7 +139,7 @@ Results: [phase9-plan.md](dev/phase9-plan.md).
 - [x] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless. **Done 2026-12-28**; −522 MiB on North America.
 - [x] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless. **Done 2026-12-28**; the hierarchy alone lost 252 MiB on North America.
 - [x] **9.5 Check the regions** (S). Ohio, Quebec and Delaware built with everything in 8 and 9: all check sets, damage test, sizes against the review's. **Done 2026-12-28** ([results](dev/phase9-plan.md#95-check-the-regions)).
-- [ ] **9.6 Fetch again and rebuild North America.** *Built, verified and checked 2026-12-28 ([results](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america)); run on the old laptops from a stick; built again 2026-12-29 with the whole ocean and cafés, and checked; the release is open.* `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
+- [x] **9.6 Fetch again and rebuild North America.** `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0. **Done 2026-12-29** ([results](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america)): 6,752 MiB with the whole ocean and cafés, run on the old laptops, released as 1.1.0.
 
 The tile range coder (review 19: about −780 MiB, decoding 4–7× slower, L) is left out unless size still matters after this.
 

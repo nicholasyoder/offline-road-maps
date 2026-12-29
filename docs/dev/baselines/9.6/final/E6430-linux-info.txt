@@ -1,0 +1,9 @@
+Linux E6430 6.12.116+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.116-1 (2026-11-07) x86_64 GNU/Linux
+
+CPU(s):                                  4
+Model name:                              Intel(R) Core(TM) i5-3380M CPU @ 2.90GHz
+CPU(s) scaling MHz:                      96%
+
+MemTotal:        8040760 kB
+
+00:02.0 VGA compatible controller: Intel Corporation 3rd Gen Core processor Graphics Controller (rev 09)

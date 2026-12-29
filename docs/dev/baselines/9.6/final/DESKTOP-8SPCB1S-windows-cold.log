@@ -1,0 +1,73 @@
+OfflineRoadMaps 1.1.0: bench bench\north-america.toml on ..\maps\north-america\north-america.omp.000
+adapter: Intel(R) UHD Graphics 620 (Dx12)
+north-america: 21136 frames, interval p50 5.65 / p95 10.54 / max 96.6 ms, cpu p95 2.41 ms, labels p95 1.53 ms
+start-up 828 ms; tiles 1399 loaded + 38 absent, 0 errors; latency p50 18.79 / p95 59.07 ms, read p95 10.95 ms, decode p95 2.19 ms, prepare p95 19.16 ms
+35.6 MiB read; RSS peak 547 MiB; GPU allocator 142 of 196 MiB; tile slabs peak 104 MiB; cache peak 96.0 MiB of 96; idle CPU 0.00% (20 frames)
+idle wake: 21 × C:\Users\runneradmin\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\egui-0.37.0\src\text_selection\visuals.rs:313 
+idle wake: 21 × crates\app\src\app\bench.rs:189 
+search: opened in 66 ms, first keystroke 60.2 ms; 160 keystrokes, latency p50 80.2 / p95 534.8 / max 1120.1 ms; readers hold 43.6 MiB, 430.3 MiB read
+route: 2 stops, 5319.4 km, 3532 min, 17651 points, 38 steps; shown after 4013 ms (trip 2825.8 ms, directions 1144.9 ms)
+what's here: 5 asked, latency p50 55.9 / p95 62.5 / max 62.5 ms
+  continent z3                   114 frames, p95  13.85 ms,   12 tiles, detailed in 92 ms, RSS 347 MiB
+  zoom to z5                     364 frames, p95  12.58 ms,   55 tiles, RSS 388 MiB
+  Manhattan z12                    5 frames, p95  10.94 ms,   15 tiles, detailed in 24 ms, RSS 389 MiB
+  zoom to z15                    439 frames, p95  10.26 ms,   65 tiles, RSS 383 MiB
+  pan to Lower Manhattan         688 frames, p95   8.91 ms,    8 tiles, RSS 364 MiB
+  zoom to z17                    367 frames, p95   8.51 ms,    0 tiles, RSS 365 MiB
+  zoom out to z9                 570 frames, p95  11.43 ms,  128 tiles, RSS 442 MiB
+  Chicago z13                      8 frames, p95  11.40 ms,   24 tiles, detailed in 33 ms, RSS 441 MiB
+  pan to O'Hare                  748 frames, p95   9.68 ms,   50 tiles, RSS 441 MiB
+  Montreal z11                     7 frames, p95  13.41 ms,   21 tiles, detailed in 37 ms, RSS 442 MiB
+  zoom to z14                    398 frames, p95  10.43 ms,   94 tiles, RSS 442 MiB
+  Toronto z10                      8 frames, p95  11.92 ms,   14 tiles, detailed in 44 ms, RSS 448 MiB
+  Toronto to Ottawa z10          720 frames, p95  12.64 ms,   93 tiles, RSS 441 MiB
+  Banff z9                         5 frames, p95  11.54 ms,   10 tiles, detailed in 25 ms, RSS 444 MiB
+  zoom to z12                    437 frames, p95  10.00 ms,  106 tiles, RSS 445 MiB
+  Vancouver z14                    6 frames, p95  10.06 ms,   24 tiles, detailed in 29 ms, RSS 445 MiB
+  Mexico City z12                  8 frames, p95  10.37 ms,    7 tiles, detailed in 36 ms, RSS 446 MiB
+  zoom out to z4                 855 frames, p95  10.71 ms,  251 tiles, RSS 448 MiB
+  San Francisco z5                 3 frames, p95  11.77 ms,   11 tiles, detailed in 13 ms, RSS 448 MiB
+  pan east at z5                1188 frames, p95  10.65 ms,   13 tiles, RSS 448 MiB
+  Arctic z4                        5 frames, p95   9.50 ms,   23 tiles, detailed in 21 ms, RSS 448 MiB
+  zoom to z6                     527 frames, p95   8.63 ms,   62 tiles, RSS 450 MiB
+  Anchorage z11                    6 frames, p95   9.94 ms,   25 tiles, detailed in 20 ms, RSS 450 MiB
+  here: Empire State Building    130 frames, p95   8.01 ms,   15 tiles, detailed in 34 ms, RSS 450 MiB
+    what's here: 60.2 ms (whats_here 58.1 ms) → 10 West 33rd Street, New York, NY 10001; street West 33rd Street, New York; nearby Empire State Building / Sushi teria / NY Skyride; in Manhattan, New York County, New York, United States
+  here: Times Square             111 frames, p95   8.22 ms,    0 tiles, detailed in 4 ms, RSS 450 MiB
+    what's here: 8.6 ms (whats_here 6.4 ms) → 1515 Broadway, New York, NY 10019; street 7th Avenue, New York; nearby Theater District / Manhattan; in Manhattan, New York County, New York, United States
+  here: Vieux-Québec             129 frames, p95   7.90 ms,   14 tiles, detailed in 26 ms, RSS 454 MiB
+    what's here: 54.1 ms (whats_here 53.0 ms) → 2 Rue des Jardins, Québec, QC G1R 4S9; street Rue des Jardins, Québec; nearby Jardins de l'hôtel de ville; in Québec, Agglomération de Québec, Québec, Canada
+  here: Plateau, Montréal        125 frames, p95   8.11 ms,   16 tiles, detailed in 31 ms, RSS 459 MiB
+    what's here: 62.5 ms (whats_here 60.7 ms) → 4311 Rue Saint-Denis, Montréal, QC H2J 2K9; street Rue Saint-Denis, Montréal; nearby Restaurant Azalea; in Montréal, Agglomération de Montréal, Québec, Canada
+  here: Statehouse, Columbus     125 frames, p95   8.02 ms,   14 tiles, detailed in 30 ms, RSS 463 MiB
+    what's here: 55.9 ms (whats_here 52.4 ms) → 1 Capitol Square, Columbus, OH 43215; street East State Street, Columbus; nearby ; in Columbus, Franklin County, Ohio, United States
+  search: address               2756 frames, p95   9.36 ms,   22 tiles, detailed in 4 ms, RSS 515 MiB
+    "1100 E 9th St, Cleveland, OH": 28 keystrokes, p95 722.1 / max 1120.1 ms (find p95 707.0), levels at 298 / 648 / 2777 / 5548 ms, expected at 298 ms (level 0), Enter 9.3 ms → 1100 East 9th Street, Cleveland, Ohio
+  search: address, town cut short  3804 frames, p95   9.76 ms,   11 tiles, detailed in 5 ms, RSS 545 MiB
+    "8723 River Road, Amar": 21 keystrokes, p95 913.2 / max 947.4 ms (find p95 906.0), levels at 913 / 1282 / 3901 ms, expected at 913 ms (level 0), Enter 2997.4 ms → 8723 River Road, Amarillo, Texas (timed out)
+  search: city and state         838 frames, p95  11.25 ms,   20 tiles, detailed in 5 ms, RSS 509 MiB
+    "Springfield, IL": 15 keystrokes, p95 93.5 / max 140.8 ms (find p95 71.1), levels at 141 / 340 / 590 / 2144 ms, Enter 60.6 ms → Springfield, Illinois
+  search: brand and town         696 frames, p95  11.58 ms,   12 tiles, detailed in 4 ms, RSS 510 MiB
+    "Tim Hortons Kingston": 20 keystrokes, p95 230.6 / max 234.1 ms (find p95 224.7), levels at 25 / 287 / 727 / 1101 ms, Enter 8.4 ms → Tim Hortons, Kingston, Ontario
+  search: French                1189 frames, p95   9.39 ms,   20 tiles, detailed in 4 ms, RSS 512 MiB
+    "Rue Sainte-Catherine, Montréal": 30 keystrokes, p95 291.8 / max 426.5 ms (find p95 286.0), levels at 9 / 458 / 568 / 693 ms, Enter 51.9 ms → Rue Sainte-Catherine Ouest, Montréal, Québec
+  search: feature                384 frames, p95  12.52 ms,   25 tiles, detailed in 7 ms, RSS 513 MiB
+    "Lac Saint-Jean": 14 keystrokes, p95 141.6 / max 144.0 ms (find p95 132.3), levels at 56 / 257 / 343 / 391 ms, Enter 22.0 ms → Lac Saint-Jean, Québec
+  search: postcode               277 frames, p95   9.37 ms,   22 tiles, detailed in 8 ms, RSS 513 MiB
+    "45201": 5 keystrokes, p95 141.8 / max 141.8 ms (find p95 138.8), levels at 142 / 299 / 333 / 343 ms, Enter 84.5 ms → 45208, Cincinnati, Ohio
+  search: shared name            407 frames, p95  11.23 ms,   26 tiles, detailed in 6 ms, RSS 514 MiB
+    "London ON": 9 keystrokes, p95 126.3 / max 126.3 ms (find p95 123.1), levels at 126 / 351 / 695 / 978 ms, Enter 71.1 ms → London, Ontario
+  search: street                 790 frames, p95  10.31 ms,   17 tiles, detailed in 5 ms, RSS 514 MiB
+    "Broadway, New York": 18 keystrokes, p95 181.0 / max 210.6 ms (find p95 168.8), levels at 153 / 424 / 1336 / 1997 ms, Enter 79.0 ms → Broadway, New York, New York
+  route: short, Columbus         142 frames, p95  10.85 ms,   20 tiles, detailed in 25 ms, RSS 514 MiB
+    route: 2 stops, 21.6 km, 25 min, 360 points, 9 steps; shown after 116 ms (trip 96.6 ms, directions 13.6 ms)
+  route: short, Montreal         142 frames, p95  11.29 ms,   25 tiles, detailed in 22 ms, RSS 515 MiB
+    route: 2 stops, 24.0 km, 26 min, 272 points, 12 steps; shown after 168 ms (trip 124.7 ms, directions 43.1 ms)
+  route: Cincinnati-Cleveland    178 frames, p95  12.69 ms,   26 tiles, detailed in 107 ms, RSS 521 MiB
+    route: 2 stops, 405.1 km, 292 min, 1638 points, 17 steps; shown after 546 ms (trip 459.2 ms, directions 81.7 ms)
+  route: Halifax-Los Angeles     772 frames, p95   9.31 ms,    0 tiles, detailed in 7 ms, RSS 531 MiB
+    route: 2 stops, 5829.2 km, 3930 min, 19961 points, 51 steps; shown after 2870 ms (trip 1840.6 ms, directions 1023.6 ms)
+  route: 10 stops, Northeast     665 frames, p95  11.02 ms,   21 tiles, detailed in 36 ms, RSS 537 MiB
+    route: 10 stops, 1886.7 km, 1455 min, 10809 points, 142 steps; shown after 3179 ms (trip 2151.4 ms, directions 1020.1 ms)
+report written to results\DESKTOP-8SPCB1S-windows-cold.json
+exit code 0

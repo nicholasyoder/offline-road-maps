@@ -1,0 +1,35 @@
+OfflineRoadMaps 1.1.0: bench bench/north-america-p4.toml on ../maps/north-america/north-america.omp.000
+MESA-INTEL: warning: Ivy Bridge Vulkan support is incomplete
+adapter: Mesa Intel(R) HD Graphics 4000 (IVB GT2) (Gl)
+bench: print page opened
+bench: preview done in 517 ms: Ok(())
+bench: saving the PDF at 300 dpi
+bench: PDF done in 739 ms: Ok(())
+bench: print page opened
+bench: preview done in 452 ms: Ok(())
+bench: saving the PDF at 360 dpi
+bench: PDF done in 875 ms: Ok(())
+bench: print page opened
+bench: preview done in 514 ms: Ok(())
+bench: saving the PDF at 360 dpi
+bench: PDF done in 2041 ms: Ok(())
+north-america-p4: 3216 frames, interval p50 16.69 / p95 17.18 / max 59.3 ms, cpu p95 1.52 ms, labels p95 0.00 ms
+start-up 244 ms; tiles 46 loaded + 0 absent, 0 errors; latency p50 87.68 / p95 255.36 ms, read p95 0.20 ms, decode p95 2.86 ms, prepare p95 46.11 ms
+2.5 MiB read; RSS peak 315 MiB; GPU allocator - MiB; tile slabs peak 32 MiB; cache peak 25.3 MiB of 96; idle CPU 0.10% (0 frames)
+idle wake: 1 × crates/app/src/app/bench.rs:189 
+  continent z4                    65 frames, p95  16.99 ms,   21 tiles, detailed in 100 ms, RSS 151 MiB
+  route: coast to coast, 5 stops, schedule   435 frames, p95  16.94 ms,    0 tiles, detailed in 17 ms, RSS 215 MiB
+    route: 5 stops, 4808.6 km, 3290 min, 18138 points, 90 steps; shown after 1883 ms (trip 1372.3 ms, directions 500.8 ms); 6 alternatives shown after 3358 ms
+  print: map at 300 dpi          316 frames, p95  16.97 ms,    0 tiles, detailed in 17 ms, RSS 231 MiB
+    print map at 300 dpi: preview 517 ms, PDF 739 ms (2042 KiB); RSS MiB before 215, preview 227, peak 255, after 231
+  print: map at 360 dpi          321 frames, p95  17.14 ms,    0 tiles, detailed in 16 ms, RSS 236 MiB
+    print map at 360 dpi: preview 452 ms, PDF 875 ms (2513 KiB); RSS MiB before 231, preview 235, peak 270, after 236
+  print: directions at 360 dpi   392 frames, p95  17.15 ms,    0 tiles, detailed in 17 ms, RSS 269 MiB
+    print directions at 360 dpi: preview 514 ms, PDF 2041 ms (3231 KiB); RSS MiB before 236, preview 238, peak 315, after 269
+  route: short, Cincinnati-Cleveland   101 frames, p95  24.34 ms,   25 tiles, detailed in 124 ms, RSS 269 MiB
+    route: 2 stops, 405.1 km, 292 min, 1638 points, 17 steps; shown after 133 ms (trip 77.1 ms, directions 44.4 ms); 2 alternatives shown after 483 ms
+  route: 25 stops, optimized    1586 frames, p95  17.27 ms,    0 tiles, detailed in 17 ms, RSS 300 MiB
+    route: 25 stops, 72855.0 km, 48410 min, 242479 points, 775 steps; shown after 18211 ms (trip 11830.2 ms, directions 6334.7 ms)
+    optimized: 16935.3 km, 11677 min; shown after 6311 ms (order 239.2 ms)
+report written to results/E6430-linux-p4.json
+exit code 0
