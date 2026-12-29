@@ -184,6 +184,15 @@ pub fn poi_importance(class: &str) -> u8 {
     }
 }
 
+/// Whether a POI of this class with another name is another business: the McDonald's that was
+/// a Tim Hortons is not one, but a stadium is still looked for by its old name.
+fn is_business(class: &str) -> bool {
+    matches!(
+        class,
+        "fuel" | "charging_station" | "hotel" | "restaurant" | "fast_food"
+    )
+}
+
 /// Labels by the zoom they first show at: 12 per zoom level below z14, from 60.
 pub fn feature_importance(minzoom: u8) -> u8 {
     clamp(60 + 12 * u32::from(14u8.saturating_sub(minzoom)))
@@ -500,9 +509,11 @@ impl Builder {
         };
         let feat_alts = |f: &Feat| -> Vec<String> {
             let poi = f.layer == Layer::Pois;
+            let business = poi && is_business(class_name("pois", f.class));
             alts.get(&f.id)
                 .into_iter()
                 .flatten()
+                .filter(|(k, _)| !(business && k == "old_name"))
                 .filter(|(k, _)| poi || !POI_KEYS.contains(&k.as_str()))
                 .map(|(_, v)| v.clone())
                 .collect()

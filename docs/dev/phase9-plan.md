@@ -178,7 +178,10 @@ The E6430's third z12 run is left out: its screen went blank and the app drew on
 - A keystroke unpacks some 240 blocks of entries and made strings of every name in them; a quarter of the time was `malloc` and `free`. The names now stay as stored and only the entries asked for become strings. More blocks fit in the same 12 MiB, so a quarter less is read. Of a larger cache, 24 MiB would give another 10%; not taken.
 - The pack is not affected: all 14.6 million entries and the words of their 16.8 million names are the same with the old and the new code. The query and address sets give the same answers on North America, in 28 instead of 46 ms (p50). Not yet timed on the laptops.
 
-**Seen in the flights, the same in November, not fixed:** "Tim Hortons Kingston" goes to a McDonald's in Kingston, and "45201" (a Cincinnati ZIP code) to 05201 in Vermont.
+**Two wrong results seen in the flights**, the same in November:
+
+- "45201" gave 05201 in Vermont. It is a Cincinnati code of post-office boxes only, not in the data, and all codes one digit away counted the same. Fixed in the search: a code that begins with other characters than the first three asked for comes after those that share them, so Cincinnati's come first.
+- "Tim Hortons Kingston" gave a McDonald's, which was a Tim Hortons until 2022 (`old_name`). Fixed in the builder, so from the next build: the old names of restaurants, fuel and charging stations and hotels are left out; those of stadiums, museums and the like stay. The real ones are still not found: they are `amenity=cafe`, which is not on the map or in search (phase 2, decision 7). On 2026-12-27 North America has 69,956 named cafés, 4,136 of them Tim Hortons and 13,149 Starbucks, beside 194,547 fast-food places and 278,842 restaurants. **Open, for the owner:** add cafés before the last build.
 
 **The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
 

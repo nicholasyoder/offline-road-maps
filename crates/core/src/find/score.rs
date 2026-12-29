@@ -18,6 +18,10 @@ const EDIT2: f64 = 0.7;
 /// Points off per word of a name the query leaves out (half for a generic word), at most.
 const EXTRA_POINTS: f64 = 4.0;
 const MAX_EXTRA_POINTS: f64 = 12.0;
+/// Points off a postal code read for another one that does not begin with the same three
+/// characters: those say which region it is in. "45201", of post-office boxes only and so not
+/// on the map, is near 45202 in Cincinnati, not 05201 in Vermont.
+const OTHER_REGION: f64 = 10.0;
 /// Points for a name that is the whole query, nothing left out on either side.
 const WHOLE_NAME: f64 = 6.0;
 
@@ -277,6 +281,12 @@ impl Run<'_> {
                 } else {
                     0.0
                 };
+            if e.kind == Kind::Postcode
+                && let ([q], Some(code)) = (&r.name[..], names[0].tokens.first())
+                && q.text.get(..3) != code.get(..3)
+            {
+                score -= OTHER_REGION;
+            }
             // Of a long street's records, the one in the town first.
             let to_town = localities
                 .iter()

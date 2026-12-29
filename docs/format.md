@@ -587,7 +587,7 @@ A block is [by columns](#blocks-by-columns):
 - `point`: a street's middle (half its length along its parts), a place or POI node (an area POI's centroid), a label's polylabel point, an admin area's label point, a postcode's or an address-only street's median address (one entry per street key and deepest admin area).
 - `admin`: the admin ID + 1 of the deepest area holding the point, or 0; for an admin area or a place that stands for one, that area's parent. Its parents give the rest of the chain.
 - `town`: the index + 1 into `STWN` of the town shown with the entry (decision 4), or 0. A street's is its `SSTR` town; an address-only street's is the postal town most of its addresses give; POIs, places smaller than a village, postcodes and address-only streets without one take theirs from the decision 4 fallbacks; admin areas, larger places and labels have none.
-- `alt`: searchable names that are not shown, sorted: `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` (decision 6), `brand` and `iata` for POIs, a street's `SSTR` alternate names and refs. Names whose tokens are the name's are left out.
+- `alt`: searchable names that are not shown, sorted: `name:en`, `name:fr`, `alt_name`, `short_name`, `official_name`, `old_name` (decision 6; not of restaurants, fuel stations and hotels, where it is a business that has gone), `brand` and `iata` for POIs, a street's `SSTR` alternate names and refs. Names whose tokens are the name's are left out.
 
 ### `SKEY`: first keys (contiguous)
 

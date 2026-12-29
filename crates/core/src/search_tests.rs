@@ -1020,6 +1020,16 @@ fn query_entries() -> Vec<Entry> {
             Some(0),
             50,
         ),
+        // One digit from 43216 too, and more important, but in another region.
+        e(
+            Kind::Postcode,
+            115,
+            "03216",
+            at(900.0, 900.0),
+            Some(2),
+            Some(0),
+            800,
+        ),
         e(
             Kind::Postcode,
             110,
@@ -1126,6 +1136,8 @@ fn query_set_on_the_test_pack() {
             assert_eq!(hits[0].name, "39.96000° N, 83.00000° W");
             assert_eq!(hits[0].p, crate::geo::project(39.96, -83.0));
         }
+        // A code that is not on the map: the nearest is one that begins the same.
+        assert_eq!(first("43216").name, "43215");
         // A hit found by another name says so; one found by its own does not.
         assert_eq!(first("OH 3").title(), "Main Street (OH 3)");
         assert_eq!(first("Main Street").also, None);

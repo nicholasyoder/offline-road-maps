@@ -302,6 +302,7 @@ north america	places	Quebec City	-	5	place|admin	Québec	46.81,-71.21	15000
 north america	places	Cd Juarez	-	5	place	Ciudad Juárez	31.74,-106.48	10000
 north america	places	Kansas City	-	5	place	Kansas City	39.1,-94.6	10000
 north america	zip	100 E Broad St, Columbus, OH 43215, U	-	5	address	100 East Broad Street	39.9626,-82.9975	300
+north america	postcodes	45201	-	5	postcode	4520	39.10,-84.51	15000
 north america	view	E 9t	41.50,-81.69	13	street	East 9th Street	41.50,-81.69	3000
 north america	view	Wilshire Blv	34.05,-118.25	12	street	Wilshire Boulevard	34.06,-118.30	20000
 # Routes by the names people give them, whatever the map calls them (roadmap step 8.4).

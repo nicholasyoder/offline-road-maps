@@ -249,3 +249,39 @@ fn entries_do_not_depend_on_the_order() {
     let two = index(&[&[&pois[1], &places[1]], &[&pois[0], &places[0]]]);
     assert_eq!(one, two);
 }
+
+/// The old name of a restaurant is another business; that of a museum is still its own.
+#[test]
+fn old_names_of_businesses_are_left_out() {
+    use crate::admin::read::{AdminData, ReadStats};
+    let wl = Whitelist::parse(omp_core::whitelist::DEFAULT).unwrap();
+    let admin = Admin::build(AdminData {
+        areas: Vec::new(),
+        places: Vec::new(),
+        stats: ReadStats::default(),
+    });
+    let l = wl.layer_index("pois").unwrap();
+    let name = wl.layers[l].props.iter().position(|p| p == "name").unwrap() as u8;
+    let mut c = Collector::new(&wl);
+    for (id, class) in [(4, "fast_food"), (8, "museum")] {
+        let f = Feature {
+            id,
+            layer: l as u8,
+            class: wl.layers[l]
+                .classes
+                .iter()
+                .position(|c| c.name == class)
+                .unwrap() as u16,
+            geom: Geometry::Point(project(40.0, -83.0)),
+            props: vec![(name, "Now".into())],
+            minzoom: None,
+        };
+        let tags = [("alt_name", "Also"), ("old_name", "Before")];
+        let tags = tags.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec();
+        c.add(&[f], &HashMap::from([(id, tags)]));
+    }
+    let index = Builder::new().finish(&admin, &wl, c, &[], &[]).unwrap();
+    let mut alts: Vec<_> = index.entries.iter().map(|e| e.alts.clone()).collect();
+    alts.sort();
+    assert_eq!(alts, [vec!["Also"], vec!["Also", "Before"]]);
+}
