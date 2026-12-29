@@ -26,7 +26,7 @@ Measured on the project's development machine (16 cores, 62 GB of RAM, a fast SS
 | Delaware | 22 MB | 12 s | 1.1 GiB | 25 MiB | 12 MiB |
 | Ohio | 325 MB | 1 min | 2.0 GiB | 333 MiB | 149 MiB |
 | Quebec | 1.2 GB | 1.5 min | 4.3 GiB | 1.6 GiB | 387 MiB |
-| North America (all addresses) | 19.6 GB | 29 min | 9.8 GiB | 16.0 GiB | 6.5 GiB |
+| North America (all addresses) | 19.6 GB | 29 min | 9.8 GiB | 16.0 GiB | 6.6 GiB |
 
 The downloaded inputs are bigger than the OpenStreetMap extract alone, because addresses come from other sources. For all of North America they come to about **35 GB**: 20 GB OpenStreetMap, 9 GB OpenAddresses, 3 GB TIGER (US street address ranges), 1.7 GB Statistics Canada, 1 GB ocean polygons. Count on 60 GB of free disk for inputs, temporary files and the result.
 

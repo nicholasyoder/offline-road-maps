@@ -11,7 +11,7 @@ The steps are described in the [roadmap](../roadmap.md#phase-9-format-10-smaller
 | 9.3 Road segments in columns | **Done** 2026-12-28 |
 | 9.4 The smaller sections | **Done** 2026-12-28 |
 | 9.5 Check the regions | **Done** 2026-12-28 |
-| 9.6 Fetch again and rebuild North America | In progress: built, checked and run on the laptops from a stick; the last build with the whole ocean and the release are open |
+| 9.6 Fetch again and rebuild North America | In progress: built, checked and run on the laptops, built again with the whole ocean and cafés, and checked; the release is open |
 
 ## How it is tested
 
@@ -131,7 +131,7 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 
 ## 9.6 Fetch again and rebuild North America
 
-> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. The laptops have run it from the stick. Open: the last build, the release.
+> **In progress, 2026-12-28.** Fetched, built, verified and checked: **6,693 MiB in 2 files** instead of 9,414 in 3. The version is set to 1.1.0. The laptops have run it from the stick. **2026-12-29: built again** with the whole ocean and cafés, **6,752 MiB**, and checked. Open: the release, after a last look on a laptop.
 
 - [x] Fetch the newest data into a separate folder (`$OMP_WORK/refresh`), so the inputs of 2026-10-01 stay until the new map is checked.
 - [x] Build and `verify`.
@@ -139,7 +139,7 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 - [x] Sizes in the roadmap, the README, BUILDING.md and the format's description.
 - [x] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
 - [x] A real stick.
-- [ ] Build North America once more, with the whole ocean (`--all-ocean`) and what the laptops decide about z12.
+- [x] Build North America once more, with the whole ocean (`--all-ocean`) and what the laptops decide about z12.
 - [ ] Release 1.1.0.
 
 **Decided 2026-12-28 (owner).** The ocean is kept whole, about 85 MiB, since the pack has shrunk so much: `build --all-ocean`, which `tools/build-north-america.sh` now gives. The rebuild waits until the laptops are done. The October inputs and pack stay on the data disk for now, for reference.
@@ -182,6 +182,12 @@ The E6430's third z12 run is left out: its screen went blank and the app drew on
 
 - "45201" gave 05201 in Vermont. It is a Cincinnati code of post-office boxes only, not in the data, and all codes one digit away counted the same. Fixed in the search: a code that begins with other characters than the first three asked for comes after those that share them, so Cincinnati's come first.
 - "Tim Hortons Kingston" gave a McDonald's, which was a Tim Hortons until 2022 (`old_name`). Fixed in the builder, so from the next build: the old names of restaurants, fuel and charging stations and hotels are left out; those of stadiums, museums and the like stay. The real ones are still not found: they are `amenity=cafe`, which is not on the map or in search (phase 2, decision 7). On 2026-12-27 North America has 69,956 named cafés, 4,136 of them Tim Hortons and 13,149 Starbucks, beside 194,547 fast-food places and 278,842 restaurants. **Decided 2026-12-29 (owner): cafés are added**, on the map from z14 with their own icon, in the *Food* layer and in search. They make Ohio 45 KB larger (156,312,480 B); its sets pass (113 of 113 queries, 331 / 332 of 334 addresses).
+
+**The last build**, 2026-12-29, commit `79244e0`: 27 min 48 s, peak 10,019 MiB, 6,752.2 MiB in 2 files, 59 more than the day before; `verify` passes. The same data, with the ocean whole, cafés, and no old names of businesses.
+
+- **Sets:** 45 of 48 queries first and 47 in the first 5 (three are new: "45201", "Tim Hortons Kingston", "Starbucks Seattle"); addresses 967 at their point and 987 the same address, "what's here" 996; routes 72 of 72; 40 random routes and their variants do not differ from Dijkstra.
+- One address fewer than the day before, "2809 Hamilton Drive, Graford, TX": its street is at the edge of the 400,000 entries of a word's list that a keystroke reads. The search after a pause finds it, 0.3 s in all; there both packs give 971 / 991.
+- **The ocean** is whole from the Bahamas to Trinidad. Seen, not fixed: hair-thin lines of land beside a few islands (Andros), where the ocean's data is cut into squares.
 
 **The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
 

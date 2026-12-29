@@ -50,11 +50,11 @@ The builder merges the address sources by street, number and distance; OSM wins.
 
 ## 4. Size budget
 
-The first target was 6–10 GB. The North America pack is **6,693 MiB (7.0 GB) in 2 files** (2026-12-28; it was 9,414 MiB in 3 before phase 9):
+The first target was 6–10 GB. The North America pack is **6,752 MiB (7.1 GB) in 2 files** (2026-12-29; it was 9,414 MiB in 3 before phase 9):
 
 | Part | MiB |
 |---|---:|
-| Map tiles and their index: roads 1,842, water 1,109, land cover 731, waterways 553, other 220 | 4,455 |
+| Map tiles and their index: roads 1,842, land cover 731, waterways 553, water, places and other 1,385 | 4,511 |
 | Routing: segments 732, hierarchy 628, other 15 | 1,376 |
 | Search, streets and admin areas | about 530 |
 | Addresses (150 million) | about 332 |
@@ -139,7 +139,7 @@ Results: [phase9-plan.md](dev/phase9-plan.md).
 - [x] **9.3 Road segments in columns** (M; review 17). `RGEO`, about −480 MiB, lossless. **Done 2026-12-28**; −522 MiB on North America.
 - [x] **9.4 The smaller sections** (M; review 18). `RCHE` twin edges, search and address columns, `TIDX`. About −245 MiB, lossless. **Done 2026-12-28**; the hierarchy alone lost 252 MiB on North America.
 - [x] **9.5 Check the regions** (S). Ohio, Quebec and Delaware built with everything in 8 and 9: all check sets, damage test, sizes against the review's. **Done 2026-12-28** ([results](dev/phase9-plan.md#95-check-the-regions)).
-- [ ] **9.6 Fetch again and rebuild North America.** *Built, verified and checked 2026-12-28 ([results](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america)); run on the old laptops from a stick; the last build, with the whole ocean, and the release are open.* `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
+- [ ] **9.6 Fetch again and rebuild North America.** *Built, verified and checked 2026-12-28 ([results](dev/phase9-plan.md#96-fetch-again-and-rebuild-north-america)); run on the old laptops from a stick; built again 2026-12-29 with the whole ocean and cafés, and checked; the release is open.* `fetch --refresh` (about 35 GB, newest data; the old inputs can go afterwards), build, `verify`, the full check sets, the old laptops, a real stick. Update the sizes in section 4, the README and BUILDING.md, and release 1.1.0.
 
 The tile range coder (review 19: about −780 MiB, decoding 4–7× slower, L) is left out unless size still matters after this.
 

@@ -34,7 +34,7 @@ Status of each part:
 
 A pack is a directory containing **chunk files** named `<name>.omp.000`, `<name>.omp.001`, …, three decimal digits, in order. `<name>` is free (e.g. `north-america-2026-10`). A pack that fits in one chunk still uses the `.000` suffix.
 
-Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack is about 6.5 GiB (2026-12), so it needs two chunks.
+Chunks exist because FAT32, the default format of most USB drives, caps a file at 4 GiB − 1 byte. The North America pack is about 6.6 GiB (2026-12), so it needs two chunks.
 
 **Layout of each chunk file:**
 - Bytes `0..4096`: the **chunk page**. In chunk 0 it holds the pack header; in every other chunk, a chunk header. Both are described below.
@@ -107,7 +107,7 @@ Each section ID appears at most once. Sections do not overlap. The table itself 
 
 ## Checksums
 
-Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 6.5 GiB from a USB 2 drive would take minutes. Instead:
+Every section has an XXH3-64 checksum in the section table. The app does **not** check them on load: hashing 6.6 GiB from a USB 2 drive would take minutes. Instead:
 - The header, the chunk headers and the section table are checked on every open. They are small.
 - A **"Verify pack"** command hashes every section and reports any that fail. The app suggests running it after copying a pack, and when a decode fails. It goes on after a section that cannot be read and lists every damaged one.
 - **The indexes** of the blocked sections, of `RCHE` and of `TIDX` have a hash of their own, checked when they are read: a flipped bit there would send the reader to a wrong block, and blocks have no checksum.
