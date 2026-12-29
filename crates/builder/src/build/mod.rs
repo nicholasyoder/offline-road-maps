@@ -137,6 +137,11 @@ pub struct BuildArgs {
     #[arg(long)]
     clip_poly: Option<PathBuf>,
 
+    /// Keep all ocean in the extract's bounding box, also outside `--clip-poly`, so that the
+    /// map does not show land where the sea goes on.
+    #[arg(long)]
+    all_ocean: bool,
+
     /// The `fetch` manifest, for `META`'s sources [default: <work dir>/inputs/manifest.toml].
     #[arg(long)]
     manifest: Option<PathBuf>,
@@ -232,6 +237,8 @@ struct Setup {
     water: Option<PathBuf>,
     tz: Option<PathBuf>,
     clip: Option<Poly>,
+    /// The ocean is kept outside `clip` too.
+    all_ocean: bool,
     /// Regions the route coverage is reported by.
     regions: Vec<(String, Poly)>,
     addresses: merge::Options,
@@ -256,11 +263,12 @@ impl Stages {
         let file = |p: &Option<PathBuf>| p.as_deref().map(cache::fingerprint).transpose();
         let admin = format!("{}", cache::ADMIN);
         let tiles = format!(
-            "{admin} {}\n{:032x}\n{:?} {:?}",
+            "{admin} {}\n{:032x}\n{:?} {:?} {}",
             cache::TILES,
             xxh3_128(wl_text.as_bytes()),
             file(&args.water)?,
             file(&args.clip_poly)?,
+            args.all_ocean,
         );
         let addresses = format!(
             "{admin} {}\n{:?}\n{:?} {:?} {} {} {} {:?}\n{}",
@@ -396,6 +404,7 @@ impl Setup {
             water,
             tz,
             clip,
+            all_ocean: args.all_ocean,
             regions,
             addresses,
             provenance,
@@ -585,6 +594,7 @@ fn build(args: BuildArgs, work_dir: &Path) -> Result<()> {
             input: &args.input,
             water: setup.water.as_deref(),
             clip_poly: args.clip_poly.as_deref(),
+            all_ocean: args.all_ocean,
             tz: setup.tz.as_deref(),
         },
     );
@@ -677,7 +687,8 @@ fn make_tiles(setup: &Setup, admin: &Admin, t: &mut Timer) -> Result<(Tiles, Tem
             .iter()
             .position(|c| c.external && c.name == "ocean")
             .context("no external ocean class in the water layer")?;
-        let (ocean, read) = water::read(zip, bbox, setup.clip.as_ref(), layer as u8, class as u16)?;
+        let clip = setup.clip.as_ref().filter(|_| !setup.all_ocean);
+        let (ocean, read) = water::read(zip, bbox, clip, layer as u8, class as u16)?;
         report.add("map/ocean", &read);
         ocean
             .par_chunks(256)

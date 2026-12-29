@@ -135,10 +135,10 @@ The script builds the builder, takes the newest extract in `$OMP_WORK/inputs/osm
 ```sh
 omp-builder build $OMP_WORK/inputs/osm/north-america-YYMMDD.osm.pbf \
     --out $OMP_WORK/packs/north-america --addresses all --deterministic \
-    --clip-poly $OMP_WORK/inputs/poly/north-america.poly
+    --clip-poly $OMP_WORK/inputs/poly/north-america.poly --all-ocean
 ```
 
-Without `--clip-poly` the pack would also carry ocean and time zones from the rest of the world, about 87 MiB, because the extract's bounding box spans all of it (the Aleutians cross 180°).
+Without `--clip-poly` the pack would also carry the time zones of the rest of the world, because the extract's bounding box spans all of it (the Aleutians cross 180°). `--all-ocean` keeps the ocean outside the outline, about 85 MiB; without it the sea ends in steps in the Atlantic and the Caribbean and the map shows land beyond.
 
 Download about 35 GB first (it takes hours; `--jobs` sets the parallel downloads). The build then takes about half an hour, or an hour on 4 cores, and **9.8 GiB of RAM at its peak**; a 16 GB machine is enough (see [the hardware table](#hardware-for-maps)). `--deterministic` makes the same inputs give a byte-identical pack, which is how you can check a rebuild; leave it out if you do not care. The result is two files of 4 GiB and 2.5 GiB.
 

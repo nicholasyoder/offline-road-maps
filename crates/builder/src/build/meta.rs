@@ -302,6 +302,7 @@ pub struct Settings<'a> {
     pub input: &'a Path,
     pub water: Option<&'a Path>,
     pub clip_poly: Option<&'a Path>,
+    pub all_ocean: bool,
     pub tz: Option<&'a Path>,
 }
 
@@ -348,6 +349,7 @@ pub fn meta(
     }
     if let Some(p) = s.clip_poly {
         settings.insert("clip_poly".into(), file_label(p).into());
+        settings.insert("all_ocean".into(), s.all_ocean.into());
     }
     Meta {
         region: region.to_owned(),

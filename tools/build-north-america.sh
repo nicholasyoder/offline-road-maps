@@ -32,7 +32,8 @@ for f in "$work"/inputs/osm/north-america-[0-9][0-9][0-9][0-9][0-9][0-9].osm.pbf
 done
 [ -n "$extract" ] || die "no extract in $work/inputs/osm; run: omp-builder fetch --region north-america"
 # The extract's bounding box is the whole world (the Aleutians cross 180°), so without its
-# outline the pack would hold ocean and time zones from everywhere.
+# outline the pack would hold time zones from everywhere. The ocean is kept whole: cut at the
+# outline, it would end in steps in the Atlantic and the Caribbean.
 outline=$work/inputs/poly/north-america.poly
 [ -f "$outline" ] || die "$outline is missing; run: omp-builder fetch --region north-america --sources poly"
 
@@ -42,6 +43,6 @@ builder=${CARGO_TARGET_DIR:-$root/target}/release-builder/omp-builder
 mkdir -p "$out"
 log=${out%/}.log
 "$builder" --work-dir "$work" build "$extract" --out "$out" --addresses all --deterministic \
-    --clip-poly "$outline" "$@" 2>&1 | tee "$log"
+    --clip-poly "$outline" --all-ocean "$@" 2>&1 | tee "$log"
 "$builder" verify "$out"
 echo "Done: $out, from $(basename "$extract"); log in $log"

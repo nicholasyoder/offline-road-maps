@@ -139,7 +139,12 @@ By that sample North America's 1,254 MiB lose about 525 MiB (the review said 480
 - [x] Sizes in the roadmap, the README, BUILDING.md and the format's description.
 - [ ] The old laptops (E6430, both Latitude 7490s): **z12's speed and memory** (9.2), then the usual flights and searches.
 - [ ] A real stick.
+- [ ] Build North America once more, with the whole ocean (`--all-ocean`) and what the laptops decide about z12.
 - [ ] Release 1.1.0.
+
+**Decided 2026-12-28 (owner).** The ocean is kept whole, about 85 MiB, since the pack has shrunk so much: `build --all-ocean`, which `tools/build-north-america.sh` now gives. The rebuild waits until the laptops are done. The October inputs and pack stay on the data disk for now, for reference.
+
+**The laptop test**, prepared 2026-12-28 on the 16 GB stick (`OMPTEST`, now exFAT): the release as `tools/package.sh` makes it, with CI's programs of `d319d88` and the pack above, and `laptop-test/` beside it. `run-test.bat` or `run-test.sh` flies North America cold, warm and with phase 4's features, then `z12.toml`, a flight over lakes and woods in Quebec, by turns on two packs that differ only in where water and land cover stop: z13 (509 MiB) and z12 (376 MiB). The results of November cannot answer that, as the app has changed since. On the development machine (llvmpipe, one run each) the two are level: frame p95 27.4 and 27.1 ms, peak RSS 201 and 206 MiB. What was on the stick before, but for the October pack, is in `$OMP_WORK/stick-backup-2026-12-28`.
 
 **The data.** 35 GB in under an hour: OpenStreetMap of 2026-12-27, the current OpenAddresses, NAR and ocean. The Census server gave an error page for one file, `tl_2026_30005_addrfeat.zip` (Blaine County, Montana), twice. The copy of 2026-10-24 stands in for it, with its manifest entry; the 3,222 TIGER files that are in both downloads are identical.
 
@@ -177,8 +182,8 @@ The data is three months newer and the ocean is clipped, so not all of the diffe
 - **Worse: "1600 Pennsylvania Avenue"** with no town gives streets of just that name (Southport, New York first) before Washington's, whose names end in Northwest and Southeast. With ", Washington" the White House is first. Before, the first was 1600 Pennsylvania Avenue Southeast.
 - **Home.** The app opens on the continent, from British Columbia to Guatemala, and uses 223 MiB there.
 
-**Found on the way, not fixed:**
+**Found on the way:**
 
-- The ocean ends at the outline of the extract, in steps, and is drawn as land beyond it: in the Atlantic east of the Bahamas and in the Caribbean, on the view the app opens on. That is `--clip-poly`, which saves 87 MiB.
-- OpenAddresses' file for Sandoval County, New Mexico (`us/nm/sandoval/county`) has 1.17 million addresses whose points are all in San Diego County, California. It was the same size in October. They match no street in New Mexico and take up room. `build` could leave out a file whose points are far outside its state.
-- "1324 6th Street, Greeley, CO" is in the pack, at its point, but the search says the number is not found. It did not find it in the October pack either.
+- The ocean ends at the outline of the extract, in steps, and is drawn as land beyond it: in the Atlantic east of the Bahamas and in the Caribbean, on the view the app opens on. That is `--clip-poly`, which saves 87 MiB. Fixed for the next build (`--all-ocean`).
+- OpenAddresses' file for Sandoval County, New Mexico (`us/nm/sandoval/county`) has 1.17 million addresses whose points are all in San Diego County, California. It was the same size in October. They match no street in New Mexico and take up room. Not fixed: `build` could leave out a file whose points are far outside its state.
+- "1324 6th Street, Greeley, CO" is in the pack, at its point, but the search says the number is not found (not fixed). It did not find it in the October pack either.
